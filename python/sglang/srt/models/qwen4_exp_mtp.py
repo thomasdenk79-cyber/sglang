@@ -168,6 +168,10 @@ class _Qwen4ExpDraftModel(Qwen4ExpModel):
 
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+    # The loader reads only these tensors, and only the shards that hold them,
+    # since the draft shares a checkpoint whose other tensors it drops.
+    checkpoint_weight_name_filter = staticmethod(is_mtp_draft_weight)
+
     def __init__(
         self,
         config: PretrainedConfig,

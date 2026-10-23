@@ -94,6 +94,7 @@ from sglang.srt.layers.moe.utils import (
     install_shared_experts_fusion_decision,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.nvfp4_csf import decode_csf_weight_scales
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     trigger_transferring_weights_request,
 )
@@ -522,6 +523,11 @@ class DefaultModelLoader(BaseModelLoader):
         weight_name_filter: Optional[Callable[[str], bool]] = None
         """Checkpoint names the model consumes (SGLANG_STARTUP_WEIGHT_SHARD_FILTER)."""
 
+        weight_name_filter: Optional[Callable[[str], bool]] = None
+        """If defined, only the tensors it keeps are loaded, from the shards holding them.
+
+        Used by a draft model that shares its target's checkpoint."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -659,6 +665,18 @@ class DefaultModelLoader(BaseModelLoader):
         hf_weights_files: List[str] = []
         for pattern in allow_patterns:
             hf_weights_files += glob.glob(os.path.join(hf_folder, pattern))
+            if not hf_weights_files and pattern.endswith(".safetensors"):
+                # Some checkpoints keep their shards in a subfolder the index names.
+                if not is_local:
+                    download_safetensors_index_file_from_hf(
+                        model_name_or_path,
+                        index_file,
+                        self.load_config.download_dir,
+                        revision,
+                    )
+                hf_weights_files += safetensors_files_in_index(
+                    folder=hf_folder, index_file=index_file, pattern=pattern
+                )
             if len(hf_weights_files) > 0:
                 if pattern == "*.safetensors":
                     use_safetensors = True
@@ -768,6 +786,13 @@ class DefaultModelLoader(BaseModelLoader):
         hf_weights_files = self._maybe_filter_shards_by_name(
             source, hf_folder, hf_weights_files, use_safetensors
         )
+        if use_safetensors and source.weight_name_filter is not None:
+            hf_weights_files = safetensors_files_holding(
+                folder=hf_folder,
+                index_file=SAFE_WEIGHTS_INDEX_NAME,
+                weight_files=hf_weights_files,
+                weight_name_filter=source.weight_name_filter,
+            )
 
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
@@ -871,6 +896,13 @@ class DefaultModelLoader(BaseModelLoader):
                 )
             else:
                 weights_iterator = pt_weights_iterator(hf_weights_files)
+
+        if source.weight_name_filter is not None:
+            weights_iterator = (
+                (name, tensor)
+                for name, tensor in weights_iterator
+                if source.weight_name_filter(name)
+            )
 
         if self.load_config.draft_model_idx is not None:
             return self._filter_mtp_weights(
@@ -1503,6 +1535,14 @@ class DefaultModelLoader(BaseModelLoader):
             and quant_config.get_name() == "modelopt_fp4"
             and not quant_config.is_checkpoint_nvfp4_serialized
         )
+        # Decode CSF scales before any rename, so they arrive as plain `weight_scale`.
+        if (
+            isinstance(quant_config, ModelOptMixedPrecisionConfig)
+            and quant_config.has_csf_scales
+        ):
+            weights = decode_csf_weight_scales(
+                weights, scale_encoding_of=quant_config.scale_encoding_of
+            )
         is_mxfp8 = quant_config is not None and quant_config.get_name() == "mxfp8"
         if is_mxfp8:
             weights = (

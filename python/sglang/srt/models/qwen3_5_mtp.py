@@ -48,6 +48,17 @@ logger = logging.getLogger(__name__)
 _is_hip = is_hip()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 
+# The checkpoint names of the token embedding the draft loads its own copy of
+EMBED_TOKENS_CHECKPOINT_NAMES = (
+    "model.embed_tokens.weight",
+    "model.language_model.embed_tokens.weight",
+)
+
+
+def is_mtp_draft_weight(name: str) -> bool:
+    """Whether Qwen3_5ForCausalLMMTP.load_weights uses the checkpoint tensor NAME."""
+    return name in EMBED_TOKENS_CHECKPOINT_NAMES or "mtp" in name
+
 
 def _is_mtp_checkpoint_weight(name: str) -> bool:
     return "mtp" in name and "rotary_emb.inv_freq" not in name

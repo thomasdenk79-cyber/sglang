@@ -55,6 +55,7 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import (
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     prepare_fp8_layer_for_marlin,
 )
+from sglang.srt.layers.quantization.nvfp4_csf import CSF_ENCODING
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.utils import (
     convert_to_channelwise,
@@ -832,6 +833,43 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
         return out.view(*index_shape, hidden).to(self.params_dtype)
 
 
+# ``FP8_PB_WO`` is ModelOpt's canonical 2D block-FP8 name. Early composed
+# Qwen3.8-Flash-Next checkpoints label the same tensor layout (fp8 weight +
+# per-block ``weight_scale_inv``) ``FP8_BLOCK_SCALES``; keep it as an alias.
+_BLOCK_FP8_ALGOS = ("FP8_PB_WO", "FP8_BLOCK_SCALES")
+
+# The quant algos whose scales may carry a `weight_scale_encoding`, and their group size
+_CSF_QUANT_ALGOS = ("NVFP4", "W4A16_NVFP4")
+_CSF_GROUP_SIZE = 16
+
+
+def _validate_weight_scale_encodings(
+    quantized_layers: Dict[str, Dict[str, Any]],
+) -> None:
+    """Raise, naming the layer, for a `weight_scale_encoding` SGLang cannot decode."""
+    for layer_name, info in quantized_layers.items():
+        encoding = info.get("weight_scale_encoding")
+        if encoding is None:
+            continue
+        if encoding != CSF_ENCODING:
+            raise ValueError(
+                f"{layer_name}: unknown weight_scale_encoding {encoding!r}; "
+                f"only {CSF_ENCODING!r} is supported."
+            )
+        quant_algo = info.get("quant_algo", "").upper()
+        if quant_algo not in _CSF_QUANT_ALGOS:
+            raise ValueError(
+                f"{layer_name}: weight_scale_encoding {encoding!r} needs quant_algo "
+                f"in {_CSF_QUANT_ALGOS}, got {quant_algo!r}."
+            )
+        group_size = int(info.get("group_size", _CSF_GROUP_SIZE))
+        if group_size != _CSF_GROUP_SIZE:
+            raise ValueError(
+                f"{layer_name}: weight_scale_encoding {encoding!r} needs group_size "
+                f"{_CSF_GROUP_SIZE}, got {group_size}."
+            )
+
+
 class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
     """Configuration for ModelOpt MIXED_PRECISION checkpoints."""
 
@@ -848,7 +886,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
         mxfp8_config: Fp8Config,
     ) -> None:
         super().__init__(kv_cache_quant_algo, exclude_modules, packed_modules_mapping)
+        _validate_weight_scale_encodings(quantized_layers)
         self.quantized_layers = quantized_layers
+        self.has_csf_scales = any(
+            info.get("weight_scale_encoding") == CSF_ENCODING
+            for info in quantized_layers.values()
+        )
         self.fp8_config = fp8_config
         self.fp8_pb_wo_config = fp8_pb_wo_config
         self.mxfp8_config = mxfp8_config
@@ -1032,6 +1075,40 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             )
 
         return tuple(dict.fromkeys(candidates))
+
+    def resolve_quant_algo(self, prefix: str) -> Optional[str]:
+        return self._resolve_quant_algo(prefix)
+
+    def convert_block_fp8_experts_to_nvfp4(self) -> None:
+        """Quantize block-FP8 MoE experts to NVFP4 while they load.
+
+        An explicit `modelopt_fp4` draft does this for the BF16 MTP experts of
+        NVFP4 checkpoints; MIXED_PRECISION exports that ship block-FP8 MTP
+        experts get the same NVFP4 draft experts.
+        """
+        from sglang.srt.layers.quantization.nvfp4_online import (
+            make_modelopt_fp4_online_config_from_fp8,
+        )
+
+        self.block_fp8_moe_online_config = make_modelopt_fp4_online_config_from_fp8(
+            {
+                "quant_method": "fp8",
+                "weight_block_size": self.fp8_block_config.weight_block_size,
+                "packed_modules_mapping": self.packed_modules_mapping,
+            }
+        )
+
+    def scale_encoding_of(self, prefix: str) -> Optional[str]:
+        """The scale encoding of the closest quantized layer at or above PREFIX."""
+        # Walk up, since per-expert names (`...experts.7.gate_proj`) are not keys.
+        name = prefix
+        while name:
+            for candidate in self._quantized_layer_prefix_candidates(name):
+                if candidate in self.quantized_layers:
+                    layer_info = self.quantized_layers[candidate]
+                    return layer_info.get("weight_scale_encoding")
+            name = name.rpartition(".")[0]
+        return None
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
