@@ -57,6 +57,8 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe import get_moe_a2a_backend, should_use_dp_reduce_scatterv
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.layers.quantization.dequantization import dequantize_layers_to_bf16
 from sglang.srt.layers.quantization.modelopt_quant import (
     qwen4_exp_dense_fp8_quant_config,
 )
@@ -147,6 +149,27 @@ def _copy_ple_rows_threaded(dst, src, pool, num_threads):
 # bound and serializing them on one stream is faster than contending.
 _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
 _HC_MIX2_MAX_ROWS = min(32, max(16, int(os.environ.get("SGLANG_HC_MIX2_MAX_ROWS", "16"))))
+
+# The checkpoint name prefix of the vision tower's tensors
+VISION_CHECKPOINT_PREFIX = "model.visual."
+
+
+def _ple_table_is_fp8(
+    config,
+    quant_config,
+    prefix: str,
+) -> bool:
+    """Detect fp8 PLE shards from config or a MIXED_PRECISION quantized layer."""
+    if getattr(config, "ple_embedding_dtype", None) == "float8_e4m3fn":
+        return True
+    if quant_config is None:
+        return False
+    if quant_config.get_name() == "fp8":
+        return True
+    if isinstance(quant_config, ModelOptMixedPrecisionConfig):
+        return quant_config.resolve_quant_algo(prefix) in ("FP8", "FP8_PB_WO", "FP8_BLOCK_SCALES")
+    return False
+
 
 # PLE side-stream and full-row verify switches.  Inert unless the process starts with
 # SGLANG_RND_PLE_SIDE=1; with it unset every path below is the unmodified one
