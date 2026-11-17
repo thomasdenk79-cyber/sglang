@@ -687,6 +687,26 @@ def _release_registered_pieces(regions, cuda_device: torch.device) -> None:
             _unregister_host_buffer(region)
 
 
+def alloc_owned_host_tensor(
+    dims: tuple,
+    dtype: torch.dtype,
+    alloc: Callable[[int], int],
+    free: Callable[[int], None],
+) -> torch.Tensor:
+    """Allocate host memory of exactly the tensor size and release it with free."""
+    numel = math.prod(dims)
+    nbytes = numel * dtype.itemsize
+    ptr = alloc(nbytes)
+    try:
+        owner = (ctypes.c_uint8 * nbytes).from_address(ptr)
+        tensor = torch.frombuffer(owner, dtype=dtype).view(dims)
+    except BaseException:
+        free(ptr)
+        raise
+    weakref.finalize(owner, free, ptr).atexit = False
+    return tensor
+
+
 def _prepin_copy_offset(off: int, n_bytes: int, block: int) -> int:
     """Fit the copy blocks of an in-bounds slice while holding _prepin_lock."""
     global _prepin_base, _prepin_regions
