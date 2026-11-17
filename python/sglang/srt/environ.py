@@ -352,6 +352,21 @@ class Envs:
     # Needs SGLANG_QSA_CAKE_PATH (scripts/cake_qsa/build_cake_qsa_sm120.py);
     # unsupported shapes and load failures fall back with a warning.
     SGLANG_QSA_NVFP4_DECODE = EnvStr("")
+    # --ple-offload-backend file: where the sparse, file-backed PLE table lives
+    # (deterministic name, reused across restarts), whether prefill-sized
+    # gathers hint the page cache first, and an escape hatch for the device
+    # attribute check (pageable host memory reachable through host page tables).
+    SGLANG_QWEN4_PLE_FILE_DIR = EnvStr(lambda: _default_cache_subdir("ple"))
+    SGLANG_QWEN4_PLE_FILE_PREFETCH = EnvBool(True)
+    SGLANG_QWEN4_PLE_FILE_SKIP_DEVICE_CHECK = EnvBool(False)
+    # --ple-offload-backend pinned: back the table with transparent huge pages,
+    # page-locked by cudaHostRegister. Opt-in: needs THP (madvise or always).
+    SGLANG_OPT_PLE_PINNED_HUGEPAGE = EnvBool(False)
+    # Faulting rows in maps whole page-cache folios, so the mapping creeps
+    # towards full residency (~45 KB/token) and eats the free memory that
+    # sizes the KV pool. Cap its resident set; 0 disables the trim.
+    SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB = EnvFloat(8.0)
+    SGLANG_QWEN4_PLE_FILE_RSS_INTERVAL_S = EnvFloat(30.0)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_WEIGHT_READAHEAD = EnvBool(False)
     SGLANG_WEIGHT_READAHEAD_THREADS = EnvInt(8)
