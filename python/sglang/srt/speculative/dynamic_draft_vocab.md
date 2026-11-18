@@ -95,6 +95,8 @@ Saving:
 
 The header holds the version, vocab size, map hash, policy and score mode. Files whose vocab size or map hash differ are ignored (with a warning, then a cold start).
 
+With head-size buckets on, the per-token recency stamps ride in the same file, so a warm restart keeps the learned bucket order: the saved stamps are rescaled below 1 so any post-restart use outranks them.
+
 Use one profile per workload, e.g. `PROFILE=python`, `rust`, `cpp`. Mount `STATE_DIR` as a volume in containers.
 
 ## Smaller static maps
@@ -117,8 +119,9 @@ The draft graphs capture the head tensor and `hot_token_id` pointers. Because of
 - All updates are in place in fixed buffers.
 - Shapes never change.
 - Commit is vectorized torch with no `.item()` or host sync on the decode path.
-- Compaction (head-size buckets) is one `argsort` plus two gathers into fixed
-  buffers, so it is capture-safe and sync-free as well.
+- Compaction (head-size buckets) is one `argsort` plus two `index_select`
+  gathers written in place into the mirror buffers, so it is capture-safe and
+  sync-free as well.
 
 Kernel cost per commit, roughly:
 - fifo: about 25 small kernels
@@ -135,15 +138,17 @@ The draft head is rarely the whole live set: a batch of 8 draft tokens does not 
 |---|---|---|---|---|
 | rows | 49152 | 24576 | 16384 | 8192 |
 
-That table is `SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS="1:49152,2:24576,4:16384,8:8192"`, where each entry is `bs:rows`. Lookup takes the entry with the largest threshold `<= bs` (below the smallest threshold the first entry applies), so the choice is a pure function of `bs`: no hysteresis, and a shape is captured once per bucket. Empty (default) means every batch drafts from the full head, which is the pre-bucket behaviour with no extra allocation at all.
+That table is `SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS="1:49152,2:24576,4:16384,8:8192"`, where each entry is `bs:rows`. Lookup rounds the batch size **up**: the entry with the smallest threshold `>= bs` applies (so bs 3 and bs 4 both take `4:16384`), and a bs above the largest threshold clamps to the last entry. Rows are therefore non-increasing in bs, and a spec whose rows are not is rejected at boot. The choice is a pure function of `bs`: no hysteresis, and a shape is captured once per bucket. Empty (default) means every batch drafts from the full head, which is the pre-bucket behaviour with no extra allocation at all.
 
 ### How the prefix stays valid
-`compact()` sorts the live rows by last use into a mirror buffer (`_c_ids`, `_c_rows`): most recently used first, never-used rows last in layout order, ties broken by layout position so the order is stable across calls. Every bucket is a prefix view of that one mirror, so all bucket pointers are aliases of the same storage and the graphs captured against them keep working after later compactions. `observe()` stamps the last use of each token; `commit()` refreshes the mirror every `COMPACT_EVERY` committing rounds, which keeps the sort off the decode critical path.
+`compact()` sorts the live rows by last use into a mirror buffer (`_c_ids`, `_c_rows`): most recently used first, never-used rows last in layout order, ties broken by layout position so the order is stable across calls. Every bucket is a prefix view of that one mirror, so all bucket pointers are aliases of the same storage and the graphs captured against them keep working after later compactions. `observe()` stamps the last use of each token; `commit()` refreshes the mirror every `COMPACT_EVERY` committing rounds that observed tokens, which keeps the sort off the decode critical path. The mirror is the live head delayed by up to `COMPACT_EVERY` rounds in both directions: rows admitted inside the window are not draftable from the buckets, rows evicted inside it stay draftable.
 
-The workers read the mirror, not the working layout: `draft_head` and `draft_hot_token_id` are the widest bucket, and `draft_vocab_bucket(bs)` narrows both to `K(bs)` for the duration of a capture. The draft-extend runner keeps one logits buffer per distinct bucket width, because the captured lm head writes exactly `K(bs)` columns.
+The workers read the mirror, not the working layout: `draft_head` and `draft_hot_token_id` are the widest bucket, and `draft_vocab_bucket(bs)` narrows both to `K(bs)` for the duration of a capture and of the eager draft-extend forwards. The draft-extend runner keeps one logits buffer per distinct bucket width, because the captured lm head writes exactly `K(bs)` columns.
 
 ### Costs and limits
-- One extra copy of `max(K)` head rows plus the id column; one logits buffer (`max_bs x K`, fp32) per distinct `K`.
+- One extra copy of `max(K)` head rows plus the id column; the shared logits
+  pool holds `max_bs x K x 4` bytes per distinct `K` (summed in a capture-time
+  log line).
 - `K` may not exceed the live row count, and bucket specs are validated at boot.
 - Not supported with `--speculative-use-rejection-sampling`, which needs one `q` buffer spanning the whole head; the combination fails at boot instead of drafting a wrong `q`.
 - What it saves is the draft head GEMM only; the target verify dominates the round, so expect a fraction-of-the-round gain, and measure before sizing the buckets.
