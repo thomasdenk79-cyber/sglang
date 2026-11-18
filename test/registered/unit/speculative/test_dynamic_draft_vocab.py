@@ -920,5 +920,89 @@ class TestDraftVocabBuckets(CustomTestCase):
         self.assertEqual(log.warning.call_count, 2)
 
 
+class TestDraftVocabBucketRunners(CustomTestCase):
+    """Runner-side bucket layer: per-width logits buffers and the capture binds."""
+
+    HOT = [0, 1, 2, 3]
+    SLOTS = 8
+    SPEC = "1:12,2:8,4:4"
+
+    def _dv(self, spec=SPEC):
+        cfg = _cfg(policy="lru", bs_buckets=spec)
+        dv, _ = _make(self.HOT, self.SLOTS, config=cfg)
+        for token in (40, 41, 42):
+            dv.observe(torch.tensor([token]))
+        dv.compact()
+        return dv
+
+    def _buffer_stub(self, dv):
+        calls = []
+
+        def get_logits_buffer(vocab_size, *, rows):
+            calls.append((vocab_size, rows))
+            return torch.zeros(rows, vocab_size, dtype=torch.float32)
+
+        stub = SimpleNamespace(
+            eagle_worker=SimpleNamespace(dynamic_vocab=dv),
+            model_runner=SimpleNamespace(
+                graph_shared_output=SimpleNamespace(
+                    get_logits_buffer=get_logits_buffer
+                )
+            ),
+            max_bs=8,
+        )
+        return stub, calls
+
+    def test_logits_buffers_are_per_bucket_width(self):
+        dv = self._dv()
+        stub, calls = self._buffer_stub(dv)
+        buffers = EAGLEDraftExtendCudaGraphRunner._build_logits_buffers(stub, VOCAB)
+        # One buffer per distinct bucket width; the full-head buffer is gone.
+        self.assertEqual(sorted(buffers), [4, 8, 12])
+        self.assertNotIn(VOCAB, buffers)
+        self.assertEqual(calls, [(rows, 8) for rows in (4, 8, 12)])
+        # Every batch size resolves to a buffer that exists (criterion b).
+        for bs in (1, 2, 3, 4, 5, 9, 64):
+            self.assertIn(dv.head_rows_for_bs(bs), buffers)
+
+    def test_logits_buffers_off_keeps_the_full_head(self):
+        dv = self._dv(spec="")
+        stub, calls = self._buffer_stub(dv)
+        buffers = EAGLEDraftExtendCudaGraphRunner._build_logits_buffers(stub, VOCAB)
+        self.assertEqual(list(buffers), [VOCAB])
+        self.assertEqual(calls, [(VOCAB, 8)])
+
+    def test_capture_one_shape_binds_this_buckets_head(self):
+        from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+
+        dv = self._dv()
+        lm_head = SimpleNamespace(weight=dv.draft_head)
+        worker = SimpleNamespace(
+            dynamic_vocab=dv,
+            draft_lm_head=lm_head,
+            hot_token_id=dv.draft_hot_token_id,
+        )
+        worker.draft_vocab_bucket = MethodType(
+            EagleDraftWorker.draft_vocab_bucket, worker
+        )
+        seen = {}
+
+        def impl(size, forward, variant_label=None, attention_variant=None):
+            seen["head_rows"] = worker.hot_token_id.shape[0]
+            seen["weight_rows"] = lm_head.weight.shape[0]
+            return "graph"
+
+        for runner_cls in (EAGLEDraftCudaGraphRunner, EAGLEDraftExtendCudaGraphRunner):
+            stub = SimpleNamespace(eagle_worker=worker, _capture_one_shape_impl=impl)
+            got = runner_cls.capture_one_shape(stub, 4, forward=None)
+            self.assertEqual(got, "graph")
+            # bs 4 drafts from its 4-row bucket, not the 12-row head.
+            self.assertEqual(seen, {"head_rows": 4, "weight_rows": 4})
+            # Released afterwards: the widest views serve eager forwards again.
+            self.assertEqual(lm_head.weight.shape, (dv.max_bucket_rows, HIDDEN))
+            self.assertEqual(worker.hot_token_id.numel(), dv.num_rows)
+            seen.clear()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Dict, Optional
 
@@ -66,6 +67,9 @@ def resolve_draft_extend_seq_len_fill_value(
     if dsa_index_kpool > 1:
         fill_value = max(fill_value, captured_req_width + dsa_index_kpool)
     return fill_value
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -424,12 +428,22 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         widths = {vocab_size}
         if dynamic_vocab is not None and dynamic_vocab.bucketing:
             widths = {rows for _, rows in dynamic_vocab.buckets}
-        return {
+        buffers = {
             width: self.model_runner.graph_shared_output.get_logits_buffer(
                 width, rows=self.max_bs
             )
             for width in sorted(widths)
         }
+        # These are process-shared pool allocations at max_bs rows each; with
+        # buckets the pool carries one buffer per distinct width, not just the
+        # full head, so make the footprint visible once at capture time.
+        total_mib = sum(b.numel() * b.element_size() for b in buffers.values()) / 2**20
+        logger.info(
+            f"Draft-extend logits buffers: widths {sorted(widths)} x "
+            f"{self.max_bs} rows fp32 = {total_mib:.1f} MiB from the shared "
+            "logits pool."
+        )
+        return buffers
 
     def capture_one_shape(
         self,
