@@ -1410,6 +1410,91 @@ class TestHarnessWorkerContract(CustomTestCase):
         self.assertEqual(seen, [2, 2])
 
 
+class _AnyRead:
+    """Capture-buffer stand-in: every read and every slice answers with itself."""
+
+    def __getattr__(self, name):
+        return _AnyRead()
+
+    def __getitem__(self, item):
+        return _AnyRead()
+
+    def __call__(self, *args, **kwargs):
+        return _AnyRead()
+
+
+class TestCaptureInertWithoutLadder(CustomTestCase):
+    """The capture path must ask a ladderless worker for nothing at all.
+
+    ``capture_one_shape`` binds the head bucket, and ``_capture_one_shape_impl``
+    asks that bucket for its width; both are worker reads the pre-bucketing
+    capture never made. A worker owning neither hook is not hypothetical: the
+    pre-existing inkling test builds ``runner.eagle_worker`` as a bare namespace
+    holding only ``draft_extend_attn_backend_list`` and then captures through the
+    real runner (test/registered/kernels/ops/attention/
+    test_inkling_checkpoint_indices.py:863, :1046) - and that whole module is
+    ``skipUnless(cuda)``, so only these CPU cases stand between a rename and a
+    broken GPU suite.
+    """
+
+    def _ladderless_worker(self):
+        """The field set that inkling capture test gives its worker: nothing else."""
+        return SimpleNamespace(draft_extend_attn_backend_list=[])
+
+    def test_capture_one_shape_needs_no_bucket_hook_without_a_ladder(self):
+        for runner_cls in (
+            EAGLEDraftCudaGraphRunner,
+            EAGLEDraftExtendCudaGraphRunner,
+        ):
+            with self.subTest(runner=runner_cls.__name__):
+                seen = []
+
+                def impl(size, forward, variant_label=None, attention_variant=None):
+                    seen.append(size)
+                    return "graph"
+
+                stub = SimpleNamespace(
+                    eagle_worker=self._ladderless_worker(),
+                    _capture_one_shape_impl=impl,
+                )
+                # Off, capture must reach the impl: an ungated hook read dies
+                # here with AttributeError instead, exactly as B1/B2 did.
+                self.assertEqual(
+                    runner_cls.capture_one_shape(stub, 4, forward=None), "graph"
+                )
+                self.assertEqual(seen, [4])
+
+    def test_capture_reports_the_full_head_without_a_ladder(self):
+        picked = {}
+        stub = SimpleNamespace(
+            buffers=_AnyRead(),
+            captured_req_width=4,
+            extend_seq_lens_cpu=[4] * 8,
+            require_mlp_tp_gather=False,
+            require_attn_tp_gather=False,
+            attn_dp_size=1,
+            logits_buffers_by_rows={},
+            eagle_worker=self._ladderless_worker(),
+            forward_mode=SimpleNamespace(),
+            model_runner=SimpleNamespace(spec_algorithm=SimpleNamespace()),
+        )
+
+        def select(buffers, head_rows):
+            picked["head_rows"] = head_rows
+            return _AnyRead()
+
+        stub._logits_buffer_for_rows = select
+        with mock.patch.object(
+            extend_mod, "ForwardBatch", mock.Mock(side_effect=_StopAtForwardBatch)
+        ):
+            # The worker is asked for no width, so this runs the pre-bucketing
+            # capture: it stops at the forward batch, not on a missing hook.
+            with self.assertRaises(_StopAtForwardBatch):
+                EAGLEDraftExtendCudaGraphRunner._capture_one_shape_impl(stub, 3, None)
+        # None means the stock full-width buffer, not a bucket view of it.
+        self.assertIsNone(picked["head_rows"])
+
+
 class TestLogitsBufferSelection(CustomTestCase):
     """The bucket-width logits buffer the captured head writes into."""
 
