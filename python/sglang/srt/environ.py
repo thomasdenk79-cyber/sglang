@@ -380,6 +380,9 @@ class Envs:
     SGLANG_BOOT_GC_TRACE = EnvBool(False)
     SGLANG_LOAD_CHECKSUM_FILE = EnvStr("")
     SGLANG_SWIZZLE_ON_DEVICE = EnvBool(False)
+    # Startup: decode CSF-compressed NVFP4 weight scales with numpy instead of
+    # torch ops (byte-identical, ~3x less dispatch overhead per stream pair).
+    SGLANG_STARTUP_CSF_FAST_DECODE = EnvBool(False)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)
     # Copy rank-local MoE slices into independent CPU storage before H2D when
