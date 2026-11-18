@@ -518,6 +518,23 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         return dynamic_vocab.draft_head
 
+    def _draft_bucket_bs(self, bs: int) -> int:
+        """The batch size the draft-decode graph will run this batch at.
+
+        The eager draft-extend forwards bind the head of that shape, not of the
+        raw batch: graphs are captured and replayed at the padded capture size,
+        and rows shrink with the batch size, so a batch sitting between two
+        bucket thresholds would otherwise emit ``topk_index`` columns beyond the
+        narrow map that graph baked. With no draft-decode graph (graphs off, or
+        before capture) there is no baked map to agree with, so the raw size is
+        used.
+        """
+        runner = self.cuda_graph_runner
+        capture_bs = None if runner is None else runner.capture_bs
+        if not capture_bs or bs > capture_bs[-1]:
+            return bs
+        return runner._pad_to_bucket(bs, capture_bs)
+
     def draft_head_rows_for_bs(self, bs: int) -> Optional[int]:
         """Head rows the draft graphs captured for a batch of ``bs`` use.
 
@@ -533,9 +550,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     def draft_vocab_bucket(self, bs: int) -> Iterator[Optional[int]]:
         """Bind the draft head and its draft-to-target map to the bucket of ``bs``.
 
-        Only for the graph capture: both tensors are prefix views of the recency
-        mirror, so a captured graph keeps a valid pointer for every bucket and
-        sees the current vocabulary, while the eager path keeps the widest one.
+        Callers are the two graph captures and the two eager draft-extend
+        forwards (``_draft_extend_for_prefill``, the eager branch of
+        ``_draft_extend_for_decode``); everything else runs on the widest
+        mirror views. Both tensors are prefix views of the recency mirror, so a
+        captured graph keeps a valid pointer for every bucket and sees the
+        current vocabulary.
         """
         dynamic_vocab = self.dynamic_vocab
         if dynamic_vocab is None or not dynamic_vocab.bucketing:
@@ -1265,6 +1285,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if mm_input_embeds is not None:
             forward_batch.mm_input_embeds = mm_input_embeds
 
+        # Bound on every path: the bucket bind below needs it whether or not the
+        # DSA seed branch is taken.
+        bs = forward_batch.batch_size
         # Seed the first draft-decode loop from each request's last prefill
         # position. Gather last-per-req before the copy (prefill can be long).
         seed_from_extend = (
@@ -1272,7 +1295,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and not forward_batch.forward_mode.is_idle()
         )
         if seed_from_extend:
-            bs = forward_batch.batch_size
             forward_batch.spec_info.dsa_seed_topk_capture = (
                 self._get_dsa_extend_topk_buf(bs)
             )
@@ -1291,9 +1313,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             if (c := self.draft_runner.canary_manager) is not None
             else contextlib.nullcontext()
         )
-        # Bound to the batch's bucket so this eager extend drafts from the same
-        # head (and topk column space) the bucket graphs were captured against.
-        with canary_ctx, self.draft_vocab_bucket(bs):
+        # Bound to the bucket of the shape the draft-decode graph will replay,
+        # so this eager extend drafts from the same head (and topk column space)
+        # that graph was captured against.
+        with canary_ctx, self.draft_vocab_bucket(self._draft_bucket_bs(bs)):
             logits_output = self.draft_runner.forward(forward_batch).logits_output
         maybe_detect_nan(logits_output.next_token_logits, "draft_extend_for_prefill")
         maybe_detect_inf(logits_output.next_token_logits, "draft_extend_for_prefill")
@@ -1459,9 +1482,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch, select_index
                 )
             else:
-                # Bound to the batch's bucket so this eager extend drafts from
-                # the same head the bucket graphs were captured against.
-                with self.draft_vocab_bucket(forward_batch.batch_size):
+                # Bound to the bucket of the shape the draft-decode graph will
+                # replay, so this eager extend drafts from the same head the
+                # bucket graphs were captured against.
+                with self.draft_vocab_bucket(
+                    self._draft_bucket_bs(forward_batch.batch_size)
+                ):
                     draft_logits_output = self.draft_runner.forward(
                         forward_batch
                     ).logits_output
