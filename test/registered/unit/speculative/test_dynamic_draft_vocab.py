@@ -1,4 +1,5 @@
 import ast
+import contextlib
 import inspect
 import os
 import random
@@ -10,7 +11,10 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.model_executor.runner.base_cuda_graph_runner import BaseCudaGraphRunner
 from sglang.srt.speculative import dynamic_draft_vocab as dyn_mod
+from sglang.srt.speculative import eagle_draft_extend_cuda_graph_runner as extend_mod
+from sglang.srt.speculative import eagle_worker_v2
 from sglang.srt.speculative.dynamic_draft_vocab import (
     DraftHeadBucket,
     DynamicDraftVocab,
@@ -18,6 +22,7 @@ from sglang.srt.speculative.dynamic_draft_vocab import (
     check_buckets_supported,
     parse_bs_buckets,
     warn_buckets_inactive,
+    warn_buckets_unsupported,
 )
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
@@ -25,7 +30,21 @@ from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
 from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
     EAGLEDraftExtendCudaGraphRunner,
 )
+from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import FrozenKVMTPDraftWorker
+from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
+    MultiLayerEagleDraftWorker,
+)
+from sglang.srt.speculative.standalone_worker_v2 import StandaloneDraftWorker
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.kits.attention_unittest.runner_modes.speculative_draft_extend_runner import (
+    _EagleDraftExtendV2WorkerHarness,
+    _EagleDraftExtendWorkerHarness,
+)
+from sglang.test.kits.attention_unittest.runner_modes.speculative_draft_runner import (
+    _bind_bucket_hooks,
+    _EagleDraftWorkerHarness,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -50,6 +69,58 @@ def _ring(dv):
 
 def _pool(dv):
     return set(dv.hot_token_id[dv.num_hot + dv.num_ring :].tolist())
+
+
+def _recency_dv(hot, slots, spec):
+    """A bucketed ``lru`` vocab with three learned tokens in the recency mirror."""
+    dv, _ = _make(hot, slots, config=_cfg(policy="lru", bs_buckets=spec))
+    for token in (40, 41, 42):
+        dv.observe(torch.tensor([token]))
+    dv.compact()
+    return dv
+
+
+def _assert_consistent(tc, dv, head, hot=None):
+    """The map/head/slot_of invariants, shared by the vocab and state tests."""
+    ids = dv.hot_token_id
+    tc.assertEqual(ids.numel(), dv.num_hot + dv.num_slots)
+    tc.assertEqual(torch.unique(ids).numel(), ids.numel())
+    if hot is not None:
+        tc.assertEqual(ids[: dv.num_hot].tolist(), hot[: dv.num_hot])
+    torch.testing.assert_close(dv.head, head[ids], rtol=0, atol=0)
+    dyn = ids[dv.num_hot :]
+    tc.assertEqual(dv.slot_of[dyn].tolist(), list(range(dv.num_slots)), "slots/slot_of")
+    tc.assertTrue(bool((dv.slot_of[ids[: dv.num_hot]] == -3).all()))
+    in_map = torch.zeros(VOCAB, dtype=torch.bool)
+    in_map[ids] = True
+    tc.assertTrue(bool((dv.slot_of[:VOCAB][~in_map] == -1).all()))
+    tc.assertEqual(int(dv.slot_of[VOCAB]), -3)
+
+
+def _worker_attrs_provided(cls):
+    """Names the class (or an srt base) assigns to ``self``, plus its methods."""
+    names = set()
+    for base in cls.__mro__:
+        if not getattr(base, "__module__", "").startswith("sglang.srt."):
+            continue
+        try:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(base)))
+        except (OSError, TypeError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                for target in targets:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "self"
+                    ):
+                        names.add(target.attr)
+        names.update(name for name, value in vars(base).items() if callable(value))
+    return names
 
 
 class _ReferenceFifo:
@@ -106,21 +177,7 @@ class _ReferenceFifo:
 
 class TestDynamicDraftVocab(CustomTestCase):
     def assert_consistent(self, dv, head, hot=None):
-        ids = dv.hot_token_id
-        self.assertEqual(ids.numel(), dv.num_hot + dv.num_slots)
-        self.assertEqual(torch.unique(ids).numel(), ids.numel())
-        if hot is not None:
-            self.assertEqual(ids[: dv.num_hot].tolist(), hot[: dv.num_hot])
-        torch.testing.assert_close(dv.head, head[ids], rtol=0, atol=0)
-        dyn = ids[dv.num_hot :]
-        self.assertEqual(
-            dv.slot_of[dyn].tolist(), list(range(dv.num_slots)), "slots/slot_of"
-        )
-        self.assertTrue(bool((dv.slot_of[ids[: dv.num_hot]] == -3).all()))
-        in_map = torch.zeros(VOCAB, dtype=torch.bool)
-        in_map[ids] = True
-        self.assertTrue(bool((dv.slot_of[:VOCAB][~in_map] == -1).all()))
-        self.assertEqual(int(dv.slot_of[VOCAB]), -3)
+        _assert_consistent(self, dv, head, hot)
 
     def test_prefill_is_unique_and_matches_target_rows(self):
         hot = [0, 1, 2, 3, 10, 11, 12, 13]
@@ -616,9 +673,10 @@ class TestDraftVocabBuckets(CustomTestCase):
             buckets=parse_bs_buckets("1:49152,2:24576,4:16384,8:8192"),
             num_rows=57344,
         )
-        rows_for = lambda bs: DynamicDraftVocab.head_rows_for_bs(
-            owner, bs
-        )  # noqa: E731
+
+        def rows_for(bs):
+            return DynamicDraftVocab.head_rows_for_bs(owner, bs)
+
         self.assertEqual(
             {bs: rows_for(bs) for bs in (1, 2, 3, 4, 5, 7, 8, 9, 1000)},
             {
@@ -731,6 +789,26 @@ class TestDraftVocabBuckets(CustomTestCase):
         all_ids = dv.bucket_hot_token_id(1)
         self.assertEqual(len(set(all_ids.tolist())), all_ids.numel())
         torch.testing.assert_close(dv.head, head[dv.hot_token_id])
+
+    def test_compact_never_materialises_the_wide_head(self):
+        """The refresh writes the head mirror in place, so its peak stays at the
+        mirror itself. Gathering into a temporary first costs an extra
+        ``max_bucket_rows x hidden`` tensor on every scheduled compaction.
+        """
+        dv, _ = self._bucketed()
+        wide = (dv.max_bucket_rows, HIDDEN)
+        built = []
+        real_getitem = torch.Tensor.__getitem__
+
+        def getitem(self_, index):
+            out = real_getitem(self_, index)
+            if isinstance(out, torch.Tensor) and tuple(out.shape) == wide:
+                built.append(tuple(out.shape))
+            return out
+
+        with mock.patch.object(torch.Tensor, "__getitem__", getitem):
+            dv.compact()
+        self.assertEqual(built, [])
 
     def test_narrow_bucket_drops_stale_rows(self):
         dv, head = self._bucketed("1:12,4:3")
@@ -932,12 +1010,7 @@ class TestDraftVocabBucketRunners(CustomTestCase):
     SPEC = "1:12,2:8,4:4"
 
     def _dv(self, spec=SPEC):
-        cfg = _cfg(policy="lru", bs_buckets=spec)
-        dv, _ = _make(self.HOT, self.SLOTS, config=cfg)
-        for token in (40, 41, 42):
-            dv.observe(torch.tensor([token]))
-        dv.compact()
-        return dv
+        return _recency_dv(self.HOT, self.SLOTS, spec)
 
     def _buffer_stub(self, dv):
         calls = []
@@ -949,9 +1022,12 @@ class TestDraftVocabBucketRunners(CustomTestCase):
         stub = SimpleNamespace(
             eagle_worker=SimpleNamespace(dynamic_vocab=dv),
             model_runner=SimpleNamespace(
-                graph_shared_output=SimpleNamespace(get_logits_buffer=get_logits_buffer)
+                graph_shared_output=SimpleNamespace(
+                    get_logits_buffer=get_logits_buffer, max_rows=32
+                )
             ),
             max_bs=8,
+            captured_req_width=4,
         )
         return stub, calls
 
@@ -1004,6 +1080,470 @@ class TestDraftVocabBucketRunners(CustomTestCase):
             self.assertEqual(lm_head.weight.shape, (dv.max_bucket_rows, HIDDEN))
             self.assertEqual(worker.hot_token_id.numel(), dv.num_rows)
             seen.clear()
+
+
+class _StopAtDraftForward(RuntimeError):
+    """Ends an eager draft-extend at the head bind, before the draft forward."""
+
+
+class _StopAtForwardBatch(RuntimeError):
+    """Ends a capture right after the logits buffer has been picked."""
+
+
+def _graph_stub(capture_bs):
+    """A draft-decode runner stand-in with the ladder the real runner pads to."""
+    if capture_bs is None:
+        return None
+    runner = SimpleNamespace(capture_bs=list(capture_bs))
+    runner._pad_to_bucket = BaseCudaGraphRunner._pad_to_bucket
+    return runner
+
+
+def _probe_worker(dv, capture_bs):
+    """A worker that reaches the real eager draft-extend binds and stops there.
+
+    Built with ``__new__`` and no ``__init__``, the style this module already
+    documents for harnesses: only the fields the two eager draft-extend forwards
+    read before the head bind are set, and the stub forward records what the head
+    was bound to and raises, so nothing past the bind runs.
+    """
+    worker = object.__new__(EagleDraftWorker)
+    worker.draft_runtime = SimpleNamespace(note_draft_extend=lambda: None)
+    worker.dynamic_vocab = dv
+    worker.draft_lm_head = None if dv is None else SimpleNamespace(weight=dv.draft_head)
+    worker.hot_token_id = None if dv is None else dv.draft_hot_token_id
+    worker.speculative_algorithm = SimpleNamespace(is_standalone=lambda: False)
+    worker.seed_dsa_topk_from_draft_extend = False
+    worker.plan_stream = None
+    worker.plan_stream_ctx = contextlib.nullcontext()
+    worker.cuda_graph_runner_for_draft_extend = None
+    worker.speculative_num_draft_tokens = 4
+    worker.device = torch.device("cpu")
+    seen = {}
+
+    def forward(_forward_batch):
+        seen["rows"] = int(worker.hot_token_id.shape[0])
+        seen["weight_rows"] = int(worker.draft_lm_head.weight.shape[0])
+        raise _StopAtDraftForward("stopped at the draft forward")
+
+    worker.draft_runner = SimpleNamespace(canary_manager=None, forward=forward)
+    worker.cuda_graph_runner = _graph_stub(capture_bs)
+    return worker, seen
+
+
+def _callee_names(func, name):
+    """Line numbers of the calls to ``name`` (bare or attribute) inside ``func``."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        called = fn.id if isinstance(fn, ast.Name) else getattr(fn, "attr", None)
+        if called == name:
+            found.append(node.lineno)
+    return found
+
+
+def _attrs_read_off_eagle_worker(runner_cls):
+    """Names the runner reads off ``self.eagle_worker`` in its own source."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(runner_cls)))
+    names = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute):
+            continue
+        owner = node.value
+        if (
+            isinstance(owner, ast.Attribute)
+            and owner.attr == "eagle_worker"
+            and isinstance(owner.value, ast.Name)
+            and owner.value.id == "self"
+        ):
+            names.add(node.attr)
+    return names
+
+
+class TestEagerDraftExtendBind(CustomTestCase):
+    """The eager draft-extend forwards bind the head of the shape they feed.
+
+    Nothing entered these two worker forwards before, which is how
+    ``draft_vocab_bucket(bs)`` shipped with ``bs`` bound only on the DSA-seed
+    path (every prefill died on it), and why a bind to the raw batch size
+    disagreed with the padded shape the draft-decode graph replays.
+    """
+
+    HOT = [0, 1, 2, 3]
+    SLOTS = 8
+    # bs 3 rounds up to 4 on the capture ladder, and the two buckets are 8 and 4
+    # rows, so a bind to the raw batch size is visible in the recorded width.
+    SPEC = "1:12,3:8,8:4"
+    CAPTURE_BS = [1, 2, 4, 8]
+
+    def _prefill(self, worker, bs):
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+            input_ids=torch.arange(bs * 2, dtype=torch.int64),
+            extend_lens=[2] * bs,
+            spec_info=None,
+        )
+        forward_batch = SimpleNamespace(
+            batch_size=bs,
+            forward_mode=batch.forward_mode,
+            extend_seq_lens=torch.full((bs,), 2, dtype=torch.int64),
+            spec_info=SimpleNamespace(),
+        )
+        with (
+            mock.patch.object(
+                eagle_worker_v2,
+                "ForwardBatch",
+                SimpleNamespace(init_new=lambda *args, **kwargs: forward_batch),
+            ),
+            mock.patch.object(
+                eagle_worker_v2,
+                "_eagle_prefill_tail_tokens",
+                lambda batch_, next_: torch.arange(bs, dtype=torch.int64),
+            ),
+        ):
+            with self.assertRaises(_StopAtDraftForward):
+                worker._draft_extend_for_prefill(
+                    batch,
+                    torch.zeros(bs * 2, HIDDEN),
+                    torch.arange(4, 4 + bs, dtype=torch.int64),
+                )
+
+    def _decode(self, worker, bs):
+        tokens = torch.arange(bs * 4, dtype=torch.int64) % VOCAB
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+            seq_lens=[10] * bs,
+        )
+        batch_result = SimpleNamespace(
+            prepared_draft_extend_inputs=(
+                torch.full((bs,), 1, dtype=torch.int64),
+                torch.full((bs,), 3, dtype=torch.int64),
+                tokens,
+            ),
+            logits_output=SimpleNamespace(hidden_states=torch.zeros(bs * 4, HIDDEN)),
+            accept_lens=torch.full((bs,), 2, dtype=torch.int64),
+            next_token_ids=tokens,
+        )
+        forward_batch = SimpleNamespace(
+            batch_size=bs,
+            input_ids=torch.arange(bs, dtype=torch.int64),
+            spec_info=SimpleNamespace(),
+        )
+        with mock.patch.object(
+            eagle_worker_v2,
+            "prepare_for_draft_extend",
+            lambda *args, **kwargs: forward_batch,
+        ):
+            with self.assertRaises(_StopAtDraftForward):
+                worker._draft_extend_for_decode(batch, batch_result)
+
+    def test_prefill_binds_the_bucket_of_the_replayed_shape(self):
+        dv = _recency_dv(self.HOT, self.SLOTS, self.SPEC)
+        worker, seen = _probe_worker(dv, self.CAPTURE_BS)
+        self._prefill(worker, 3)
+        # The next draft-decode round replays the bs 4 graph: 4 rows, not the 8
+        # the raw batch size would have picked.
+        self.assertEqual(seen["rows"], 4)
+        self.assertEqual(seen["weight_rows"], 4)
+        self.assertEqual(seen["rows"], dv.head_rows_for_bs(4))
+
+    def test_decode_eager_binds_the_bucket_of_the_replayed_shape(self):
+        dv = _recency_dv(self.HOT, self.SLOTS, self.SPEC)
+        worker, seen = _probe_worker(dv, self.CAPTURE_BS)
+        self._decode(worker, 3)
+        self.assertEqual(seen["rows"], 4)
+        self.assertEqual(seen["weight_rows"], 4)
+
+    def test_without_draft_graphs_the_raw_batch_size_decides(self):
+        dv = _recency_dv(self.HOT, self.SLOTS, self.SPEC)
+        worker, seen = _probe_worker(dv, None)
+        self._prefill(worker, 3)
+        # No captured graph means no baked map to agree with.
+        self.assertEqual(seen["rows"], dv.head_rows_for_bs(3))
+        self.assertEqual(seen["rows"], 8)
+
+    def test_buckets_off_binds_the_whole_head(self):
+        dv = _recency_dv(self.HOT, self.SLOTS, "")
+        for capture_bs in (self.CAPTURE_BS, None):
+            for run in (self._prefill, self._decode):
+                worker, seen = _probe_worker(dv, capture_bs)
+                run(worker, 3)
+                self.assertEqual(seen["rows"], dv.num_rows)
+                self.assertEqual(seen["weight_rows"], dv.num_rows)
+
+    def test_head_is_restored_when_the_forward_raises(self):
+        dv = _recency_dv(self.HOT, self.SLOTS, self.SPEC)
+        for run in (self._prefill, self._decode):
+            worker, seen = _probe_worker(dv, self.CAPTURE_BS)
+            run(worker, 3)
+            self.assertEqual(seen["rows"], 4)
+            self.assertEqual(worker.hot_token_id.numel(), dv.num_rows)
+            self.assertEqual(
+                tuple(worker.draft_lm_head.weight.shape), (dv.max_bucket_rows, HIDDEN)
+            )
+
+    def test_eager_bind_matches_what_the_graph_of_that_shape_captured(self):
+        dv = _recency_dv(self.HOT, self.SLOTS, self.SPEC)
+        for bs in range(1, 9):
+            worker, seen = _probe_worker(dv, self.CAPTURE_BS)
+            self._prefill(worker, bs)
+            padded = worker._draft_bucket_bs(bs)
+            self.assertGreaterEqual(padded, bs)
+            self.assertLessEqual(padded, self.CAPTURE_BS[-1])
+            self.assertEqual(seen["rows"], dv.head_rows_for_bs(padded))
+
+
+class TestHarnessWorkerContract(CustomTestCase):
+    """The hand-modelled attention-unittest workers keep the runner contract.
+
+    Both draft runners read the bucket hooks straight off the worker, so the kit
+    that builds a worker by hand has to model them: capture used to die on the
+    missing attribute before the kit bound the real (bucketless) hooks.
+    """
+
+    def test_bucketless_worker_reports_no_buckets(self):
+        worker = SimpleNamespace()
+        _bind_bucket_hooks(worker)
+        self.assertIsNone(worker.dynamic_vocab)
+        self.assertIsNone(worker.draft_head_rows_for_bs(4))
+        with worker.draft_vocab_bucket(4) as rows:
+            self.assertIsNone(rows)
+
+    def test_capture_runs_unbound_on_a_bucketless_worker(self):
+        worker = SimpleNamespace()
+        _bind_bucket_hooks(worker)
+        seen = []
+
+        def impl(size, forward, variant_label=None, attention_variant=None):
+            seen.append(size)
+            return "graph"
+
+        for runner_cls in (
+            EAGLEDraftCudaGraphRunner,
+            EAGLEDraftExtendCudaGraphRunner,
+        ):
+            stub = SimpleNamespace(eagle_worker=worker, _capture_one_shape_impl=impl)
+            got = runner_cls.capture_one_shape(stub, 2, forward=None)
+            self.assertEqual(got, "graph")
+        self.assertEqual(seen, [2, 2])
+
+
+class TestLogitsBufferSelection(CustomTestCase):
+    """The bucket-width logits buffer the captured head writes into."""
+
+    HOT = [0, 1, 2, 3]
+    SLOTS = 8
+    SPEC = "1:12,3:8,8:4"
+
+    def _buffers(self, rows_by_width):
+        wide = torch.zeros(8, VOCAB)
+        return (
+            SimpleNamespace(
+                next_token_logits_buffer=wide,
+                global_num_tokens_gpu=None,
+                global_num_tokens_for_logprob_gpu=None,
+                dsa_seed_topk_capture=None,
+                hidden_states=torch.zeros(32, HIDDEN),
+                input_ids=torch.zeros(32, dtype=torch.int64),
+                mamba_track_indices=None,
+                mrope_positions=torch.zeros(3, 32, dtype=torch.int64),
+                num_accept_tokens=torch.zeros(8, dtype=torch.int64),
+                num_correct_drafts=torch.zeros(8, dtype=torch.int64),
+                out_cache_loc=torch.zeros(32, dtype=torch.int64),
+                positions=torch.zeros(32, dtype=torch.int64),
+                req_pool_indices=torch.zeros(8, dtype=torch.int64),
+                seq_lens=torch.zeros(8, dtype=torch.int64),
+                seq_lens_cpu=torch.zeros(8, dtype=torch.int64),
+                extend_seq_lens=torch.full((8,), 4, dtype=torch.int64),
+                select_index=torch.zeros(8, dtype=torch.int64),
+            ),
+            rows_by_width,
+        )
+
+    def test_selected_buffer_matches_the_captured_head_width(self):
+        by_rows = {4: torch.zeros(8, 4), 8: torch.zeros(8, 8)}
+        buffers, by_rows = self._buffers(by_rows)
+        stub = SimpleNamespace(logits_buffers_by_rows=by_rows)
+        rows = EAGLEDraftExtendCudaGraphRunner._logits_buffer_for_rows
+        self.assertIs(rows(stub, buffers, None), buffers.next_token_logits_buffer)
+        self.assertIs(rows(stub, buffers, 4), by_rows[4])
+        self.assertEqual(tuple(rows(stub, buffers, 8).shape), (8, 8))
+
+    def test_capture_asks_for_the_buffer_of_its_own_head_rows(self):
+        dv = _recency_dv(self.HOT, self.SLOTS, self.SPEC)
+        widths = {rows for _, rows in dv.buckets}
+        by_rows = {w: torch.zeros(8, w) for w in widths}
+        buffers, by_rows = self._buffers(by_rows)
+        worker, _ = _probe_worker(dv, None)
+        asked = {}
+        stub = SimpleNamespace(
+            buffers=buffers,
+            captured_req_width=4,
+            extend_seq_lens_cpu=[4] * 8,
+            require_mlp_tp_gather=False,
+            require_attn_tp_gather=False,
+            attn_dp_size=1,
+            logits_buffers_by_rows=by_rows,
+            eagle_worker=worker,
+            forward_mode=SimpleNamespace(),
+            model_runner=SimpleNamespace(spec_algorithm=SimpleNamespace()),
+        )
+        real = EAGLEDraftExtendCudaGraphRunner._logits_buffer_for_rows
+
+        def select(buffers_, head_rows):
+            asked["head_rows"] = head_rows
+            return real(stub, buffers_, head_rows)
+
+        stub._logits_buffer_for_rows = select
+        with mock.patch.object(
+            extend_mod, "ForwardBatch", mock.Mock(side_effect=_StopAtForwardBatch)
+        ):
+            with self.assertRaises(_StopAtForwardBatch):
+                EAGLEDraftExtendCudaGraphRunner._capture_one_shape_impl(stub, 3, None)
+        # bs 3 captured an 8-row head, so it must get the 8-column buffer: a
+        # narrower one makes the baked head write past it.
+        self.assertEqual(asked["head_rows"], dv.head_rows_for_bs(3))
+        self.assertEqual(tuple(by_rows[8].shape), (8, 8))
+
+
+class TestBucketCallSites(CustomTestCase):
+    """Bookkeeping: the bucket hooks stay wired to every side that needs them.
+
+    Extending the ladder touches the worker, both runners, the hand-modelled kit
+    workers and the boot gate of the workers that cannot bucket; a diff that
+    updates one of those sides and not the others used to pass silently.
+    """
+
+    def test_runners_read_only_real_worker_attributes(self):
+        read = set()
+        for runner_cls in (EAGLEDraftCudaGraphRunner, EAGLEDraftExtendCudaGraphRunner):
+            read |= _attrs_read_off_eagle_worker(runner_cls)
+        # The two hooks the capture path needs; a new one must be modelled too.
+        self.assertIn("draft_vocab_bucket", read)
+        self.assertIn("draft_head_rows_for_bs", read)
+        provided = _worker_attrs_provided(EagleDraftWorker)
+        missing = sorted(name for name in read if name not in provided)
+        self.assertEqual(missing, [], "runners read worker state nothing provides")
+
+    def test_kit_harnesses_bind_the_bucket_hooks(self):
+        for cls in (
+            _EagleDraftWorkerHarness,
+            _EagleDraftExtendWorkerHarness,
+            _EagleDraftExtendV2WorkerHarness,
+        ):
+            with self.subTest(harness=cls.__name__):
+                self.assertTrue(
+                    _callee_names(cls.__init__, "_bind_bucket_hooks"),
+                    f"{cls.__name__} no longer models the bucket hooks",
+                )
+
+    def test_bypassed_workers_gate_the_ladder_at_boot(self):
+        for cls, method in (
+            (StandaloneDraftWorker, "init_lm_head"),
+            (MultiLayerEagleDraftWorker, "init_lm_head"),
+            (FrozenKVMTPDraftWorker, "__init__"),
+        ):
+            with self.subTest(worker=cls.__name__, method=method):
+                self.assertTrue(
+                    _callee_names(getattr(cls, method), "warn_buckets_unsupported"),
+                    f"{cls.__name__}.{method} can silently ignore a bucket ladder",
+                )
+
+    def test_eager_binds_are_named_by_the_hook_they_use(self):
+        doc = inspect.getsource(EagleDraftWorker.draft_vocab_bucket)
+        for method in ("_draft_extend_for_prefill", "_draft_extend_for_decode"):
+            with self.subTest(method=method):
+                self.assertTrue(
+                    _callee_names(
+                        getattr(EagleDraftWorker, method), "draft_vocab_bucket"
+                    ),
+                    f"{method} no longer binds the bucket head",
+                )
+                # The hook's docstring is the caller list; keep it honest.
+                self.assertIn(method, doc)
+
+
+class TestBypassedWorkerBootGate(CustomTestCase):
+    """A ladder set for a worker that can never bucket is reported, not lost.
+
+    Three draft workers share the target head and build no dynamic vocabulary, so
+    the environment variable would have had no effect and no one would have said
+    so at boot.
+    """
+
+    def _run(self, spec, worker):
+        with (
+            mock.patch.object(
+                dyn_mod.envs.SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS, "get", lambda: spec
+            ),
+            mock.patch.object(dyn_mod, "logger") as log,
+        ):
+            warn_buckets_unsupported(worker)
+        return log
+
+    def test_warns_and_names_the_worker_when_the_ladder_is_set(self):
+        log = self._run("1:12,2:8", "StandaloneDraftWorker")
+        message = log.warning.call_args[0][0]
+        self.assertIn("StandaloneDraftWorker", message)
+        self.assertIn("has no effect", message)
+
+    def test_stays_quiet_when_no_ladder_is_configured(self):
+        for spec in ("", "   "):
+            with self.subTest(spec=spec):
+                self._run(
+                    spec, "MultiLayerEagleDraftWorker"
+                ).warning.assert_not_called()
+
+
+class TestVocabStateTolerance(CustomTestCase):
+    """A damaged recency table must not cost the whole warm start."""
+
+    HOT = [0, 1, 2, 3]
+    SLOTS = 8
+    SPEC = "1:12,3:8,8:4"
+
+    def _saved(self, d, tamper=None):
+        cfg = _cfg(policy="lru", state_dir=d, bs_buckets=self.SPEC)
+        dv, _ = _make(self.HOT, self.SLOTS, config=cfg)
+        dv.observe(torch.tensor([40, 41]), output=True)
+        dv.save_state()
+        path = cfg_path(d)
+        if tamper is not None:
+            state = torch.load(path, weights_only=True)
+            tamper(state)
+            torch.save(state, path)
+        return cfg
+
+    def test_bad_tok_use_keeps_ring_and_pool(self):
+        def tamper(state):
+            self.assertIsNotNone(state.get("tok_use"))
+            state["tok_use"] = torch.zeros(VOCAB + 1, dtype=torch.float32)
+
+        with tempfile.TemporaryDirectory() as d:
+            cfg = self._saved(d, tamper)
+            with mock.patch.object(dyn_mod, "logger") as log:
+                dv, head = _make(self.HOT, self.SLOTS, config=cfg)
+            self.assertEqual(_pool(dv) & {40, 41}, {40, 41})
+            # Only the learned bucket order is gone, and the loader says so.
+            self.assertEqual(float(dv._tok_use.max()), 0.0)
+            self.assertIsNone(dv._loaded_tok_use)
+            _assert_consistent(self, dv, head, self.HOT)
+            self.assertTrue(
+                any("tok_use" in str(call) for call in log.warning.call_args_list)
+            )
+
+    def test_good_tok_use_is_restored_and_not_pinned(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = self._saved(d)
+            dv, head = _make(self.HOT, self.SLOTS, config=cfg)
+            self.assertGreater(float(dv._tok_use.max()), 0.0)
+            # The restored table is consumed by _init_buckets, not held: a loaded
+            # tensor kept for the life of the vocab would pin it on every restart.
+            self.assertIsNone(dv._loaded_tok_use)
+            _assert_consistent(self, dv, head, self.HOT)
 
 
 if __name__ == "__main__":
