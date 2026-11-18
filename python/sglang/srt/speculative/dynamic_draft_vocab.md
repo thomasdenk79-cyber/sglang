@@ -11,7 +11,7 @@ Self-learning draft LM head for EAGLE/MTP with `--speculative-token-map`
 - [Persistence and profiles](#persistence-and-profiles)
 - [Smaller static maps](#smaller-static-maps)
 - [CUDA graphs and host syncs](#cuda-graphs-and-host-syncs)
-- [Future: head-size buckets](#future-head-size-buckets)
+- [Head-size buckets](#head-size-buckets)
 
 ## Row layout
 The draft head is `target_head[ids]` in one fixed buffer:
@@ -70,6 +70,8 @@ All names are prefixed `SGLANG_SPEC_DYNAMIC_VOCAB_`. Definitions: `environ.py`.
 | `PROFILE` | default | state file `dvocab-<PROFILE>.pt` |
 | `SAVE_INTERVAL` | 300 | seconds between background saves |
 | `METRICS` | 0 | coverage counters and log suffix |
+| `BS_BUCKETS` | "" | head rows per batch size, `1:49152,8:8192`; empty = off |
+| `COMPACT_EVERY` | 16 | committing rounds between recency compactions |
 
 ## Metrics
 With `METRICS=1`, the decode log line gets a suffix like this:
@@ -115,6 +117,8 @@ The draft graphs capture the head tensor and `hot_token_id` pointers. Because of
 - All updates are in place in fixed buffers.
 - Shapes never change.
 - Commit is vectorized torch with no `.item()` or host sync on the decode path.
+- Compaction (head-size buckets) is one `argsort` plus two gathers into fixed
+  buffers, so it is capture-safe and sync-free as well.
 
 Kernel cost per commit, roughly:
 - fifo: about 25 small kernels
@@ -124,11 +128,22 @@ Kernel cost per commit, roughly:
 
 That is about 75–200 µs of GPU time per commit; `COMMIT_EVERY` amortizes it.
 
-## Future: head-size buckets
-This is not implemented.
+## Head-size buckets
+The draft head is rarely the whole live set: a batch of 8 draft tokens does not need to score 57k rows. With `BS_BUCKETS` set, the draft graphs are captured per (batch size, head rows) pair and read `head[:K(bs)]`, so the draft GEMM scales with the batch instead of with the vocabulary.
 
-The real compute saving from a smaller active set would come from capturing the draft graphs per head-size bucket and using `head[:bucket]`. It needs:
-- per-bucket captures in the draft decode and draft-extend runners;
-- sliced logits buffers and `hot_token_id`;
-- compaction that keeps live rows as a prefix;
-- bucket switches between batches, with hysteresis.
+| bs | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| rows | 49152 | 24576 | 16384 | 8192 |
+
+That table is `SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS="1:49152,2:24576,4:16384,8:8192"`, where each entry is `bs:rows`. Lookup takes the entry with the largest threshold `<= bs` (below the smallest threshold the first entry applies), so the choice is a pure function of `bs`: no hysteresis, and a shape is captured once per bucket. Empty (default) means every batch drafts from the full head, which is the pre-bucket behaviour with no extra allocation at all.
+
+### How the prefix stays valid
+`compact()` sorts the live rows by last use into a mirror buffer (`_c_ids`, `_c_rows`): most recently used first, never-used rows last in layout order, ties broken by layout position so the order is stable across calls. Every bucket is a prefix view of that one mirror, so all bucket pointers are aliases of the same storage and the graphs captured against them keep working after later compactions. `observe()` stamps the last use of each token; `commit()` refreshes the mirror every `COMPACT_EVERY` committing rounds, which keeps the sort off the decode critical path.
+
+The workers read the mirror, not the working layout: `draft_head` and `draft_hot_token_id` are the widest bucket, and `draft_vocab_bucket(bs)` narrows both to `K(bs)` for the duration of a capture. The draft-extend runner keeps one logits buffer per distinct bucket width, because the captured lm head writes exactly `K(bs)` columns.
+
+### Costs and limits
+- One extra copy of `max(K)` head rows plus the id column; one logits buffer (`max_bs x K`, fp32) per distinct `K`.
+- `K` may not exceed the live row count, and bucket specs are validated at boot.
+- Not supported with `--speculative-use-rejection-sampling`, which needs one `q` buffer spanning the whole head; the combination fails at boot instead of drafting a wrong `q`.
+- What it saves is the draft head GEMM only; the target verify dominates the round, so expect a fraction-of-the-round gain, and measure before sizing the buckets.
