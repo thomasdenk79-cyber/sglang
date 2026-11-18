@@ -47,6 +47,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.speculative.dynamic_draft_vocab import draft_vocab_ladder
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_utils import get_draft_recurrent_hidden_state_spec
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
@@ -433,6 +434,13 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         view aliases the recency mirror, so the recorded pointers stay valid after
         the bind is released.
         """
+        if draft_vocab_ladder(self.eagle_worker) is None:
+            # No ladder: the pre-bucketing capture, which read nothing off the
+            # worker. Hand-modelled workers own no bucket hooks -- the pre-existing
+            # inkling test builds one as a bare namespace and captures with it.
+            return self._capture_one_shape_impl(
+                size, forward, variant_label, attention_variant
+            )
         with self.eagle_worker.draft_vocab_bucket(size):
             return self._capture_one_shape_impl(
                 size, forward, variant_label, attention_variant

@@ -468,6 +468,13 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         attention_variant: Optional[str] = None,
     ):
         """Capture one shape with the draft head narrowed to this batch's bucket."""
+        if draft_vocab_ladder(self.eagle_worker) is None:
+            # No ladder: the pre-bucketing capture, which read nothing off the
+            # worker. Hand-modelled workers own no bucket hooks -- the pre-existing
+            # inkling test builds one as a bare namespace and captures with it.
+            return self._capture_one_shape_impl(
+                size, forward, variant_label, attention_variant
+            )
         with self.eagle_worker.draft_vocab_bucket(size):
             return self._capture_one_shape_impl(
                 size, forward, variant_label, attention_variant
@@ -515,7 +522,13 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         num_correct_drafts = buffers.num_correct_drafts[:bs]
         num_accept_tokens = buffers.num_accept_tokens[:bs]
         select_index = buffers.select_index[:bs]
-        head_rows = self.eagle_worker.draft_head_rows_for_bs(bs)
+        # The width is asked for only where a ladder exists: off, this stays the
+        # pre-bucketing capture, which read no bucket hook off the worker. None
+        # selects the stock full-width buffer.
+        ladder = draft_vocab_ladder(self.eagle_worker)
+        head_rows = (
+            None if ladder is None else self.eagle_worker.draft_head_rows_for_bs(bs)
+        )
         next_token_logits_buffer = self._logits_buffer_for_rows(buffers, head_rows)[:bs]
 
         # The worker samples only the last accepted row from each request.
