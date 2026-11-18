@@ -425,9 +425,16 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     def _build_logits_buffers(self, vocab_size: int) -> Dict[int, torch.Tensor]:
         """Draft logits buffers keyed by column count (one per head-size bucket)."""
         dynamic_vocab = getattr(self.eagle_worker, "dynamic_vocab", None)
-        widths = {vocab_size}
-        if dynamic_vocab is not None and dynamic_vocab.bucketing:
-            widths = {rows for _, rows in dynamic_vocab.buckets}
+        if dynamic_vocab is None or not dynamic_vocab.bucketing:
+            # No ladder: the stock single full-width buffer. max_rows belongs to
+            # the bucketed branch only; runners without a bucketing worker (and
+            # the pre-existing CPU tests' pool stubs) carry no such attribute.
+            return {
+                vocab_size: self.model_runner.graph_shared_output.get_logits_buffer(
+                    vocab_size, rows=self.max_bs
+                )
+            }
+        widths = {rows for _, rows in dynamic_vocab.buckets}
         # The pool allocates one persistent (max_rows, width) fp32 tensor per
         # width and hands back a [:rows] view, so what an operator pays for is
         # max_rows tall (max capture bs x tokens per req), not the max_bs view
