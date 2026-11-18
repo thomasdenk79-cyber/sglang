@@ -256,6 +256,23 @@ def warn_buckets_unsupported(worker: str) -> None:
     )
 
 
+def draft_vocab_ladder(worker) -> Optional["DynamicDraftVocab"]:
+    """The worker's bucket ladder, or None when it runs without one.
+
+    The single answer to "may I ask this worker about buckets", asked *before*
+    any bucket hook is read. Off, the capture and eager paths must leave the
+    worker untouched: no ``draft_vocab_bucket``/``draft_head_rows_for_bs`` call,
+    no pool field the pre-bucketing code never read. Hand-modelled workers (the
+    pre-existing attention tests build one as a bare namespace carrying a couple
+    of fields) own neither hook, and only a CUDA-less path can tell a
+    "no ladder" read from a missing attribute.
+    """
+    dynamic_vocab = getattr(worker, "dynamic_vocab", None)
+    if dynamic_vocab is None or not dynamic_vocab.bucketing:
+        return None
+    return dynamic_vocab
+
+
 class DraftHeadBucket:
     """Bind a draft model's lm head and draft-to-target map to one bucket, briefly.
 

@@ -80,6 +80,7 @@ from sglang.srt.speculative.dynamic_draft_vocab import (
     DynamicDraftVocab,
     DynamicVocabConfig,
     check_buckets_supported,
+    draft_vocab_ladder,
     warn_buckets_inactive,
 )
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
@@ -526,8 +527,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         batch fields the stock forward never read (the pre-existing CPU unit
         tests stub neither).
         """
-        dynamic_vocab = self.dynamic_vocab
-        return dynamic_vocab is not None and dynamic_vocab.bucketing
+        return draft_vocab_ladder(self) is not None
 
     def _draft_bucket_bs(self, bs: int) -> int:
         """The batch size the draft-decode graph will run this batch at.

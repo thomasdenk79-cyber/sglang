@@ -48,6 +48,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.speculative.draft_checkpoint import refresh_track_indices, track_indices
+from sglang.srt.speculative.dynamic_draft_vocab import draft_vocab_ladder
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
 from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
@@ -424,8 +425,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
     def _build_logits_buffers(self, vocab_size: int) -> Dict[int, torch.Tensor]:
         """Draft logits buffers keyed by column count (one per head-size bucket)."""
-        dynamic_vocab = getattr(self.eagle_worker, "dynamic_vocab", None)
-        if dynamic_vocab is None or not dynamic_vocab.bucketing:
+        ladder = draft_vocab_ladder(self.eagle_worker)
+        if ladder is None:
             # No ladder: the stock single full-width buffer. max_rows belongs to
             # the bucketed branch only; runners without a bucketing worker (and
             # the pre-existing CPU tests' pool stubs) carry no such attribute.
@@ -434,7 +435,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                     vocab_size, rows=self.max_bs
                 )
             }
-        widths = {rows for _, rows in dynamic_vocab.buckets}
+        widths = {rows for _, rows in ladder.buckets}
         # The pool allocates one persistent (max_rows, width) fp32 tensor per
         # width and hands back a [:rows] view, so what an operator pays for is
         # max_rows tall (max capture bs x tokens per req), not the max_bs view
