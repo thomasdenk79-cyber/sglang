@@ -750,6 +750,46 @@ class TestDraftVocabBuckets(CustomTestCase):
             dv.commit()
         self.assertEqual(dv._compactions, base + 4)
 
+    def test_empty_commits_never_compact(self):
+        # observe() skips empty batches without advancing _observes, so a commit
+        # that observed nothing must not re-trigger the sort either -- not even
+        # while _observes sits on the compact_every multiple (hermes B1).
+        dv, _ = self._bucketed(compact_every=3)
+        base = dv._compactions  # the constructor compacts once
+        for _ in range(5):
+            dv.stage(torch.tensor([]))
+            dv.commit()
+        self.assertEqual(dv._observes, 0)
+        self.assertEqual(dv._compactions, base)
+        for _ in range(3):
+            dv.stage(torch.tensor([45, 46, 47, 48]))
+            dv.commit()
+        self.assertEqual(dv._observes, 3)
+        self.assertEqual(dv._compactions, base + 1)
+        for _ in range(5):
+            dv.stage(torch.tensor([]))
+            dv.commit()
+        self.assertEqual(dv._compactions, base + 1)
+
+    def test_mirror_staleness_window_both_directions(self):
+        # With compaction effectively disabled, the mirror must be stale in BOTH
+        # directions, so the COMPACT_EVERY trade-off is pinned behaviour:
+        # a newly admitted row is not draftable from the buckets...
+        dv, _ = self._bucketed(compact_every=1000)
+        dv.observe(torch.tensor([55]))
+        self.assertIn(55, set(dv.hot_token_id.tolist()))
+        self.assertNotIn(55, set(dv.bucket_hot_token_id(1).tolist()))
+        # ...and a row evicted from the live head stays draftable through it.
+        dv.observe(torch.tensor([40]))
+        dv.compact()  # 40 enters the mirror while still live
+        self.assertIn(40, set(dv.bucket_hot_token_id(1).tolist()))
+        for token in range(41, 51):  # fresher rows push 40 out of the lru pool
+            dv.observe(torch.tensor([token]))
+        self.assertNotIn(40, set(dv.hot_token_id.tolist()))
+        self.assertIn(40, set(dv.bucket_hot_token_id(1).tolist()))
+        dv.compact()
+        self.assertNotIn(40, set(dv.bucket_hot_token_id(1).tolist()))
+
     def test_bucket_logits_map_back_to_their_tokens(self):
         dv, head = self._bucketed()
         for token in (40, 41, 42, 43):

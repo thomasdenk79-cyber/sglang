@@ -2015,7 +2015,9 @@ class Envs:
     # bit-identical to the full head). Rows must be non-increasing in bs.
     SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS = EnvStr("")
     # Recompute that recency prefix every n committing rounds (off the critical
-    # path: the copy into the captured buffers costs one rows x hidden gather).
+    # path: one argsort plus two in-place gathers, no temporary). The buckets
+    # lag the live head by up to n rounds: rows admitted in the window are not
+    # draftable from them, rows evicted in the window stay draftable.
     SGLANG_SPEC_DYNAMIC_VOCAB_COMPACT_EVERY = EnvInt(16)
     # Build the Qwen4-Exp MTP draft's embed_tokens / lm_head as one-row
     # placeholders: the EAGLE worker replaces both with the target's tensors

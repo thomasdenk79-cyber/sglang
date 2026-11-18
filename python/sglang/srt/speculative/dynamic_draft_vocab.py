@@ -459,18 +459,27 @@ class DynamicDraftVocab:
     def compact(self) -> None:
         """Refresh the recency-ordered prefix the bucket graphs read.
 
-        Fixed-shape device ops only (one ``argsort`` plus two gathers into the
-        mirror buffers), so it is capture-safe and needs no host sync. Rows of
-        never-used tokens carry use 0 and keep their layout order among ties,
-        which puts the static map first on a cold start.
+        Fixed-shape device ops only -- one ``argsort`` plus two ``index_select``
+        gathers written straight into the mirror buffers with ``out=``, so a
+        refresh allocates no ``max_bucket_rows x hidden`` temporary -- and no
+        host sync, so it is capture-safe. Rows of never-used tokens carry use 0
+        and keep their layout order among ties, which puts the static map first
+        on a cold start.
+
+        The mirror lags the live head by up to ``compact_every`` committing
+        rounds: a token admitted after one refresh is not draftable from the
+        buckets until the next, and rows the ring or pool has already evicted
+        stay draftable through the window. That staleness is the price of
+        keeping the sort off the critical path; lower ``compact_every`` to
+        shrink the window, raise it to shrink the cost.
         """
         if not self.buckets:
             return
         live = self._ids[: self.num_rows]
         use = self._tok_use[live]
         order = torch.argsort(-use, stable=True)[: self.max_bucket_rows]
-        self._c_ids.copy_(self._ids[order])
-        self._c_rows.copy_(self._rows[order])
+        torch.index_select(self._ids, 0, order, out=self._c_ids)
+        torch.index_select(self._rows, 0, order, out=self._c_rows)
         self._compactions += 1
 
     def bucket_bind(self, bs: int, lm_head, worker) -> "DraftHeadBucket":
@@ -515,8 +524,17 @@ class DynamicDraftVocab:
             return
         pending, out = self._pending, self._pending_out
         self._pending = self._pending_out = None
+        observes_before = self._observes
         self.observe(pending, out)
-        if self.bucketing and self._observes % self.config.compact_every == 0:
+        # Compact only after a round that really observed tokens: observe()
+        # returns early on an empty batch without touching _observes, and the
+        # modulo test on an unmoved counter would rerun the full sort on every
+        # empty commit once _observes sits on a multiple (including 0 at boot).
+        if (
+            self.bucketing
+            and self._observes != observes_before
+            and self._observes % self.config.compact_every == 0
+        ):
             self.compact()
 
     @torch.no_grad()
