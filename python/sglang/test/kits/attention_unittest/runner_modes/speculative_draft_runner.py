@@ -160,6 +160,20 @@ class _TinyDraftModel(nn.Module):
         raise RuntimeError("EAGLEDraftCudaGraphRunner should call worker.draft_forward")
 
 
+def _bind_bucket_hooks(worker) -> None:
+    """Model the bucket hooks the draft runners read off the worker.
+
+    The harnesses carry no dynamic vocabulary, so the real ``EagleDraftWorker``
+    hooks bound here take their "no bucketing" branch; binding the real ones
+    keeps the harness from drifting away from what production calls.
+    """
+    worker.dynamic_vocab = None
+    worker.draft_vocab_bucket = MethodType(EagleDraftWorker.draft_vocab_bucket, worker)
+    worker.draft_head_rows_for_bs = MethodType(
+        EagleDraftWorker.draft_head_rows_for_bs, worker
+    )
+
+
 class _EagleDraftWorkerHarness:
     def __init__(
         self,
@@ -180,6 +194,7 @@ class _EagleDraftWorkerHarness:
         self.hot_token_id = None
         self.draft_probs_need_vocab_scatter = False
         self.draft_runtime = STOCK_EAGLE_DRAFT_RUNTIME
+        _bind_bucket_hooks(self)
         self.model_runner.forward = model_forward
         self.draft_forward = MethodType(EagleDraftWorker.draft_forward, self)
         self._build_verify_draft_probs = MethodType(

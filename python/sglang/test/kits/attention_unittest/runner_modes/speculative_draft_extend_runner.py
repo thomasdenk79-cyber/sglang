@@ -88,6 +88,7 @@ from .speculative_cuda_graph_runner import (
 )
 from .speculative_draft_runner import (
     EagleDraftRunnerSettings,
+    _bind_bucket_hooks,
     _configure_runner_for_eagle_draft,
     _DummyTpGroup,
     _reset_cuda_graph_test_buffers,
@@ -444,6 +445,7 @@ class _EagleDraftExtendWorkerHarness:
         self.eagle_use_aux_hidden_state = False
         self.hot_token_id = None
         self.draft_runtime = STOCK_EAGLE_DRAFT_RUNTIME
+        _bind_bucket_hooks(self)
         self.model_runner.model = model_forward
 
     @property
@@ -472,6 +474,7 @@ class _EagleDraftExtendV2WorkerHarness:
         self.eagle_use_aux_hidden_state = False
         self.hot_token_id = None
         self.draft_runtime = STOCK_EAGLE_DRAFT_RUNTIME
+        _bind_bucket_hooks(self)
         self.draft_runner.model = model_forward
         EagleDraftWorker._init_dsa_index_share_state(self)
 
