@@ -49,6 +49,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
+from sglang.srt.speculative.dynamic_draft_vocab import warn_buckets_unsupported
 from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
     organize_draft_results,
@@ -178,6 +179,9 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         # None so inherited probes (spec_v2_attn_backends, adaptive) stay typed.
         self.draft_extend_attn_backend = None
         self.cuda_graph_runner_for_draft_extend = None
+        # The frozen draft owns no dynamic vocabulary and never runs the
+        # EagleDraftWorker head setup, so a configured ladder stops here.
+        warn_buckets_unsupported("FrozenKVMTPDraftWorker")
 
     def alloc_memory_pool(
         self,

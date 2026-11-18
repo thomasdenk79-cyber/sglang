@@ -51,6 +51,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
+from sglang.srt.speculative.dynamic_draft_vocab import warn_buckets_unsupported
 from sglang.srt.speculative.eagle_info import (
     EagleDraftExtendInput,
     EagleDraftInput,
@@ -359,6 +360,9 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         )
 
     def init_lm_head(self):
+        # This worker only shares the target head and builds no dynamic
+        # vocabulary, so a configured bucket ladder would die here unnoticed.
+        warn_buckets_unsupported("MultiLayerEagleDraftWorker")
         target_runner = self.target_worker.model_runner
         # Share the embedding and lm_head
         for i in range(self.speculative_num_steps):

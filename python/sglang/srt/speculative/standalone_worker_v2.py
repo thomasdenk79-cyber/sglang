@@ -20,6 +20,7 @@ from sglang.srt.speculative.base_spec_worker import (
     EagleDraftWorkerBase,
 )
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
+from sglang.srt.speculative.dynamic_draft_vocab import warn_buckets_unsupported
 from sglang.srt.speculative.eagle_utils import default_tree_mask_mode
 from sglang.srt.speculative.eagle_worker_common import check_draft_branch_tail_copy
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
@@ -127,7 +128,7 @@ class StandaloneDraftWorker(EagleDraftWorker):
         """Override to prevent sharing embeddings and lm_head with target model."""
         # For standalone worker, we don't share embeddings and lm_head
         # The draft model uses its own embeddings and lm_head
-        pass
+        warn_buckets_unsupported("StandaloneDraftWorker")
 
 
 class StandaloneWorkerV2(EAGLEWorkerV2):
