@@ -1,13 +1,20 @@
+import ast
+import inspect
 import os
 import random
 import tempfile
+import textwrap
 import unittest
+from types import SimpleNamespace
 
 import torch
 
 from sglang.srt.speculative.dynamic_draft_vocab import (
+    DraftHeadBucket,
     DynamicDraftVocab,
     DynamicVocabConfig,
+    check_buckets_supported,
+    parse_bs_buckets,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -546,6 +553,244 @@ class TestDynamicDraftVocab(CustomTestCase):
 
 def cfg_path(d):
     return os.path.join(d, "dvocab-default.pt")
+
+
+# Calls that would stall the GPU: reading a device tensor's values on the host.
+_HOST_SYNC_CALLS = ("item", "cpu", "tolist", "numpy", "nonzero", "synchronize")
+
+
+def _host_sync_calls_in(func) -> list:
+    """Names of host-syncing calls inside ``func``, with their line numbers."""
+    func = getattr(func, "fget", func)
+    tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", None)
+        if name in _HOST_SYNC_CALLS:
+            found.append((func.__name__, name, node.lineno))
+    return found
+
+
+class TestDraftVocabBuckets(CustomTestCase):
+    """Head-size buckets: the head a batch drafts from shrinks with the batch size."""
+
+    HOT = [0, 1, 2, 3]
+    SLOTS = 8
+    # num_rows is HOT + SLOTS, so the widest bucket may use the whole head.
+    SPEC = "1:12,2:8,4:4"
+
+    def _bucketed(self, spec=SPEC, **kwargs):
+        cfg = _cfg(policy="lru", bs_buckets=spec, **kwargs)
+        return _make(self.HOT, self.SLOTS, config=cfg)
+
+    # ------------------------------------------------------------- the table
+
+    def test_bucket_table_is_a_pure_function_of_batch_size(self):
+        self.assertEqual(
+            parse_bs_buckets("1:49152,2:24576,4:16384,8:8192"),
+            ((1, 49152), (2, 24576), (4, 16384), (8, 8192)),
+        )
+        # Order in the string does not matter, and blank entries are ignored.
+        self.assertEqual(parse_bs_buckets(" 8:8192, 1:49152 ,,"), ((1, 49152), (8, 8192)))
+        dv, _ = self._bucketed()
+        table = {bs: dv.head_rows_for_bs(bs) for bs in (0, 1, 2, 3, 4, 5, 100)}
+        self.assertEqual(
+            table, {0: 12, 1: 12, 2: 8, 3: 8, 4: 4, 5: 4, 100: 4}
+        )
+        # Off: the whole head, and nothing allocated for buckets.
+        plain, _ = _make(self.HOT, self.SLOTS, config=_cfg(policy="lru"))
+        self.assertFalse(plain.bucketing)
+        self.assertEqual(plain.head_rows_for_bs(7), plain.num_rows)
+        self.assertEqual(plain.buckets, ())
+        self.assertEqual(plain.max_bucket_rows, 0)
+
+    def test_bucket_spec_errors(self):
+        for bad in ("abc", "2:", ":8", "1:0", "0:5", "2:10,2:5", "1:10;abc", ",,"):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_bs_buckets(bad)
+        # More rows than the head has is a boot error, not a silent clamp.
+        with self.assertRaises(ValueError):
+            self._bucketed("1:13")
+        with self.assertRaises(ValueError):
+            self._bucketed(compact_every=0)
+        # Rejection sampling needs one q buffer for the whole head, so the
+        # combination has to fail at boot instead of drafting a wrong q.
+        check_buckets_supported(False, True)
+        check_buckets_supported(True, False)
+        with self.assertRaises(ValueError):
+            check_buckets_supported(True, True)
+
+    # ------------------------------------------------------------ off = inert
+
+    def test_buckets_off_allocates_no_bucket_state(self):
+        rng = random.Random(7)
+        hot = [0, 1, 2, 3, 7, 9, 20, 33]
+        head = torch.randn(VOCAB + 4, HIDDEN)
+        dv = DynamicDraftVocab(
+            torch.tensor(hot), head, 6, VOCAB, config=_cfg(bs_buckets="")
+        )
+        ref = _ReferenceFifo(hot, head, 6, VOCAB)
+        self.assertIsNone(dv._tok_use)
+        self.assertIsNone(dv._c_ids)
+        self.assertIsNone(dv._c_rows)
+        self.assertEqual(dv._compactions, 0)
+        for _ in range(200):
+            batch = torch.tensor(
+                [rng.randrange(-2, VOCAB + 2) for _ in range(rng.randrange(1, 7))]
+            )
+            dv.observe(batch, output=rng.random() < 0.5)
+            ref.observe(batch)
+            self.assertTrue(torch.equal(dv._ids, ref._ids))
+            self.assertTrue(torch.equal(dv.slot_of, ref.slot_of))
+            self.assertTrue(torch.equal(dv._rows, ref._rows))
+            self.assertTrue(torch.equal(dv._cursor, ref._cursor))
+        # The views the workers bind are the plain ones, unchanged in place.
+        torch.testing.assert_close(dv.draft_head, dv.head)
+        torch.testing.assert_close(dv.draft_hot_token_id, dv.hot_token_id)
+        self.assertEqual(dv._compactions, 0)
+
+    # ------------------------------------------------------- the prefix itself
+
+    def test_compact_prefix_is_the_most_recently_used_rows(self):
+        dv, head = self._bucketed()
+        layout = dv.hot_token_id.tolist()
+        self.assertEqual(dv.bucket_hot_token_id(1).tolist(), layout)
+        for token in (40, 41, 42):
+            dv.observe(torch.tensor([token]))
+        dv.compact()
+
+        ordered = dv.bucket_hot_token_id(1).tolist()
+        self.assertEqual(ordered[:3], [42, 41, 40])
+        # The rest are the never-used rows, still in layout order behind them.
+        live = dv.hot_token_id.tolist()
+        self.assertEqual(ordered[3:], [t for t in live if t not in (40, 41, 42)])
+        self.assertEqual(sorted(ordered), sorted(live))
+        # Every bucket is a prefix of that order, and its rows are the target
+        # head rows of exactly those token ids.
+        for bs, rows in dv.buckets:
+            ids = dv.bucket_hot_token_id(bs)
+            self.assertEqual(ids.numel(), rows)
+            self.assertEqual(ids.tolist(), ordered[:rows])
+            torch.testing.assert_close(dv.bucket_head(bs), head[ids])
+            # Narrowing is a view: one buffer, one pointer for every bucket.
+            self.assertEqual(dv.bucket_head(bs).data_ptr(), dv.draft_head.data_ptr())
+            self.assertEqual(
+                dv.bucket_hot_token_id(bs).data_ptr(), dv.draft_hot_token_id.data_ptr()
+            )
+        # Rows stay unique and the head still matches the map after compaction.
+        all_ids = dv.bucket_hot_token_id(1)
+        self.assertEqual(len(set(all_ids.tolist())), all_ids.numel())
+        torch.testing.assert_close(dv.head, head[dv.hot_token_id])
+
+    def test_narrow_bucket_drops_stale_rows(self):
+        dv, head = self._bucketed("1:12,4:3")
+        for token in (40, 41, 42):
+            dv.observe(torch.tensor([token]))
+        dv.compact()
+        # bs >= 4 pays for three rows: the three most recently used tokens only.
+        self.assertEqual(dv.bucket_hot_token_id(4).tolist(), [42, 41, 40])
+        self.assertEqual(dv.bucket_hot_token_id(9).tolist(), [42, 41, 40])
+        # bs 1 still drafts from the whole head.
+        self.assertEqual(dv.bucket_hot_token_id(1).numel(), dv.num_rows)
+        # A token that is not in the narrow bucket simply is not proposable there.
+        self.assertNotIn(0, dv.bucket_hot_token_id(4).tolist())
+        self.assertIn(0, dv.bucket_hot_token_id(1).tolist())
+
+    def test_commit_compacts_on_schedule(self):
+        dv, _ = self._bucketed(compact_every=3)
+        base = dv._compactions  # the constructor compacts once
+        for i in range(9):
+            dv.stage(torch.tensor([45, 46, 47, i]))
+            dv.commit()
+        self.assertEqual(dv._observes, 9)
+        # One refresh every third committing round, not one per round.
+        self.assertEqual(dv._compactions, base + 3)
+        dv.stage(torch.tensor([48]))
+        dv.commit()
+        self.assertEqual(dv._compactions, base + 3)
+        for i in range(2):
+            dv.stage(torch.tensor([49]))
+            dv.commit()
+        self.assertEqual(dv._compactions, base + 4)
+
+    def test_bucket_logits_map_back_to_their_tokens(self):
+        dv, head = self._bucketed()
+        for token in (40, 41, 42, 43):
+            dv.observe(torch.tensor([token]))
+        dv.compact()
+        hidden = torch.randn(4, HIDDEN)
+        for bs, rows in dv.buckets:
+            ids = dv.bucket_hot_token_id(bs)
+            logits = hidden @ dv.bucket_head(bs).T
+            self.assertEqual(logits.shape, (4, rows))
+            self.assertEqual(ids.tolist(), dv.bucket_hot_token_id(1)[:rows].tolist())
+            for col in range(rows):
+                token = int(ids[col])
+                # The column is the target head row of that very token id.
+                torch.testing.assert_close(logits[:, col], hidden @ head[token])
+            # And the token a bucket proposes is the token whose target head row
+            # really wins, i.e. columns and map cannot drift apart.
+            for r in range(4):
+                scores = torch.stack([hidden[r] @ head[int(t)] for t in ids])
+                self.assertEqual(
+                    int(ids[logits[r].argmax()]), int(ids[scores.argmax()])
+                )
+            self.assertTrue(all(0 <= t < VOCAB for t in ids.tolist()))
+
+    def test_bucket_bind_swaps_head_and_map_and_restores(self):
+        dv, head = self._bucketed("1:12,4:3")
+        for token in (40, 41, 42):
+            dv.observe(torch.tensor([token]))
+        dv.compact()
+        lm_head = SimpleNamespace(weight=dv.draft_head)
+        worker = SimpleNamespace(hot_token_id=dv.draft_hot_token_id)
+        wide_head, wide_map = lm_head.weight, worker.hot_token_id
+        with dv.bucket_bind(4, lm_head, worker) as bind:
+            self.assertEqual(bind.head_rows, 3)
+            self.assertEqual(lm_head.weight.shape, (3, HIDDEN))
+            self.assertEqual(worker.hot_token_id.tolist(), [42, 41, 40])
+            # Same storage, narrower view: a captured graph keeps the pointer.
+            self.assertEqual(lm_head.weight.data_ptr(), wide_head.data_ptr())
+            self.assertEqual(worker.hot_token_id.data_ptr(), wide_map.data_ptr())
+        self.assertIs(lm_head.weight, wide_head)
+        self.assertIs(worker.hot_token_id, wide_map)
+        with self.assertRaises(RuntimeError):
+            with dv.bucket_bind(4, lm_head, worker):
+                raise RuntimeError("boom")
+        self.assertIs(lm_head.weight, wide_head)
+        self.assertIs(worker.hot_token_id, wide_map)
+
+    # ------------------------------------------------------------- capture safety
+
+    def test_graph_facing_paths_have_no_host_sync(self):
+        methods = (
+            DynamicDraftVocab.compact,
+            DynamicDraftVocab.observe,
+            DynamicDraftVocab.commit,
+            DynamicDraftVocab.stage,
+            DynamicDraftVocab.head_rows_for_bs,
+            DynamicDraftVocab.bucket_head,
+            DynamicDraftVocab.bucket_hot_token_id,
+            DynamicDraftVocab.draft_head,
+            DynamicDraftVocab.draft_hot_token_id,
+            DynamicDraftVocab._ring_insert,
+            DynamicDraftVocab._pool_update,
+            DraftHeadBucket.__enter__,
+            DraftHeadBucket.__exit__,
+        )
+        self.assertGreaterEqual(len(methods), 10)
+        offenders = [hit for method in methods for hit in _host_sync_calls_in(method)]
+        self.assertEqual(offenders, [])
+
+    def test_host_sync_guard_actually_fires(self):
+        def leaks(tensor):
+            return tensor.item() + tensor.cpu().numel()
+
+        hits = _host_sync_calls_in(leaks)
+        self.assertEqual([name for _, name, _ in hits], ["item", "cpu"])
 
 
 if __name__ == "__main__":
