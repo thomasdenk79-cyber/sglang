@@ -428,20 +428,27 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         widths = {vocab_size}
         if dynamic_vocab is not None and dynamic_vocab.bucketing:
             widths = {rows for _, rows in dynamic_vocab.buckets}
+        # The pool allocates one persistent (max_rows, width) fp32 tensor per
+        # width and hands back a [:rows] view, so what an operator pays for is
+        # max_rows tall (max capture bs x tokens per req), not the max_bs view
+        # the capture reads; sizing the line by max_bs understated it by the
+        # draft width.
+        pool_rows = self.model_runner.graph_shared_output.max_rows
         buffers = {
             width: self.model_runner.graph_shared_output.get_logits_buffer(
                 width, rows=self.max_bs
             )
             for width in sorted(widths)
         }
-        # These are process-shared pool allocations at max_bs rows each; with
-        # buckets the pool carries one buffer per distinct width, not just the
-        # full head, so make the footprint visible once at capture time.
-        total_mib = sum(b.numel() * b.element_size() for b in buffers.values()) / 2**20
+        # These are process-shared pool allocations; with buckets the pool carries
+        # one buffer per distinct width, not just the full head, so make the
+        # footprint visible once at capture time.
+        total_mib = sum(pool_rows * width for width in sorted(widths)) * 4 / 2**20
         logger.info(
             f"Draft-extend logits buffers: widths {sorted(widths)} x "
-            f"{self.max_bs} rows fp32 = {total_mib:.1f} MiB from the shared "
-            "logits pool."
+            f"{pool_rows} pool rows (max_bs {self.max_bs} x "
+            f"{self.captured_req_width} tokens/req) fp32 = {total_mib:.1f} MiB "
+            "from the shared logits pool."
         )
         return buffers
 
@@ -457,6 +464,19 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             return self._capture_one_shape_impl(
                 size, forward, variant_label, attention_variant
             )
+
+    def _logits_buffer_for_rows(
+        self, buffers: EagleDraftExtendInputBuffers, head_rows: Optional[int]
+    ) -> torch.Tensor:
+        """The logits buffer the head captured for this shape writes into.
+
+        The baked lm head emits exactly ``head_rows`` columns, so it must be
+        handed a buffer that wide; ``head_rows`` is None when bucketing is off,
+        which is the stock full-width buffer.
+        """
+        if head_rows is None:
+            return buffers.next_token_logits_buffer
+        return self.logits_buffers_by_rows[head_rows]
 
     def _capture_one_shape_impl(
         self,
@@ -488,10 +508,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         num_accept_tokens = buffers.num_accept_tokens[:bs]
         select_index = buffers.select_index[:bs]
         head_rows = self.eagle_worker.draft_head_rows_for_bs(bs)
-        logits_buffer = buffers.next_token_logits_buffer
-        if head_rows is not None:
-            logits_buffer = self.logits_buffers_by_rows[head_rows]
-        next_token_logits_buffer = logits_buffer[:bs]
+        next_token_logits_buffer = self._logits_buffer_for_rows(buffers, head_rows)[:bs]
 
         # The worker samples only the last accepted row from each request.
         # Keep the full tree width for the draft forward, but run the lm_head
