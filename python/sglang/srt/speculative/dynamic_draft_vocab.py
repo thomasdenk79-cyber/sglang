@@ -174,7 +174,9 @@ def parse_bs_buckets(spec: str) -> Tuple[Tuple[int, int], ...]:
                 "positive and separated by a colon."
             )
         if bs in rows_by_bs:
-            raise ValueError(f"Duplicate batch size {bs} in draft vocab buckets {spec!r}.")
+            raise ValueError(
+                f"Duplicate batch size {bs} in draft vocab buckets {spec!r}."
+            )
         rows_by_bs[bs] = rows
     if not rows_by_bs:
         raise ValueError(f"Draft vocab buckets {spec!r} holds no 'bs:rows' pair.")
@@ -218,7 +220,9 @@ def warn_buckets_inactive(bs_buckets: str, dynamic_vocab) -> None:
     at boot instead of letting the operator believe narrow buckets are running
     while every batch still drafts the full head.
     """
-    if not bs_buckets.strip() or (dynamic_vocab is not None and dynamic_vocab.bucketing):
+    if not bs_buckets.strip() or (
+        dynamic_vocab is not None and dynamic_vocab.bucketing
+    ):
         return
     logger.warning(
         f"SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS={bs_buckets!r} has no effect: no "
@@ -417,7 +421,9 @@ class DynamicDraftVocab:
             # rescaled into (0, 1) so every post-restart use (which starts at
             # 1) outranks every restored one, order among restored tokens kept.
             self._tok_use.copy_(restored / (restored.max() + 1.0))
-        self._c_ids = torch.zeros(self.max_bucket_rows, dtype=torch.int64, device=device)
+        self._c_ids = torch.zeros(
+            self.max_bucket_rows, dtype=torch.int64, device=device
+        )
         self._c_rows = torch.zeros(
             (self.max_bucket_rows, target_head.shape[1]),
             dtype=target_head.dtype,

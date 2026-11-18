@@ -603,7 +603,9 @@ class TestDraftVocabBuckets(CustomTestCase):
             ((1, 49152), (2, 24576), (4, 16384), (8, 8192)),
         )
         # Order in the string does not matter, and blank entries are ignored.
-        self.assertEqual(parse_bs_buckets(" 8:8192, 1:49152 ,,"), ((1, 49152), (8, 8192)))
+        self.assertEqual(
+            parse_bs_buckets(" 8:8192, 1:49152 ,,"), ((1, 49152), (8, 8192))
+        )
         dv, _ = self._bucketed()
         table = {bs: dv.head_rows_for_bs(bs) for bs in (0, 1, 2, 3, 4, 5, 100)}
         self.assertEqual(table, {0: 12, 1: 12, 2: 8, 3: 4, 4: 4, 5: 4, 100: 4})
@@ -614,7 +616,9 @@ class TestDraftVocabBuckets(CustomTestCase):
             buckets=parse_bs_buckets("1:49152,2:24576,4:16384,8:8192"),
             num_rows=57344,
         )
-        rows_for = lambda bs: DynamicDraftVocab.head_rows_for_bs(owner, bs)  # noqa: E731
+        rows_for = lambda bs: DynamicDraftVocab.head_rows_for_bs(
+            owner, bs
+        )  # noqa: E731
         self.assertEqual(
             {bs: rows_for(bs) for bs in (1, 2, 3, 4, 5, 7, 8, 9, 1000)},
             {
@@ -945,9 +949,7 @@ class TestDraftVocabBucketRunners(CustomTestCase):
         stub = SimpleNamespace(
             eagle_worker=SimpleNamespace(dynamic_vocab=dv),
             model_runner=SimpleNamespace(
-                graph_shared_output=SimpleNamespace(
-                    get_logits_buffer=get_logits_buffer
-                )
+                graph_shared_output=SimpleNamespace(get_logits_buffer=get_logits_buffer)
             ),
             max_bs=8,
         )
