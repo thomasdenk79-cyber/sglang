@@ -1012,20 +1012,19 @@ class TestDraftVocabBucketRunners(CustomTestCase):
     def _dv(self, spec=SPEC):
         return _recency_dv(self.HOT, self.SLOTS, spec)
 
-    def _buffer_stub(self, dv):
+    def _buffer_stub(self, dv, pool_rows=32):
         calls = []
 
         def get_logits_buffer(vocab_size, *, rows):
             calls.append((vocab_size, rows))
             return torch.zeros(rows, vocab_size, dtype=torch.float32)
 
+        pool = SimpleNamespace(get_logits_buffer=get_logits_buffer)
+        if pool_rows is not None:
+            pool.max_rows = pool_rows
         stub = SimpleNamespace(
             eagle_worker=SimpleNamespace(dynamic_vocab=dv),
-            model_runner=SimpleNamespace(
-                graph_shared_output=SimpleNamespace(
-                    get_logits_buffer=get_logits_buffer, max_rows=32
-                )
-            ),
+            model_runner=SimpleNamespace(graph_shared_output=pool),
             max_bs=8,
             captured_req_width=4,
         )
@@ -1045,7 +1044,9 @@ class TestDraftVocabBucketRunners(CustomTestCase):
 
     def test_logits_buffers_off_keeps_the_full_head(self):
         dv = self._dv(spec="")
-        stub, calls = self._buffer_stub(dv)
+        # pool_rows=None: an rc2 pool, which carries no max_rows. The off
+        # path must allocate the full head without reading it (B1/B3).
+        stub, calls = self._buffer_stub(dv, pool_rows=None)
         buffers = EAGLEDraftExtendCudaGraphRunner._build_logits_buffers(stub, VOCAB)
         self.assertEqual(list(buffers), [VOCAB])
         self.assertEqual(calls, [(VOCAB, 8)])
@@ -1273,6 +1274,84 @@ class TestEagerDraftExtendBind(CustomTestCase):
                 run(worker, 3)
                 self.assertEqual(seen["rows"], dv.num_rows)
                 self.assertEqual(seen["weight_rows"], dv.num_rows)
+
+    def test_buckets_off_reads_nothing_the_stock_path_did_not(self):
+        # Regression for the break of the pre-existing CPU unit tests: with no
+        # ladder, the eager binds must not touch the draft-decode runner's
+        # capture ladder or forward_batch.batch_size, fields the rc2 path never
+        # read and their stubs carry neither. A bind that reads them anyway
+        # dies here on AttributeError, as it died in CPU CI.
+        dv = _recency_dv(self.HOT, self.SLOTS, "")
+        for run in (self._prefill_stock_fields, self._decode_stock_fields):
+            with self.subTest(bind=run.__name__):
+                worker, seen = _probe_worker(dv, self.CAPTURE_BS)
+                del worker.cuda_graph_runner
+                run(worker)
+                self.assertEqual(seen["rows"], dv.num_rows)
+                self.assertEqual(seen["weight_rows"], dv.num_rows)
+
+    def _prefill_stock_fields(self, worker):
+        """One eager prefill extend whose batch carries only rc2-read fields."""
+        mode = SimpleNamespace(is_idle=lambda: False)
+        forward_batch = SimpleNamespace(
+            forward_mode=mode,
+            input_ids=torch.arange(6, dtype=torch.int64),
+            extend_seq_lens=torch.full((3,), 2, dtype=torch.int64),
+            spec_info=SimpleNamespace(),
+        )
+        batch = SimpleNamespace(
+            forward_mode=mode,
+            input_ids=torch.arange(6, dtype=torch.int64),
+            extend_lens=[2] * 3,
+            spec_info=None,
+        )
+        with (
+            mock.patch.object(
+                eagle_worker_v2,
+                "ForwardBatch",
+                SimpleNamespace(init_new=lambda *args, **kwargs: forward_batch),
+            ),
+            mock.patch.object(
+                eagle_worker_v2,
+                "_eagle_prefill_tail_tokens",
+                lambda batch_, next_: torch.arange(3, dtype=torch.int64),
+            ),
+        ):
+            with self.assertRaises(_StopAtDraftForward):
+                worker._draft_extend_for_prefill(
+                    batch,
+                    torch.zeros(6, HIDDEN),
+                    torch.arange(4, 7, dtype=torch.int64),
+                )
+
+    def _decode_stock_fields(self, worker):
+        """One eager decode extend whose batch carries only rc2-read fields."""
+        tokens = torch.arange(12, dtype=torch.int64) % VOCAB
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+            seq_lens=[10, 20, 30],
+        )
+        batch_result = SimpleNamespace(
+            prepared_draft_extend_inputs=(
+                torch.full((3,), 1, dtype=torch.int64),
+                torch.full((3,), 3, dtype=torch.int64),
+                tokens,
+            ),
+            logits_output=SimpleNamespace(hidden_states=torch.zeros(12, HIDDEN)),
+            accept_lens=torch.full((3,), 2, dtype=torch.int64),
+            next_token_ids=tokens,
+        )
+        forward_batch = SimpleNamespace(
+            input_ids=torch.arange(3, dtype=torch.int64),
+            spec_info=SimpleNamespace(),
+        )
+        with mock.patch.object(
+            eagle_worker_v2,
+            "prepare_for_draft_extend",
+            lambda *args, **kwargs: forward_batch,
+        ):
+            with self.assertRaises(_StopAtDraftForward):
+                worker._draft_extend_for_decode(batch, batch_result)
 
     def test_head_is_restored_when_the_forward_raises(self):
         dv = _recency_dv(self.HOT, self.SLOTS, self.SPEC)
