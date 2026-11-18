@@ -1,7 +1,8 @@
 import contextlib
 import logging
 import time
-from typing import Callable, List, Optional
+from contextlib import contextmanager
+from typing import Callable, Iterator, List, Optional
 
 import torch
 
@@ -78,6 +79,7 @@ from sglang.srt.speculative.draft_utils import DraftBackendFactory
 from sglang.srt.speculative.dynamic_draft_vocab import (
     DynamicDraftVocab,
     DynamicVocabConfig,
+    check_buckets_supported,
 )
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
@@ -188,6 +190,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
         eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
     )
+    # Both are set by init_lm_head; the graph runners ask about buckets on workers
+    # that were built without running it.
+    dynamic_vocab: Optional[DynamicDraftVocab] = None
+    draft_lm_head: Optional[torch.nn.Module] = None
 
     def __init__(
         self,
@@ -447,6 +453,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         "uses the sliced draft head in place; "
                         f"{type(self.draft_runner.model).__name__} does not."
                     )
+                if self.dynamic_vocab.bucketing:
+                    # The module the bucket graphs bind to: this one, whose weight
+                    # the check above just proved aliases the sliced draft head.
+                    self.draft_lm_head = draft_lm_head
 
     def _init_hot_head(self, head: torch.Tensor) -> torch.Tensor:
         num_slots = envs.SGLANG_SPEC_DYNAMIC_VOCAB_SLOTS.get()
@@ -475,13 +485,52 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             config=DynamicVocabConfig.from_env(),
         )
         self.dynamic_vocab = dynamic_vocab
-        self.hot_token_id = dynamic_vocab.hot_token_id
+        check_buckets_supported(
+            dynamic_vocab.bucketing,
+            get_spec().speculative_use_rejection_sampling,
+        )
+        # With buckets the draft reads the recency-ordered mirror, so every
+        # bucket graph and the eager fallback share that one buffer.
+        self.hot_token_id = dynamic_vocab.draft_hot_token_id
         logger.info(
             f"Dynamic draft vocabulary ({dynamic_vocab.policy}): "
             f"{dynamic_vocab.num_hot} static + {dynamic_vocab.num_ring} ring + "
-            f"{dynamic_vocab.num_pool} pool = {dynamic_vocab.num_rows} rows."
+            f"{dynamic_vocab.num_pool} pool = {dynamic_vocab.num_rows} rows"
+            + (
+                f", head buckets {dynamic_vocab.buckets} "
+                f"(compact every {dynamic_vocab.config.compact_every} rounds)"
+                if dynamic_vocab.bucketing
+                else ""
+            )
+            + "."
         )
-        return dynamic_vocab.head
+        return dynamic_vocab.draft_head
+
+    def draft_head_rows_for_bs(self, bs: int) -> Optional[int]:
+        """Head rows the draft graphs captured for a batch of ``bs`` use.
+
+        ``None`` when bucketing is off, which keeps every caller on the plain
+        full-head path.
+        """
+        dynamic_vocab = self.dynamic_vocab
+        if dynamic_vocab is None or not dynamic_vocab.bucketing:
+            return None
+        return dynamic_vocab.head_rows_for_bs(bs)
+
+    @contextmanager
+    def draft_vocab_bucket(self, bs: int) -> Iterator[Optional[int]]:
+        """Bind the draft head and its draft-to-target map to the bucket of ``bs``.
+
+        Only for the graph capture: both tensors are prefix views of the recency
+        mirror, so a captured graph keeps a valid pointer for every bucket and
+        sees the current vocabulary, while the eager path keeps the widest one.
+        """
+        dynamic_vocab = self.dynamic_vocab
+        if dynamic_vocab is None or not dynamic_vocab.bucketing:
+            yield None
+            return
+        with dynamic_vocab.bucket_bind(bs, self.draft_lm_head, self) as bind:
+            yield bind.head_rows
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner

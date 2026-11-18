@@ -427,6 +427,24 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         variant_label: Optional[str] = None,
         attention_variant: Optional[str] = None,
     ):
+        """Capture one shape with the draft head narrowed to this batch's bucket.
+
+        The head slice is bound for the warmups and the capture only; every bucket
+        view aliases the recency mirror, so the recorded pointers stay valid after
+        the bind is released.
+        """
+        with self.eagle_worker.draft_vocab_bucket(size):
+            return self._capture_one_shape_impl(
+                size, forward, variant_label, attention_variant
+            )
+
+    def _capture_one_shape_impl(
+        self,
+        size: int,
+        forward: Callable,
+        variant_label: Optional[str] = None,
+        attention_variant: Optional[str] = None,
+    ):
         num_seqs = size  # EAGLE legacy name
         buffers = self.buffers
         num_tokens = num_seqs * self.captured_req_width

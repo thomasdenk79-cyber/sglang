@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Dict, Optional
 
 import torch
 
@@ -253,11 +253,13 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             else:
                 vocab_size = self.model_runner.model_config.vocab_size
 
-            next_token_logits_buffer = (
-                self.model_runner.graph_shared_output.get_logits_buffer(
-                    vocab_size, rows=self.max_bs
-                )
-            )
+            # One logits buffer per bucket width: the captured lm_head writes
+            # exactly the rows of the head bound for that batch size, so the
+            # buffer width has to match it. The widest one is the eager default.
+            self.logits_buffers_by_rows = self._build_logits_buffers(vocab_size)
+            next_token_logits_buffer = self.logits_buffers_by_rows[
+                max(self.logits_buffers_by_rows)
+            ]
 
         seq_lens_cpu = torch.full(
             (self.max_bs,), self.seq_len_fill_value, dtype=torch.int64, device="cpu"
@@ -416,7 +418,33 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
         return is_bs_supported
 
+    def _build_logits_buffers(self, vocab_size: int) -> Dict[int, torch.Tensor]:
+        """Draft logits buffers keyed by column count (one per head-size bucket)."""
+        dynamic_vocab = getattr(self.eagle_worker, "dynamic_vocab", None)
+        widths = {vocab_size}
+        if dynamic_vocab is not None and dynamic_vocab.bucketing:
+            widths = {rows for _, rows in dynamic_vocab.buckets}
+        return {
+            width: self.model_runner.graph_shared_output.get_logits_buffer(
+                width, rows=self.max_bs
+            )
+            for width in sorted(widths)
+        }
+
     def capture_one_shape(
+        self,
+        size: int,
+        forward: Callable,
+        variant_label: Optional[str] = None,
+        attention_variant: Optional[str] = None,
+    ):
+        """Capture one shape with the draft head narrowed to this batch's bucket."""
+        with self.eagle_worker.draft_vocab_bucket(size):
+            return self._capture_one_shape_impl(
+                size, forward, variant_label, attention_variant
+            )
+
+    def _capture_one_shape_impl(
         self,
         size: int,
         forward: Callable,
@@ -445,7 +473,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         num_correct_drafts = buffers.num_correct_drafts[:bs]
         num_accept_tokens = buffers.num_accept_tokens[:bs]
         select_index = buffers.select_index[:bs]
-        next_token_logits_buffer = buffers.next_token_logits_buffer[:bs]
+        head_rows = self.eagle_worker.draft_head_rows_for_bs(bs)
+        logits_buffer = buffers.next_token_logits_buffer
+        if head_rows is not None:
+            logits_buffer = self.logits_buffers_by_rows[head_rows]
+        next_token_logits_buffer = logits_buffer[:bs]
 
         # The worker samples only the last accepted row from each request.
         # Keep the full tree width for the draft forward, but run the lm_head
