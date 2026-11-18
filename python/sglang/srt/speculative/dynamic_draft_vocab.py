@@ -28,6 +28,15 @@ rejection sampling. ``hot_token_id`` and ``head`` are views of buffers that are
 only updated in place with fixed shapes, so captured CUDA graphs see the current
 vocabulary; ``commit`` only launches device ops (no host sync).
 
+Draft cost scales with the number of head rows, and at high concurrency the draft
+step matters less (accept length drops), so
+``SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS="1:49152,8:8192"`` lets each batch size pay
+for a smaller head: ``compact`` copies the live rows into a second fixed buffer
+ordered by last use, and ``bucket_head(bs)`` / ``bucket_hot_token_id(bs)`` are
+prefix views of it, so the first ``head_rows_for_bs(bs)`` rows are the most recently
+used ones. Off (empty string) none of that is allocated and the head behaves
+exactly as before.
+
 Tokens are staged with ``stage`` and inserted by ``commit``. The worker commits at
 one point per decode round, after the round's draft probabilities were scattered
 to the target vocab and before the draft extend produces the next ones, so every
@@ -46,7 +55,7 @@ import threading
 import time
 import weakref
 from dataclasses import dataclass
-from typing import Dict, Optional, Union
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 
@@ -97,6 +106,11 @@ class DynamicVocabConfig:
     # (0 disables); at least min_rows rows always stay live.
     ttl_s: float = 0.0
     min_rows: int = 0
+    # Head-size buckets "bs:rows,..." (empty = off): each batch size drafts from
+    # the most recently used prefix of the head, see ``DynamicDraftVocab.compact``.
+    bs_buckets: str = ""
+    # Recompute that recency prefix every n committing rounds.
+    compact_every: int = 16
 
     @classmethod
     def from_env(cls) -> "DynamicVocabConfig":
@@ -119,6 +133,8 @@ class DynamicVocabConfig:
             metrics=envs.SGLANG_SPEC_DYNAMIC_VOCAB_METRICS.get(),
             ttl_s=envs.SGLANG_SPEC_DYNAMIC_VOCAB_TTL_S.get(),
             min_rows=envs.SGLANG_SPEC_DYNAMIC_VOCAB_MIN_ROWS.get(),
+            bs_buckets=envs.SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS.get(),
+            compact_every=envs.SGLANG_SPEC_DYNAMIC_VOCAB_COMPACT_EVERY.get(),
         )
 
     @property
@@ -129,6 +145,86 @@ class DynamicVocabConfig:
 def token_map_hash(hot_token_id: torch.Tensor) -> str:
     ids = hot_token_id.detach().to("cpu", torch.int64).contiguous().numpy()
     return hashlib.sha256(ids.tobytes()).hexdigest()[:16]
+
+
+def parse_bs_buckets(spec: str) -> Tuple[Tuple[int, int], ...]:
+    """Parse ``"1:49152,2:24576,4:16384,8:8192"`` into ascending ``(bs, rows)`` pairs.
+
+    Each pair gives the head rows a batch of that size (or larger, up to the next
+    threshold) may draft from. Empty entries are skipped, so a trailing comma is
+    fine; everything else that does not parse raises.
+    """
+    rows_by_bs: Dict[int, int] = {}
+    for item in spec.replace(";", ",").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        bs_str, sep, rows_str = item.partition(":")
+        try:
+            bs, rows = int(bs_str), int(rows_str)
+        except ValueError:
+            raise ValueError(
+                f"Bad draft vocab bucket {item!r}; expected '<batch_size>:<rows>'."
+            ) from None
+        if not sep or bs <= 0 or rows <= 0:
+            raise ValueError(
+                f"Bad draft vocab bucket {item!r}; batch size and rows must be "
+                "positive and separated by a colon."
+            )
+        if bs in rows_by_bs:
+            raise ValueError(f"Duplicate batch size {bs} in draft vocab buckets {spec!r}.")
+        rows_by_bs[bs] = rows
+    if not rows_by_bs:
+        raise ValueError(f"Draft vocab buckets {spec!r} holds no 'bs:rows' pair.")
+    return tuple(sorted(rows_by_bs.items()))
+
+
+def check_buckets_supported(bucketing: bool, use_rejection_sampling: bool) -> None:
+    """Reject head-size bucketing on configurations the buckets cannot serve.
+
+    Rejection sampling copies the previous round's q into one
+    ``draft_probs_vocab_size``-wide graph buffer, but a bucket graph needs a q of
+    exactly its own head width, and the buffer is allocated once. Boot with a
+    clear error instead of drafting from a mismatched q.
+    """
+    if bucketing and use_rejection_sampling:
+        raise ValueError(
+            "SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS cannot be combined with "
+            "--speculative-use-rejection-sampling: the draft graphs would be "
+            "captured per bucket while the rejection-sampling q buffer is sized "
+            "once for the whole head."
+        )
+
+
+class DraftHeadBucket:
+    """Bind a draft model's lm head and draft-to-target map to one bucket, briefly.
+
+    Both are prefix views of ``DynamicDraftVocab``'s recency mirror, so a graph
+    captured inside the bind keeps a valid pointer after it is released; only the
+    width differs between buckets. Used while capturing one graph shape.
+    """
+
+    def __init__(self, vocab: "DynamicDraftVocab", lm_head, worker, bs: int) -> None:
+        self.vocab = vocab
+        self.lm_head = lm_head
+        self.worker = worker
+        self.bs = bs
+        self.head_rows = 0
+        self._saved_head_data = None
+        self._saved_hot_token_id = None
+
+    def __enter__(self) -> "DraftHeadBucket":
+        self._saved_head_data = self.lm_head.weight.data
+        self._saved_hot_token_id = self.worker.hot_token_id
+        self.lm_head.weight.data = self.vocab.bucket_head(self.bs)
+        self.worker.hot_token_id = self.vocab.bucket_hot_token_id(self.bs)
+        self.head_rows = int(self.worker.hot_token_id.shape[0])
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+        self.lm_head.weight.data = self._saved_head_data
+        self.worker.hot_token_id = self._saved_hot_token_id
+        return False
 
 
 class DynamicDraftVocab:
@@ -158,6 +254,8 @@ class DynamicDraftVocab:
             raise ValueError("ttl_s needs a scored policy, not fifo.")
         if cfg.commit_every <= 0 or cfg.half_life <= 0:
             raise ValueError("commit_every and half_life must be positive.")
+        if cfg.compact_every <= 0:
+            raise ValueError("compact_every must be positive.")
         if target_head.dim() != 2 or target_head.shape[0] < vocab_size:
             raise ValueError(
                 "The dynamic draft vocabulary needs the full, unsharded target "
@@ -253,7 +351,38 @@ class DynamicDraftVocab:
         self._metrics_last = torch.zeros(_NUM_COUNTERS, dtype=torch.int64)
         self._pending: Optional[torch.Tensor] = None
         self._pending_out: Optional[torch.Tensor] = None
+        self._observes = 0
+        self._init_buckets(device, target_head)
         self._init_persistence(device)
+
+    def _init_buckets(self, device: torch.device, target_head: torch.Tensor) -> None:
+        """Recency-ordered mirror buffers, or nothing at all when buckets are off."""
+        spec = self.config.bs_buckets
+        self.buckets = parse_bs_buckets(spec) if spec.strip() else ()
+        self._tok_use = None
+        self._c_ids = None
+        self._c_rows = None
+        self._compactions = 0
+        if not self.buckets:
+            self.max_bucket_rows = 0
+            return
+        biggest = max(rows for _, rows in self.buckets)
+        if biggest > self.num_rows:
+            raise ValueError(
+                f"Draft vocab bucket needs {biggest} head rows, but the head holds "
+                f"only {self.num_rows} (static {self.num_hot} + slots {self.num_slots})."
+            )
+        self.max_bucket_rows = biggest
+        self._tok_use = torch.zeros(
+            self.vocab_size + 1, dtype=torch.float64, device=device
+        )
+        self._c_ids = torch.zeros(self.max_bucket_rows, dtype=torch.int64, device=device)
+        self._c_rows = torch.zeros(
+            (self.max_bucket_rows, target_head.shape[1]),
+            dtype=target_head.dtype,
+            device=device,
+        )
+        self.compact()
 
     # ------------------------------------------------------------------ views
 
@@ -264,6 +393,76 @@ class DynamicDraftVocab:
     @property
     def head(self) -> torch.Tensor:
         return self._rows[: self.num_rows]
+
+    @property
+    def draft_head(self) -> torch.Tensor:
+        """What the draft model's lm head should be bound to (the mirror when bucketing)."""
+        if not self.buckets:
+            return self.head
+        return self._c_rows[: self.max_bucket_rows]
+
+    @property
+    def draft_hot_token_id(self) -> torch.Tensor:
+        """Draft-to-target map matching ``draft_head``, column for column."""
+        if not self.buckets:
+            return self.hot_token_id
+        return self._c_ids[: self.max_bucket_rows]
+
+    # ---------------------------------------------------------------- buckets
+
+    @property
+    def bucketing(self) -> bool:
+        return bool(self.buckets)
+
+    def head_rows_for_bs(self, bs: int) -> int:
+        """Head rows the graphs captured for a batch of ``bs`` read (a pure function).
+
+        The bucket with the largest threshold ``<= bs`` wins; below the smallest
+        threshold the first bucket applies, which is the widest one by convention.
+        """
+        if not self.buckets:
+            return self.num_rows
+        rows = self.buckets[0][1]
+        for threshold, bucket_rows in self.buckets:
+            if bs >= threshold:
+                rows = bucket_rows
+            else:
+                break
+        return rows
+
+    def bucket_head(self, bs: int) -> torch.Tensor:
+        """Rows ``head_rows_for_bs(bs)`` of the recency-ordered head (a view)."""
+        if not self.buckets:
+            return self.head
+        return self._c_rows[: self.head_rows_for_bs(bs)]
+
+    def bucket_hot_token_id(self, bs: int) -> torch.Tensor:
+        """Draft-to-target map matching ``bucket_head(bs)`` column for column."""
+        if not self.buckets:
+            return self.hot_token_id
+        return self._c_ids[: self.head_rows_for_bs(bs)]
+
+    @torch.no_grad()
+    def compact(self) -> None:
+        """Refresh the recency-ordered prefix the bucket graphs read.
+
+        Fixed-shape device ops only (one ``argsort`` plus two gathers into the
+        mirror buffers), so it is capture-safe and needs no host sync. Rows of
+        never-used tokens carry use 0 and keep their layout order among ties,
+        which puts the static map first on a cold start.
+        """
+        if not self.buckets:
+            return
+        live = self._ids[: self.num_rows]
+        use = self._tok_use[live]
+        order = torch.argsort(-use, stable=True)[: self.max_bucket_rows]
+        self._c_ids.copy_(self._ids[order])
+        self._c_rows.copy_(self._rows[order])
+        self._compactions += 1
+
+    def bucket_bind(self, bs: int, lm_head, worker) -> "DraftHeadBucket":
+        """Context manager binding ``lm_head`` and ``worker.hot_token_id`` to one bucket."""
+        return DraftHeadBucket(self, lm_head, worker, bs)
 
     # ----------------------------------------------------------------- update
 
@@ -304,6 +503,8 @@ class DynamicDraftVocab:
         pending, out = self._pending, self._pending_out
         self._pending = self._pending_out = None
         self.observe(pending, out)
+        if self.bucketing and self._observes % self.config.compact_every == 0:
+            self.compact()
 
     @torch.no_grad()
     def observe(
@@ -317,6 +518,14 @@ class DynamicDraftVocab:
         sink = self.vocab_size
         ids = ids.to(torch.int64)
         tok = torch.where((ids >= 0) & (ids < sink), ids, sink)
+        if self._tok_use is not None:
+            # Bucketing ranks rows by last use, keyed by token so that a row whose
+            # token changed since the last compaction still carries the right age.
+            # The first token of a run gets 1, so "used once" never ties with
+            # "never used" (0).
+            t = torch.arange(1, n + 1, dtype=torch.float64, device=tok.device)
+            t += self._clock
+            self._tok_use.scatter_reduce_(0, tok, t, reduce="amax")
         if isinstance(output, torch.Tensor):
             out = output.reshape(-1)[-n:].to(tok.device)
         else:
@@ -329,6 +538,7 @@ class DynamicDraftVocab:
         if self.num_ring:
             self._ring_insert(tok)
         self._clock += n
+        self._observes += 1
         if self._state_path is not None:
             self._maybe_save()
 

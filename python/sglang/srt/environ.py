@@ -2007,6 +2007,14 @@ class Envs:
     # Count draft-vocab coverage of accepted tokens (adds a few kernels per
     # commit) and append "draft vocab: cov=.." to the decode log line.
     SGLANG_SPEC_DYNAMIC_VOCAB_METRICS = EnvBool(False)
+    # Head-size buckets per batch size: "bs:rows,..." keeps the live draft rows
+    # ordered by last use and captures the draft graphs on head[:rows] of the
+    # bucket the batch size falls into, e.g. "1:49152,2:24576,4:16384,8:8192"
+    # (empty = off, bit-identical to the full head). Needs SLOTS > 0.
+    SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS = EnvStr("")
+    # Recompute that recency prefix every n committing rounds (off the critical
+    # path: the copy into the captured buffers costs one rows x hidden gather).
+    SGLANG_SPEC_DYNAMIC_VOCAB_COMPACT_EVERY = EnvInt(16)
     # Build the Qwen4-Exp MTP draft's embed_tokens / lm_head as one-row
     # placeholders: the EAGLE worker replaces both with the target's tensors
     # before the first forward, so the draft's own pair only raises the start-up
