@@ -311,6 +311,7 @@ class TestHostKVCache(CustomTestCase):
             NVFP4KVCacheMethod,
         )
 
+        # QSA NVFP4 scales travel as host sidecars: test_qsa_nvfp4_hicache.py.
         for pool_cls, method in (
             (MHATokenToKVPool, FP4MXBlock16KVCacheMethod()),
             (
