@@ -59,6 +59,8 @@ from typing import Dict, Optional, Tuple, Union
 
 import torch
 
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
 
 _STATIC = -3
@@ -211,24 +213,46 @@ def check_buckets_supported(bucketing: bool, use_rejection_sampling: bool) -> No
         )
 
 
-def warn_buckets_inactive(bs_buckets: str, dynamic_vocab) -> None:
+def warn_buckets_inactive(bs_buckets: str, dynamic_vocab, *, worker: str = "") -> None:
     """Warn when head buckets were configured but no bucketing came up.
 
     ``SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS`` is silently ignored whenever no
     bucketed ``DynamicDraftVocab`` exists (``SGLANG_SPEC_DYNAMIC_VOCAB_SLOTS``
     0, EAGLE3, a draft without the shared head or without a token map). Say so
     at boot instead of letting the operator believe narrow buckets are running
-    while every batch still drafts the full head.
+    while every batch still drafts the full head. Pass ``worker`` from a draft
+    worker that cannot bucket at all, so the message names the real reason.
     """
     if not bs_buckets.strip() or (
         dynamic_vocab is not None and dynamic_vocab.bucketing
     ):
         return
+    if worker:
+        why = (
+            f"{worker} never builds a dynamic draft vocabulary; head bucketing "
+            "is an EagleDraftWorker feature. Drafting the full head."
+        )
+    else:
+        why = (
+            "no bucketed dynamic draft vocabulary was created. Head bucketing "
+            "needs SGLANG_SPEC_DYNAMIC_VOCAB_SLOTS > 0 with a shared-head "
+            "non-EAGLE3 draft model and --speculative-token-map; drafting the "
+            "full head."
+        )
     logger.warning(
-        f"SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS={bs_buckets!r} has no effect: no "
-        "bucketed dynamic draft vocabulary was created. Head bucketing needs "
-        "SGLANG_SPEC_DYNAMIC_VOCAB_SLOTS > 0 with a shared-head non-EAGLE3 "
-        "draft model and --speculative-token-map; drafting the full head."
+        f"SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS={bs_buckets!r} has no effect: {why}"
+    )
+
+
+def warn_buckets_unsupported(worker: str) -> None:
+    """Boot gate for a draft worker that can never bucket.
+
+    The workers that own ``init_lm_head`` (or skip it) never reach the bucket
+    gate in :meth:`EagleDraftWorker.init_lm_head`, so a configured ladder would
+    be a silent no-op there; call this from those paths instead.
+    """
+    warn_buckets_inactive(
+        envs.SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS.get(), None, worker=worker
     )
 
 
@@ -404,6 +428,8 @@ class DynamicDraftVocab:
         self._compactions = 0
         if not self.buckets:
             self.max_bucket_rows = 0
+            # Nothing will ever rank rows here, so do not hold the restored table.
+            self._loaded_tok_use = None
             return
         biggest = max(rows for _, rows in self.buckets)
         if biggest > self.num_rows:
@@ -415,7 +441,7 @@ class DynamicDraftVocab:
         self._tok_use = torch.zeros(
             self.vocab_size + 1, dtype=torch.float64, device=device
         )
-        restored = self._loaded_tok_use
+        restored, self._loaded_tok_use = self._loaded_tok_use, None
         if restored is not None and restored.shape == self._tok_use.shape:
             # Warm restart: keep the learned recency. The saved stamps are
             # rescaled into (0, 1) so every post-restart use (which starts at
@@ -1028,7 +1054,15 @@ class DynamicDraftVocab:
                 tok_use.dtype != torch.float64
                 or tok_use.shape != (self.vocab_size + 1,)
             ):
-                raise ValueError("bad tok_use")
+                # The bucket recency table is decoration on top of the ring and
+                # the pool: one bad field costs the learned order, not the whole
+                # warm start, so drop it instead of failing the file.
+                logger.warning(
+                    f"Ignoring the tok_use table in dynamic draft vocab state "
+                    f"{path}: wanted float64 x ({self.vocab_size + 1},), got "
+                    f"{tok_use.dtype} x {tuple(tok_use.shape)}."
+                )
+                state["tok_use"] = None
             return state
         except Exception as e:  # corrupt or foreign file: start cold
             logger.warning(f"Ignoring dynamic draft vocab state {path}: {e}")
