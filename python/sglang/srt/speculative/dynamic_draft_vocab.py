@@ -150,8 +150,10 @@ def token_map_hash(hot_token_id: torch.Tensor) -> str:
 def parse_bs_buckets(spec: str) -> Tuple[Tuple[int, int], ...]:
     """Parse ``"1:49152,2:24576,4:16384,8:8192"`` into ascending ``(bs, rows)`` pairs.
 
-    Each pair gives the head rows a batch of that size (or larger, up to the next
-    threshold) may draft from. Empty entries are skipped, so a trailing comma is
+    A batch drafts from the pair with the smallest threshold >= its size (so bs
+    3 and bs 4 both use the ``4:`` rows of the example); a batch larger than
+    every threshold uses the last pair. Rows must be non-increasing as bs grows:
+    the ladder only shrinks. Empty entries are skipped, so a trailing comma is
     fine; everything else that does not parse raises.
     """
     rows_by_bs: Dict[int, int] = {}
@@ -176,7 +178,18 @@ def parse_bs_buckets(spec: str) -> Tuple[Tuple[int, int], ...]:
         rows_by_bs[bs] = rows
     if not rows_by_bs:
         raise ValueError(f"Draft vocab buckets {spec!r} holds no 'bs:rows' pair.")
-    return tuple(sorted(rows_by_bs.items()))
+    table = tuple(sorted(rows_by_bs.items()))
+    # A larger batch must never draft from a wider head than a smaller one --
+    # that is the whole point of the ladder -- and the clamp above the largest
+    # threshold in head_rows_for_bs relies on the last pair being narrowest.
+    for (prev_bs, prev_rows), (next_bs, next_rows) in zip(table, table[1:]):
+        if next_rows > prev_rows:
+            raise ValueError(
+                f"Draft vocab buckets {spec!r} must be non-increasing in batch "
+                f"size, but {prev_bs}:{prev_rows} is followed by the wider "
+                f"{next_bs}:{next_rows}."
+            )
+    return table
 
 
 def check_buckets_supported(bucketing: bool, use_rejection_sampling: bool) -> None:
@@ -417,18 +430,18 @@ class DynamicDraftVocab:
     def head_rows_for_bs(self, bs: int) -> int:
         """Head rows the graphs captured for a batch of ``bs`` read (a pure function).
 
-        The bucket with the largest threshold ``<= bs`` wins; below the smallest
-        threshold the first bucket applies, which is the widest one by convention.
+        The bucket with the smallest threshold ``>= bs`` wins: the batch rounds
+        UP to the next configured batch size, so a contract of ``4:16384``
+        really gives 16384 rows to bs 3 as well as to bs 4. Above the largest
+        threshold the last (narrowest) bucket applies; ``parse_bs_buckets``
+        has enforced that rows are non-increasing in bs.
         """
         if not self.buckets:
             return self.num_rows
-        rows = self.buckets[0][1]
         for threshold, bucket_rows in self.buckets:
-            if bs >= threshold:
-                rows = bucket_rows
-            else:
-                break
-        return rows
+            if bs <= threshold:
+                return bucket_rows
+        return self.buckets[-1][1]
 
     def bucket_head(self, bs: int) -> torch.Tensor:
         """Rows ``head_rows_for_bs(bs)`` of the recency-ordered head (a view)."""

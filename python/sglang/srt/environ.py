@@ -2009,8 +2009,10 @@ class Envs:
     SGLANG_SPEC_DYNAMIC_VOCAB_METRICS = EnvBool(False)
     # Head-size buckets per batch size: "bs:rows,..." keeps the live draft rows
     # ordered by last use and captures the draft graphs on head[:rows] of the
-    # bucket the batch size falls into, e.g. "1:49152,2:24576,4:16384,8:8192"
-    # (empty = off, bit-identical to the full head). Needs SLOTS > 0.
+    # bucket the batch size rounds up to (smallest threshold >= bs; the last
+    # bucket above the largest), e.g. "1:49152,2:24576,4:16384,8:8192" means
+    # bs 3-4 draft from 16384 rows and bs >= 5 from 8192 (empty = off,
+    # bit-identical to the full head). Rows must be non-increasing in bs.
     SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS = EnvStr("")
     # Recompute that recency prefix every n committing rounds (off the critical
     # path: the copy into the captured buffers costs one rows x hidden gather).

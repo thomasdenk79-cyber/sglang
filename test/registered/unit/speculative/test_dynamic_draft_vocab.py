@@ -597,8 +597,28 @@ class TestDraftVocabBuckets(CustomTestCase):
         self.assertEqual(parse_bs_buckets(" 8:8192, 1:49152 ,,"), ((1, 49152), (8, 8192)))
         dv, _ = self._bucketed()
         table = {bs: dv.head_rows_for_bs(bs) for bs in (0, 1, 2, 3, 4, 5, 100)}
+        self.assertEqual(table, {0: 12, 1: 12, 2: 8, 3: 4, 4: 4, 5: 4, 100: 4})
+        # The owner's reference spec must give the owner's table exactly:
+        # bs 1 -> 48k, bs 2 -> 24k, bs 3-4 -> 16k, bs >= 5 -> 8k. The bucket
+        # lookup is a pure function of the table, so a bare stub is enough.
+        owner = SimpleNamespace(
+            buckets=parse_bs_buckets("1:49152,2:24576,4:16384,8:8192"),
+            num_rows=57344,
+        )
+        rows_for = lambda bs: DynamicDraftVocab.head_rows_for_bs(owner, bs)  # noqa: E731
         self.assertEqual(
-            table, {0: 12, 1: 12, 2: 8, 3: 8, 4: 4, 5: 4, 100: 4}
+            {bs: rows_for(bs) for bs in (1, 2, 3, 4, 5, 7, 8, 9, 1000)},
+            {
+                1: 49152,
+                2: 24576,
+                3: 16384,
+                4: 16384,
+                5: 8192,
+                7: 8192,
+                8: 8192,
+                9: 8192,
+                1000: 8192,
+            },
         )
         # Off: the whole head, and nothing allocated for buckets.
         plain, _ = _make(self.HOT, self.SLOTS, config=_cfg(policy="lru"))
@@ -608,7 +628,21 @@ class TestDraftVocabBuckets(CustomTestCase):
         self.assertEqual(plain.max_bucket_rows, 0)
 
     def test_bucket_spec_errors(self):
-        for bad in ("abc", "2:", ":8", "1:0", "0:5", "2:10,2:5", "1:10;abc", ",,"):
+        bad_specs = (
+            "abc",
+            "2:",
+            ":8",
+            "1:0",
+            "0:5",
+            "2:10,2:5",
+            "1:10;abc",
+            ",,",
+            # The ladder only shrinks: a wider head for a bigger batch is the
+            # opposite of the feature, so refuse it at boot.
+            "1:8,8:12",
+            "2:4,5:9,9:2",
+        )
+        for bad in bad_specs:
             with self.assertRaises(ValueError, msg=bad):
                 parse_bs_buckets(bad)
         # More rows than the head has is a boot error, not a silent clamp.
