@@ -518,6 +518,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         return dynamic_vocab.draft_head
 
+    def _draft_buckets_active(self) -> bool:
+        """Whether the eager draft-extend forwards must bind a head bucket.
+
+        The single gate for every read the bucket binds add to the eager path:
+        off, those paths may not touch the draft runner's capture ladder or
+        batch fields the stock forward never read (the pre-existing CPU unit
+        tests stub neither).
+        """
+        dynamic_vocab = self.dynamic_vocab
+        return dynamic_vocab is not None and dynamic_vocab.bucketing
+
     def _draft_bucket_bs(self, bs: int) -> int:
         """The batch size the draft-decode graph will run this batch at.
 
@@ -1285,9 +1296,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if mm_input_embeds is not None:
             forward_batch.mm_input_embeds = mm_input_embeds
 
-        # Bound on every path: the bucket bind below needs it whether or not the
-        # DSA seed branch is taken.
-        bs = forward_batch.batch_size
         # Seed the first draft-decode loop from each request's last prefill
         # position. Gather last-per-req before the copy (prefill can be long).
         seed_from_extend = (
@@ -1295,6 +1303,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and not forward_batch.forward_mode.is_idle()
         )
         if seed_from_extend:
+            bs = forward_batch.batch_size
             forward_batch.spec_info.dsa_seed_topk_capture = (
                 self._get_dsa_extend_topk_buf(bs)
             )
@@ -1313,11 +1322,21 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             if (c := self.draft_runner.canary_manager) is not None
             else contextlib.nullcontext()
         )
-        # Bound to the bucket of the shape the draft-decode graph will replay,
-        # so this eager extend drafts from the same head (and topk column space)
-        # that graph was captured against.
-        with canary_ctx, self.draft_vocab_bucket(self._draft_bucket_bs(bs)):
-            logits_output = self.draft_runner.forward(forward_batch).logits_output
+        if self._draft_buckets_active():
+            # Bound to the bucket of the shape the draft-decode graph will
+            # replay, so this eager extend drafts from the same head (and topk
+            # column space) that graph was captured against.
+            with (
+                canary_ctx,
+                self.draft_vocab_bucket(
+                    self._draft_bucket_bs(forward_batch.batch_size)
+                ),
+            ):
+                logits_output = self.draft_runner.forward(forward_batch).logits_output
+        else:
+            # No ladder: the stock pre-bucket forward, no extra field reads.
+            with canary_ctx:
+                logits_output = self.draft_runner.forward(forward_batch).logits_output
         maybe_detect_nan(logits_output.next_token_logits, "draft_extend_for_prefill")
         maybe_detect_inf(logits_output.next_token_logits, "draft_extend_for_prefill")
 
@@ -1481,7 +1500,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 draft_logits_output = self.cuda_graph_runner_for_draft_extend.execute(
                     forward_batch, select_index
                 )
-            else:
+            elif self._draft_buckets_active():
                 # Bound to the bucket of the shape the draft-decode graph will
                 # replay, so this eager extend drafts from the same head the
                 # bucket graphs were captured against.
@@ -1491,6 +1510,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     draft_logits_output = self.draft_runner.forward(
                         forward_batch
                     ).logits_output
+            else:
+                # No ladder: the stock pre-bucket forward, no extra field reads.
+                draft_logits_output = self.draft_runner.forward(
+                    forward_batch
+                ).logits_output
 
         maybe_detect_nan(
             draft_logits_output.next_token_logits,
