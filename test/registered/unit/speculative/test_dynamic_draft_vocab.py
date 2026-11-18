@@ -5,16 +5,25 @@ import random
 import tempfile
 import textwrap
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
+from unittest import mock
 
 import torch
 
+from sglang.srt.speculative import dynamic_draft_vocab as dyn_mod
 from sglang.srt.speculative.dynamic_draft_vocab import (
     DraftHeadBucket,
     DynamicDraftVocab,
     DynamicVocabConfig,
     check_buckets_supported,
     parse_bs_buckets,
+    warn_buckets_inactive,
+)
+from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
+    EAGLEDraftCudaGraphRunner,
+)
+from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
+    EAGLEDraftExtendCudaGraphRunner,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -790,6 +799,31 @@ class TestDraftVocabBuckets(CustomTestCase):
         dv.compact()
         self.assertNotIn(40, set(dv.bucket_hot_token_id(1).tolist()))
 
+    def test_learned_recency_survives_state_roundtrip(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _cfg(policy="lru", bs_buckets=self.SPEC, state_dir=d, profile="bk")
+            dv, _ = _make(self.HOT, self.SLOTS, config=cfg)
+            for token in (40, 41, 42):
+                dv.observe(torch.tensor([token]))
+            dv.save_state()
+            saved = torch.load(os.path.join(d, "dvocab-bk.pt"), weights_only=True)
+            self.assertEqual(saved["tok_use"].shape, (VOCAB + 1,))
+            self.assertEqual(saved["tok_use"].count_nonzero().item(), 3)
+            # A restart rebuilds the recency order from the saved stamps;
+            # without them these three would trail the never-used rows.
+            dv2, _ = _make(self.HOT, self.SLOTS, config=cfg)
+            self.assertEqual(dv2.bucket_hot_token_id(1).tolist()[:3], [42, 41, 40])
+            # A buckets-off save carries no bucket state at all.
+            off, _ = _make(
+                self.HOT,
+                self.SLOTS,
+                config=_cfg(policy="lru", state_dir=d, profile="off"),
+            )
+            off.observe(torch.tensor([40]))
+            off.save_state()
+            saved_off = torch.load(os.path.join(d, "dvocab-off.pt"), weights_only=True)
+            self.assertNotIn("tok_use", saved_off)
+
     def test_bucket_logits_map_back_to_their_tokens(self):
         dv, head = self._bucketed()
         for token in (40, 41, 42, 43):
@@ -831,11 +865,17 @@ class TestDraftVocabBuckets(CustomTestCase):
             self.assertEqual(worker.hot_token_id.data_ptr(), wide_map.data_ptr())
         self.assertIs(lm_head.weight, wide_head)
         self.assertIs(worker.hot_token_id, wide_map)
+        # assertIs cannot see a missed .data restore (the object is the same
+        # tensor either way), so pin the wide shapes too.
+        self.assertEqual(lm_head.weight.shape, (dv.max_bucket_rows, HIDDEN))
+        self.assertEqual(worker.hot_token_id.numel(), dv.num_rows)
         with self.assertRaises(RuntimeError):
             with dv.bucket_bind(4, lm_head, worker):
                 raise RuntimeError("boom")
         self.assertIs(lm_head.weight, wide_head)
         self.assertIs(worker.hot_token_id, wide_map)
+        self.assertEqual(lm_head.weight.shape, (dv.max_bucket_rows, HIDDEN))
+        self.assertEqual(worker.hot_token_id.numel(), dv.num_rows)
 
     # ------------------------------------------------------------- capture safety
 
@@ -865,6 +905,19 @@ class TestDraftVocabBuckets(CustomTestCase):
 
         hits = _host_sync_calls_in(leaks)
         self.assertEqual([name for _, name, _ in hits], ["item", "cpu"])
+
+    # ------------------------------------------------------------- boot warnings
+
+    def test_warn_buckets_inactive_fires_only_when_ignored(self):
+        dv, _ = self._bucketed()
+        inactive, _ = self._bucketed(spec="")
+        with mock.patch.object(dyn_mod, "logger") as log:
+            warn_buckets_inactive("1:12,2:8", dv)  # running: silent
+            warn_buckets_inactive("1:12,2:8", inactive)  # configured, off: warn
+            warn_buckets_inactive("1:12,2:8", None)  # no vocab at all: warn
+            warn_buckets_inactive("", None)  # never configured: silent
+            warn_buckets_inactive("   ", dv)
+        self.assertEqual(log.warning.call_count, 2)
 
 
 if __name__ == "__main__":

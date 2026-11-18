@@ -209,6 +209,25 @@ def check_buckets_supported(bucketing: bool, use_rejection_sampling: bool) -> No
         )
 
 
+def warn_buckets_inactive(bs_buckets: str, dynamic_vocab) -> None:
+    """Warn when head buckets were configured but no bucketing came up.
+
+    ``SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS`` is silently ignored whenever no
+    bucketed ``DynamicDraftVocab`` exists (``SGLANG_SPEC_DYNAMIC_VOCAB_SLOTS``
+    0, EAGLE3, a draft without the shared head or without a token map). Say so
+    at boot instead of letting the operator believe narrow buckets are running
+    while every batch still drafts the full head.
+    """
+    if not bs_buckets.strip() or (dynamic_vocab is not None and dynamic_vocab.bucketing):
+        return
+    logger.warning(
+        f"SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS={bs_buckets!r} has no effect: no "
+        "bucketed dynamic draft vocabulary was created. Head bucketing needs "
+        "SGLANG_SPEC_DYNAMIC_VOCAB_SLOTS > 0 with a shared-head non-EAGLE3 "
+        "draft model and --speculative-token-map; drafting the full head."
+    )
+
+
 class DraftHeadBucket:
     """Bind a draft model's lm head and draft-to-target map to one bucket, briefly.
 
@@ -321,7 +340,10 @@ class DynamicDraftVocab:
         self._stamp = 0
         self._commit_calls = 0
 
-        layout = self._initial_layout(hot, core, self._load_state())
+        state = self._load_state()
+        # Learned bucket recency from a previous run, if the state carries it.
+        self._loaded_tok_use = state.get("tok_use") if state else None
+        layout = self._initial_layout(hot, core, state)
         ring_tok, pool_tok, pool_score, pool_origin, pool_age, cursor = layout
 
         slot_tok = torch.cat((ring_tok, pool_tok))
@@ -389,6 +411,12 @@ class DynamicDraftVocab:
         self._tok_use = torch.zeros(
             self.vocab_size + 1, dtype=torch.float64, device=device
         )
+        restored = self._loaded_tok_use
+        if restored is not None and restored.shape == self._tok_use.shape:
+            # Warm restart: keep the learned recency. The saved stamps are
+            # rescaled into (0, 1) so every post-restart use (which starts at
+            # 1) outranks every restored one, order among restored tokens kept.
+            self._tok_use.copy_(restored / (restored.max() + 1.0))
         self._c_ids = torch.zeros(self.max_bucket_rows, dtype=torch.int64, device=device)
         self._c_rows = torch.zeros(
             (self.max_bucket_rows, target_head.shape[1]),
@@ -989,6 +1017,12 @@ class DynamicDraftVocab:
             if age is None or age.shape != state["pool_ids"].shape:
                 age = torch.zeros(state["pool_ids"].shape, dtype=torch.float64)
             state["pool_out_age"] = age.to(torch.float64).clamp(min=0)
+            tok_use = state.get("tok_use")
+            if tok_use is not None and (
+                tok_use.dtype != torch.float64
+                or tok_use.shape != (self.vocab_size + 1,)
+            ):
+                raise ValueError("bad tok_use")
             return state
         except Exception as e:  # corrupt or foreign file: start cold
             logger.warning(f"Ignoring dynamic draft vocab state {path}: {e}")
@@ -1041,6 +1075,9 @@ class DynamicDraftVocab:
             "tbase": self._tbase,
             "event": None,
         }
+        if self._tok_use is not None:
+            # Recency rides along, so bucketing survives a warm restart.
+            snap["tok_use"] = host(self._tok_use)
         if on_cuda:
             snap["event"] = torch.cuda.Event()
             snap["event"].record()
@@ -1080,6 +1117,8 @@ class DynamicDraftVocab:
             if self.config.score_mode == "lru":
                 # Stored as ages; loading restarts the clock at zero.
                 state["pool_scores"] = -state["pool_scores"]
+            if snap.get("tok_use") is not None:
+                state["tok_use"] = snap["tok_use"].clone()
             _atomic_save(state, self._state_path)
         except Exception as e:
             logger.warning(f"Saving dynamic draft vocab state failed: {e}")

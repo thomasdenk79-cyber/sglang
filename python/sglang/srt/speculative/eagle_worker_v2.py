@@ -80,6 +80,7 @@ from sglang.srt.speculative.dynamic_draft_vocab import (
     DynamicDraftVocab,
     DynamicVocabConfig,
     check_buckets_supported,
+    warn_buckets_inactive,
 )
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
@@ -457,6 +458,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     # The module the bucket graphs bind to: this one, whose weight
                     # the check above just proved aliases the sliced draft head.
                     self.draft_lm_head = draft_lm_head
+        # Whatever path got here, a configured-but-ignored bucket spec must not
+        # pass for a running one.
+        warn_buckets_inactive(
+            envs.SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS.get(), self.dynamic_vocab
+        )
 
     def _init_hot_head(self, head: torch.Tensor) -> torch.Tensor:
         num_slots = envs.SGLANG_SPEC_DYNAMIC_VOCAB_SLOTS.get()
@@ -477,6 +483,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 "SGLANG_SPEC_DYNAMIC_VOCAB_SLOTS supports tp_size, pp_size and "
                 "dp_size 1 only."
             )
+        # Rejection sampling is a boot-time misconfiguration for buckets, not a
+        # runtime one: fail before the vocab allocates its head copies.
+        check_buckets_supported(
+            bool(envs.SGLANG_SPEC_DYNAMIC_VOCAB_BS_BUCKETS.get().strip()),
+            get_spec().speculative_use_rejection_sampling,
+        )
         dynamic_vocab = DynamicDraftVocab(
             self.hot_token_id,
             head,
@@ -1279,7 +1291,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             if (c := self.draft_runner.canary_manager) is not None
             else contextlib.nullcontext()
         )
-        with canary_ctx:
+        # Bound to the batch's bucket so this eager extend drafts from the same
+        # head (and topk column space) the bucket graphs were captured against.
+        with canary_ctx, self.draft_vocab_bucket(bs):
             logits_output = self.draft_runner.forward(forward_batch).logits_output
         maybe_detect_nan(logits_output.next_token_logits, "draft_extend_for_prefill")
         maybe_detect_inf(logits_output.next_token_logits, "draft_extend_for_prefill")
@@ -1445,9 +1459,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch, select_index
                 )
             else:
-                draft_logits_output = self.draft_runner.forward(
-                    forward_batch
-                ).logits_output
+                # Bound to the batch's bucket so this eager extend drafts from
+                # the same head the bucket graphs were captured against.
+                with self.draft_vocab_bucket(forward_batch.batch_size):
+                    draft_logits_output = self.draft_runner.forward(
+                        forward_batch
+                    ).logits_output
 
         maybe_detect_nan(
             draft_logits_output.next_token_logits,
