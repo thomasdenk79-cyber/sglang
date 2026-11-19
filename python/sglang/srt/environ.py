@@ -987,6 +987,13 @@ class Envs:
     # Device rows a restore leaves free (after evicting cold nodes) for the
     # running requests when it reserves its next chunk.
     SGLANG_HICACHE_BUFFER_STREAM_DEVICE_HEADROOM = EnvInt(32768)
+    # Buffer mode: also stream a hit whose full bounce fails to allocate only
+    # because the arena is busy (write-through backups, other prefetches),
+    # through a small ring instead of parking on host_capacity.
+    SGLANG_HICACHE_BUFFER_STREAM_ON_BUSY = EnvBool(False)
+    # Tokens per streamed chunk on the busy-arena path; must stay well below
+    # CHUNK_TOKENS so the ring fits the arena space still free.
+    SGLANG_HICACHE_BUFFER_STREAM_BUSY_CHUNK_TOKENS = EnvInt(16384)
     # Buffer mode: staged prefetches pin their device anchor from IO commit
     # to consumption so eviction cannot waste the fetch. Cap = fraction of
     # the pool the pins may hold; 0 disables pinning.

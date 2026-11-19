@@ -1394,6 +1394,17 @@ class BufferModePipeline:
             operation, hit_tokens
         )
         if host_indices is None:
+            if stream_enabled() and envs.SGLANG_HICACHE_BUFFER_STREAM_ON_BUSY.get():
+                busy_chunk = envs.SGLANG_HICACHE_BUFFER_STREAM_BUSY_CHUNK_TOKENS.get()
+                streamed = self._try_stream_prefetch(
+                    operation,
+                    info,
+                    hit_tokens,
+                    aux_hit_tokens,
+                    chunk_tokens=busy_chunk,
+                )
+                if streamed is not None:
+                    return streamed
             return self._defer_prefetch_for_host_capacity(
                 operation.handle, max(alloc_len, aux_hit_tokens)
             )
@@ -1536,24 +1547,44 @@ class BufferModePipeline:
             <= allocator.size
         )
 
+    def _log_stream_on_busy(
+        self, operation: PrefetchOperation, hit_tokens: int, ring: int, result: str
+    ) -> None:
+        logger.info(
+            "HiCache buffer stream on-busy req=%s hit=%d ring=%d result=%s",
+            operation.handle.rid,
+            hit_tokens,
+            ring,
+            result,
+        )
+
     def _try_stream_prefetch(
         self,
         operation: PrefetchOperation,
         info: _OngoingPrefetch,
         hit_tokens: int,
         aux_hit_tokens: int,
+        *,
+        chunk_tokens: Optional[int] = None,
     ) -> Optional[bool]:
         """Queue an oversize hit as a streamed restore through a ring of
         ``inflight`` chunk slots. None leaves the hit to the regular path
         (which declines it); otherwise the allocate_and_queue_prefetch
-        contract: False parks, True queued."""
+        contract: False parks, True queued. ``chunk_tokens`` overrides the
+        chunk size for the busy-arena path (small ring, see ON_BUSY)."""
+        busy = chunk_tokens is not None
         if not self._stream_supported(operation, hit_tokens):
+            if busy:
+                self._log_stream_on_busy(operation, hit_tokens, 0, "unsupported")
             return None
         cache = self._cache
         cc = cache.cache_controller
         page_size = cache.page_size
         chunks = plan_stream_chunks(
-            hit_tokens, stream_chunk_tokens(page_size), page_size, stream_inflight()
+            hit_tokens,
+            stream_chunk_tokens(page_size) if chunk_tokens is None else chunk_tokens,
+            page_size,
+            stream_inflight(),
         )
         ring_len = ring_tokens(chunks)
         # Trailing state pools (Mamba) are staged for the whole hit's end; a
@@ -1566,14 +1597,20 @@ class BufferModePipeline:
             if set_sidecar:
                 operation.sidecar_hash_values = None
                 operation.sidecar_hit_pages = 0
+            if busy:
+                self._log_stream_on_busy(operation, hit_tokens, ring_len, "parked")
             return None
         request = operation.handle
         ring, _ = self._allocate_prefetch_host_indices(operation, ring_len)
         if ring is None:
+            if busy:
+                self._log_stream_on_busy(operation, hit_tokens, ring_len, "parked")
             return self._defer_prefetch_for_host_capacity(
                 request, max(ring_len, aux_hit_tokens)
             )
         if not cache._alloc_prefetch_aux_staging(info, aux_hit_tokens):
+            if busy:
+                self._log_stream_on_busy(operation, hit_tokens, ring_len, "parked")
             cc.append_host_mem_release(host_indices=ring)
             return self._defer_prefetch_for_host_capacity(
                 request, max(ring_len, aux_hit_tokens)
@@ -1606,6 +1643,8 @@ class BufferModePipeline:
         cc.prefetch_tokens_occupied += stream_plan.ring_units
         self._streams[operation.id] = stream_plan
         cc.prefetch_buffer.put(operation)
+        if busy:
+            self._log_stream_on_busy(operation, hit_tokens, ring_len, "queued")
         logger.info(
             "HiCache buffer stream restore queued req=%s tokens=%d chunks=%d "
             "chunk_tokens=%d ring_tokens=%d",

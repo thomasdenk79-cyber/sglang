@@ -3,7 +3,9 @@
 through fakes; the real H2D needs a GPU (see the module docstring of
 buffer_mode/stream.py)."""
 
+import contextlib
 import threading
+from collections import namedtuple
 import unittest
 from array import array
 from queue import Queue
@@ -573,6 +575,201 @@ class TestResolveStreamDevice(unittest.TestCase):
             resolve_stream_device("cuda:1", engine), torch.device("cuda", 1)
         )
         self.assertEqual(resolve_stream_device("cpu", engine), torch.device("cpu"))
+
+
+class TestStreamOnBusy(unittest.TestCase):
+    """Busy-arena restore: a hit that would fit an empty arena must stream
+    through the small ON_BUSY ring instead of parking on host_capacity
+    (live log 2026-11-19: 157.9M tokens deferred, 87 reissue caps)."""
+
+    PAGE = 4
+    HIT = 32
+    BUSY_CHUNK = 8  # 4 chunks, inflight 3 -> ring = 24 tokens
+    RING = 24
+    HANDLE = namedtuple("Handle", ["rid"])("busy-req")  # ongoing_prefetch key
+
+    @contextlib.contextmanager
+    def _flags(self, on_busy):
+        with envs.SGLANG_HICACHE_BUFFER_STREAM.override(True), \
+             envs.SGLANG_HICACHE_BUFFER_STREAM_ON_BUSY.override(on_busy), \
+             envs.SGLANG_HICACHE_BUFFER_STREAM_BUSY_CHUNK_TOKENS.override(
+                 self.BUSY_CHUNK
+             ), \
+             envs.SGLANG_HICACHE_BUFFER_STREAM_INFLIGHT.override(3):
+            yield
+
+    def _pipeline(self, *, ring_fits=True):
+        pipeline = BufferModePipeline.__new__(BufferModePipeline)
+        cc = SimpleNamespace(
+            can_fit_prefetch_host_buffers=MagicMock(
+                side_effect=lambda op, tokens: tokens == self.HIT
+                or (tokens == self.RING and ring_fits)
+            ),
+            prefetch_tokens_occupied=0,
+            prefetch_buffer=MagicMock(),
+            append_host_mem_release=MagicMock(),
+        )
+        cache = SimpleNamespace(
+            cache_controller=cc,
+            page_size=self.PAGE,
+            _alloc_prefetch_aux_staging=MagicMock(return_value=True),
+            _resolve_storage_prefetch_tokens=MagicMock(),
+            _log_storage_prefetch_deferred=MagicMock(),
+            ongoing_prefetch={},
+        )
+        pipeline._cache = cache
+        pipeline._streams = {}
+        pipeline._reject_oversized_prefetch = MagicMock(return_value=False)
+        pipeline._defer_prefetch_for_host_capacity = MagicMock(return_value=False)
+
+        def alloc(op, tokens):
+            if tokens == self.HIT:
+                return None, 0  # arena busy: the full bounce does not fit now
+            return torch.arange(tokens), tokens
+
+        pipeline._allocate_prefetch_host_indices = MagicMock(side_effect=alloc)
+        pipeline._stream_supported = MagicMock(return_value=True)
+        pipeline._stream_bytes_per_token = MagicMock(return_value=128)
+        pipeline._stream_engine = MagicMock(return_value=object())
+        pipeline.host_allocation_units = MagicMock(side_effect=lambda idx, tr: len(idx))
+        operation = SimpleNamespace(
+            handle=self.HANDLE,
+            id=7,
+            hash_value=[f"h{i}" for i in range(self.HIT // self.PAGE)],
+            sidecar_hash_values=None,
+            sidecar_hit_pages=0,
+            pool_transfers=[],
+            storage_hit_count=0,
+            host_indices=None,
+            buffer_stream=None,
+            buffer_host_occupied_units=0,
+            ack_releases_incomplete_host_indices=True,
+        )
+        return pipeline, cc, cache, operation, MagicMock()
+
+    def test_flag_off_parks_without_touching_stream(self):
+        pipeline, cc, cache, operation, info = self._pipeline()
+        pipeline._try_stream_prefetch = MagicMock()
+        with self._flags(on_busy=False):
+            result = pipeline.allocate_and_queue_prefetch(operation, info, self.HIT, 0)
+        self.assertFalse(result)
+        pipeline._try_stream_prefetch.assert_not_called()
+        pipeline._defer_prefetch_for_host_capacity.assert_called_once_with(
+            operation.handle, 0
+        )
+
+    def test_busy_arena_streams_instead_of_parking(self):
+        pipeline, cc, cache, operation, info = self._pipeline()
+        with self._flags(on_busy=True), self.assertLogs(
+            "sglang.srt.mem_cache.buffer_mode.pipeline", level="INFO"
+        ) as logs:
+            result = pipeline.allocate_and_queue_prefetch(operation, info, self.HIT, 0)
+        self.assertTrue(result)
+        pipeline._defer_prefetch_for_host_capacity.assert_not_called()
+        cc.prefetch_buffer.put.assert_called_once_with(operation)
+        plan = pipeline._streams[operation.id]
+        self.assertEqual(plan.ring_host_indices.numel(), self.RING)
+        self.assertEqual(len(plan.chunks), 4)
+        self.assertEqual(operation.storage_hit_count, self.HIT)
+        self.assertTrue(
+            any("on-busy" in line and "result=queued" in line for line in logs.output)
+        )
+
+    def test_small_ring_still_busy_parks(self):
+        pipeline, cc, cache, operation, info = self._pipeline(ring_fits=False)
+        with self._flags(on_busy=True), self.assertLogs(
+            "sglang.srt.mem_cache.buffer_mode.pipeline", level="INFO"
+        ) as logs:
+            result = pipeline.allocate_and_queue_prefetch(operation, info, self.HIT, 0)
+        self.assertFalse(result)
+        self.assertNotIn(operation.id, pipeline._streams)
+        self.assertIsNone(operation.sidecar_hash_values)
+        pipeline._defer_prefetch_for_host_capacity.assert_called_once_with(
+            operation.handle, 0
+        )
+        self.assertTrue(
+            any("on-busy" in line and "result=parked" in line for line in logs.output)
+        )
+
+    def test_unsupported_stream_still_parks(self):
+        pipeline, cc, cache, operation, info = self._pipeline()
+        pipeline._stream_supported = MagicMock(return_value=False)
+        with self._flags(on_busy=True), self.assertLogs(
+            "sglang.srt.mem_cache.buffer_mode.pipeline", level="INFO"
+        ) as logs:
+            result = pipeline.allocate_and_queue_prefetch(operation, info, self.HIT, 0)
+        self.assertFalse(result)
+        pipeline._defer_prefetch_for_host_capacity.assert_called_once_with(
+            operation.handle, 0
+        )
+        self.assertTrue(
+            any(
+                "on-busy" in line and "result=unsupported" in line
+                for line in logs.output
+            )
+        )
+
+    def test_partial_ack_stages_nothing(self):
+        # An all-or-nothing stream with n-1 chunks landed must not become a
+        # staged (and therefore publishable/matchable) prefix.
+        pipeline, _, cc = _pipeline()[:3]
+        plan = _plan(3)  # 12 tokens
+        request = "partial"
+        operation = SimpleNamespace(
+            buffer_stream=plan,
+            pool_transfers=[],
+            buffer_host_occupied_units=0,
+        )
+        cache = SimpleNamespace(
+            cache_controller=cc,
+            ongoing_prefetch={
+                request: SimpleNamespace(
+                    host_indices=torch.empty(0, dtype=torch.int64),
+                    operation=operation,
+                    comp_xfers={},
+                )
+            },
+            prefetch_loaded_tokens_by_reqid={},
+            prefetch_loaded_storage_start_by_reqid={},
+            discard_storage_prefetch_accounting=MagicMock(),
+        )
+        pipeline._cache = cache
+        pipeline._prefetch_prefix_ctx = {}
+        pipeline.release_anchor_lock = MagicMock()
+        pipeline.staged_prefetches = {}
+        self.assertTrue(pipeline.stage_completed_prefetch(request, 8, ["h0", "h1"]))
+        self.assertEqual(pipeline.staged_prefetches, {})
+        cache.discard_storage_prefetch_accounting.assert_called_once_with(request)
+        self.assertEqual(cc.prefetch_tokens_occupied, 10)
+
+    def test_finish_then_abort_frees_each_resource_once(self):
+        # Mid-stream abort accounting: the ring leaves with the ack (once),
+        # the bound device rows and aux staging with the abort (once).
+        pipeline, allocator, cc = _pipeline()
+        plan = _plan(2, inflight=2)
+        plan.staged = True
+        pipeline._streams[9] = plan
+        pipeline.finish_stream_operation(
+            SimpleNamespace(id=9, pool_transfers=None, pool_transfers_done=True)
+        )
+        self.assertEqual(cc.append_host_mem_release.call_count, 1)
+        self.assertIs(
+            cc.append_host_mem_release.call_args.args[0], plan.ring_host_indices
+        )
+        allocator.free.assert_not_called()
+        staged = _staged(torch.arange(100, 108))
+        staged.occupied_tokens = plan.ring_units
+        pipeline.staged_prefetches = {staged.request: staged}
+        pipeline.release_anchor_lock = MagicMock()
+        pipeline._staged_admission_defers = {}
+        pipeline._free_staging_now = MagicMock()
+        pipeline._cache._finish_storage_prefetch = MagicMock()
+        self.assertTrue(pipeline.release_staged_hold(staged.request, reason="abort"))
+        self.assertEqual(cc.append_host_mem_release.call_count, 1)  # ring not twice
+        self.assertEqual(allocator.free.call_count, 1)  # rows only from the abort
+        pipeline._free_staging_now.assert_called_once_with(
+            staged.host_indices, staged.aux_xfers
+        )
 
 
 if __name__ == "__main__":
