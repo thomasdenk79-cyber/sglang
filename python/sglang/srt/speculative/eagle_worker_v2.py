@@ -169,6 +169,20 @@ def _select_spec_graph_runner_cls(
     return oot_runner_cls()
 
 
+def _bind_identity(tensor: Optional[torch.Tensor]) -> Optional[tuple]:
+    """Storage identity of a target tensor for the ``init_lm_head`` bind guard.
+
+    ``(data_ptr, _version)`` is stable while nothing touches the tensor and
+    changes on both flavours of a weight reload: a fresh replacement (new
+    ``data_ptr``) and an in-place load into the same storage (new ``_version``).
+    ``None`` stays ``None``: a stage without the target embedding binds the
+    head only, and that must remain a repeatable no-op too.
+    """
+    if tensor is None:
+        return None
+    return (tensor.data_ptr(), tensor._version)
+
+
 def _qsa_index_share_requested(hf_config) -> bool:
     """--json-model-override-args writes top-level hf_config attributes, while
     checkpoint configs carry the flag on the nested text_config; read both."""
@@ -248,6 +262,26 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Alias for better readability
         self.draft_runner = self.draft_worker.model_runner
         self._init_dsa_index_share_state()
+        # Bind the target embed/lm_head into the draft *before* the scheduler
+        # sizes the KV pool (port of upstream sgl-project/sglang#42472). The
+        # MTP draft class allocates its own embedding + lm_head shell; only
+        # set_embed_and_head() frees it, through del + empty_cache, so in the
+        # stock ordering the shell was still resident while
+        # init_target_memory_pool() measured the free memory and the pool came
+        # out smaller than --max-total-tokens allows even though the memory is
+        # reclaimable. Binding here, at the end of construction, hands that
+        # memory back before the pool is sized.
+        # With --speculative-token-map this bind is not free to repeat: the
+        # hot-vocab selection materializes a NEW head tensor while the previous
+        # one is still referenced by the draft, so a second bind of unchanged
+        # inputs double-allocates the selected head -- now after the pools were
+        # sized. Both methods are therefore guarded to no-op on identical
+        # inputs (see init_token_map / _lm_head_bind_sig) and
+        # alloc_memory_pool() does not repeat them; a weight reload changes the
+        # target tensors by identity or in-place version, so intentional
+        # rebinding still passes.
+        self.init_token_map()
+        self.init_lm_head()
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
         self.tree_mask_mode = default_tree_mask_mode()
@@ -271,8 +305,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         check_draft_branch_tail_copy(
             self.draft_runner.token_to_kv_pool, self.topk, get_schedule().page_size
         )
-        self.init_token_map()
-        self.init_lm_head()
+        # The embed/lm_head bind is NOT repeated here: it ran once at the end
+        # of __init__, before init_target_memory_pool() sized the KV pool.
+        # Re-running it would re-allocate the hot-vocab selection head after
+        # the pools were already accounted (Pennyroyal #159).
         self._init_draft_probs_vocab_scatter()
 
         if get_spec().speculative_use_rejection_sampling:
@@ -369,22 +405,53 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
 
     def init_token_map(self):
-        # Load hot token ids
+        # Load hot token ids. Cached by map identity: re-running the same load
+        # would hand init_lm_head a freshly materialized selection tensor (new
+        # identity) and defeat its bind guard, re-allocating the selected head
+        # after the KV pools were sized. Changing --speculative-token-map, or
+        # an explicit reload through this path, misses the cache and reloads.
+        map_path = get_spec().speculative_token_map
+        cache_key = "eagle3" if self.speculative_algorithm.is_eagle3() else map_path
+        if (
+            hasattr(self, "_hot_token_map_key")
+            and self._hot_token_map_key == cache_key
+        ):
+            return
         if self.speculative_algorithm.is_eagle3():
-            if get_spec().speculative_token_map is not None:
+            if map_path is not None:
                 logger.warning(
                     "Speculative token map specified, but EAGLE3 models already have this. Ignoring the specified token map."
                 )
             self.hot_token_id = None
-        elif get_spec().speculative_token_map is not None:
-            self.hot_token_id = load_token_map(get_spec().speculative_token_map)
+        elif map_path is not None:
+            self.hot_token_id = load_token_map(map_path)
         else:
             self.hot_token_id = None
+        self._hot_token_map_key = cache_key
 
     def init_lm_head(self):
         from sglang.srt.lora.layers import unwrap_lora_layer
 
-        self.dynamic_vocab = None
+        embed, head = self._resolve_shared_embed_and_head()
+        target_lm_head = unwrap_lora_layer(
+            getattr(self.target_worker.model_runner.model, "lm_head", None)
+        )
+
+        # Bind guard: the hot-vocab selection below allocates a new head while
+        # the draft still references the previous one, so re-binding unchanged
+        # inputs is a double allocation, not a no-op. Same map (or none) and
+        # same target tensors -- by storage identity and in-place version --
+        # means already bound: skip, and keep self.dynamic_vocab, which the
+        # dynamic path below would otherwise rebuild. A weight reload mutates
+        # or replaces the target tensors, so intentional rebinding passes.
+        bind_sig = (
+            getattr(self, "_hot_token_map_key", None),
+            _bind_identity(embed),
+            _bind_identity(head),
+        )
+        if getattr(self, "_lm_head_bind_sig", None) == bind_sig:
+            return
+
         if envs.SGLANG_SPEC_DYNAMIC_VOCAB_SLOTS.get() > 0 and (
             self.speculative_algorithm.is_eagle3() or self.hot_token_id is None
         ):
@@ -392,15 +459,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 "SGLANG_SPEC_DYNAMIC_VOCAB_SLOTS needs --speculative-token-map "
                 "and is not supported for EAGLE3."
             )
-        embed, head = self._resolve_shared_embed_and_head()
         if envs.SGLANG_SPEC_DYNAMIC_VOCAB_SLOTS.get() > 0 and head is None:
             raise ValueError(
                 "SGLANG_SPEC_DYNAMIC_VOCAB_SLOTS needs the draft to share the "
                 "target LM head."
             )
-        target_lm_head = unwrap_lora_layer(
-            getattr(self.target_worker.model_runner.model, "lm_head", None)
-        )
+        self.dynamic_vocab = None
 
         def maybe_share_target_lm_head():
             if (
@@ -447,6 +511,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         "uses the sliced draft head in place; "
                         f"{type(self.draft_runner.model).__name__} does not."
                     )
+
+        # Record what was bound: the next call with the same map and the same
+        # target tensors must be the no-op the guard above promises.
+        self._lm_head_bind_sig = bind_sig
 
     def _init_hot_head(self, head: torch.Tensor) -> torch.Tensor:
         num_slots = envs.SGLANG_SPEC_DYNAMIC_VOCAB_SLOTS.get()
