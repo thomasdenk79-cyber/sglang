@@ -34,7 +34,6 @@ from unittest.mock import patch
 import torch
 import torch.nn as nn
 
-from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
 from sglang.srt.runtime_context import get_context, get_spec
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
@@ -210,9 +209,7 @@ class _Harness:
         self.worker.draft_worker.alloc_memory_pool = fake_draft_alloc
         with (
             patch(M_EAGLE + "check_draft_branch_tail_copy", return_value=None),
-            patch(
-                M_EAGLE + "get_schedule", return_value=SimpleNamespace(page_size=64)
-            ),
+            patch(M_EAGLE + "get_schedule", return_value=SimpleNamespace(page_size=64)),
         ):
             self.worker.alloc_memory_pool(
                 memory_pool_config=object(),
@@ -386,7 +383,9 @@ class TestEmbedBindOnceBeforePool(CustomTestCase):
         # draft built on placeholder vocab weights cannot survive a bind that
         # only brings half the pair.
         with tempfile.TemporaryDirectory() as td:
-            with _Harness(os.path.join(td, "map.pt"), draft_skip_vocab_weights=True) as h:
+            with _Harness(
+                os.path.join(td, "map.pt"), draft_skip_vocab_weights=True
+            ) as h:
                 self.assertTrue(h.draft_shell.vocab_weights_shared)
                 with self.assertRaises(ValueError):
                     h.worker.draft_runner.model.set_embed_and_head(None, None)

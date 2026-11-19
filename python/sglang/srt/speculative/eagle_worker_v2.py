@@ -412,10 +412,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # an explicit reload through this path, misses the cache and reloads.
         map_path = get_spec().speculative_token_map
         cache_key = "eagle3" if self.speculative_algorithm.is_eagle3() else map_path
-        if (
-            hasattr(self, "_hot_token_map_key")
-            and self._hot_token_map_key == cache_key
-        ):
+        if hasattr(self, "_hot_token_map_key") and self._hot_token_map_key == cache_key:
             return
         if self.speculative_algorithm.is_eagle3():
             if map_path is not None:
