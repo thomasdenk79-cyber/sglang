@@ -432,6 +432,17 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._graph_dummy_out_cache_loc = None
         self._graph_row_req_pool_indices = None
         self._trtllm_sparse_tables = {}
+        # Keys a captured CUDA graph holds by address. Such entries must
+        # survive cache eviction and must never be replaced by a grown
+        # tensor: the graph keeps reading the old address (capture-prealloc
+        # fix, B1/B3).
+        self._trtllm_sparse_pinned: set = set()
+        self._fa2_scratch_pinned: set = set()
+        self._nvfp4_sparse_tables_pinned: set = set()
+        self._prealloc_miss_notes: set = set()
+        # Tensors a captured graph still replays, kept alive when eager code
+        # grows or replaces their cache entry (B3).
+        self._pinned_keepalive: list = []
         self._mtp_shared_sparse_indices = None
         self._trtllm_workspace = None
         self._trtllm_counters = {}
@@ -1023,6 +1034,77 @@ class QwenSparseAttnBackend(AttentionBackend):
     def verify_mask(self) -> Optional[VerifyMask]:
         return self._verify_mask
 
+    def _prealloc_nvfp4_decode_state(self, device) -> None:
+        # B1/B3: allocate everything a graph capture would request BEFORE the
+        # capture, so the table/scratch accessors never touch the allocator
+        # (or a graph's private pool) while a stream is capturing. One bucket
+        # key covers every capture batch up to its value (see the bucketing
+        # in the accessors), so the walk is small and bounded.
+        pool = self.token_to_kv_pool
+        if pool is None:
+            return
+        is_nvfp4 = _qsa_nvfp4_quant_method(pool) is not None
+        try:
+            # Layer 0 stands in for every layer: the scratch/table geometry
+            # is layer-uniform, same buffers the forward paths read per call.
+            if is_nvfp4:
+                k_buf = pool.get_raw_kv_buffer(0)[0]
+            else:
+                k_buf = pool.layer_router.read(0).key()
+        except Exception:
+            logger.info(
+                "QSA CUDA graph state: KV buffer not ready, skipping prealloc"
+            )
+            return
+        if k_buf is None or k_buf.numel() == 0:
+            return
+        kv_heads = int(k_buf.shape[1])
+        head_dims = {int(k_buf.shape[2]) * (2 if is_nvfp4 else 1)}
+        page = _TRTLLM_SPARSE_PAGE_SIZE
+        topks = set()
+        block_topk = int(getattr(pool, "qsa_block_topk", 0) or 0)
+        if block_topk > 0:
+            topks.add(block_topk)
+            cr = int(getattr(pool, "qsa_compress_ratio", 0) or self.compress_ratio or 1)
+            topks.add(block_topk * cr + cr - 1)
+        if self.qsa_profile is not None and getattr(self.qsa_profile, "block_topk", 0):
+            topks.add(int(self.qsa_profile.block_topk))
+        if not topks:
+            logger.info(
+                "QSA CUDA graph state: block topk unknown; captures will name "
+                "any missing buffer instead of allocating it in-capture"
+            )
+            return
+        max_rows = max(self._cuda_graph_max_tokens, 1)
+        max_stride = 1
+        for topk in sorted(topks):
+            pages_per_row = (topk + page - 1) // page
+            stride = pages_per_row * page
+            max_stride = max(max_stride, stride)
+            self._get_trtllm_sparse_tables(max_rows, pages_per_row, page, device)
+            self._nvfp4_sparse_decode_tables(max_rows, stride, device)
+        # fp8 covers the NVFP4-dequant and trtllm-packed routes; the query
+        # dtype covers the FA2 fallback scratch. The scratch key ignores
+        # capacity, so one oversized preallocation covers every capture size.
+        dtypes = {torch.float8_e4m3fn}
+        model_config = getattr(self.runner, "model_config", None)
+        query_dtype = getattr(model_config, "dtype", None)
+        dtypes.add(query_dtype if query_dtype is not None else torch.bfloat16)
+        if is_nvfp4:
+            # The trtllm pack route keeps the raw pool dtype for its scratch
+            # on pre-SM100 devices.
+            dtypes.add(k_buf.dtype)
+        for head_dim in sorted(head_dims):
+            for dtype in dtypes:
+                self._get_fa2_scratch(
+                    max_rows * max_stride, kv_heads, head_dim, dtype, device
+                )
+        # Prealloc ran outside any capture; only buffers a graph genuinely
+        # replayed may be pinned, so start the pin sets clean.
+        self._trtllm_sparse_pinned.clear()
+        self._nvfp4_sparse_tables_pinned.clear()
+        self._fa2_scratch_pinned.clear()
+
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
         if self.device is None:
             raise RuntimeError(
@@ -1099,6 +1181,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             torch.zeros(max_bs, dtype=torch.int32, pin_memory=True) for _ in range(2)
         ]
         self._extend_lens_pin_idx = 0
+        # B1/B3: everything a capture would allocate exists before the capture.
+        self._prealloc_nvfp4_decode_state(self.device)
 
     def _capture_cuda_graph_metadata(
         self,
@@ -2019,10 +2103,26 @@ class QwenSparseAttnBackend(AttentionBackend):
         head_dim: int,
         dtype: torch.dtype,
         device: torch.device,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         key = (num_kv_heads, head_dim, dtype, device)
         buffers = self._fa2_scratch.get(key)
-        if buffers is None or buffers[0].shape[0] < capacity:
+        try:
+            capturing = (
+                device.type in ("cuda", "meta")
+                and torch.cuda.is_current_stream_capturing()
+            )
+        except Exception:
+            # Driver-less hosts (CI containers, Triton interpret) raise on the
+            # probe; they never capture, so eager allocation is the answer.
+            capturing = False
+        if buffers is None:
+            if capturing:
+                # Allocating inside a capture takes the buffer from the
+                # graph's private pool: the address is not ours to reuse.
+                # init_cuda_graph_state preallocates every capture size; a
+                # leftover gap falls back (None) with a logged reason (B1).
+                self._note_prealloc_miss("fa2_scratch", key)
+                return None
             shape = (capacity, num_kv_heads, head_dim)
             # Zeroed once: a row is packed only up to its last visible page, so
             # bytes past it are never written and must not be NaN garbage.
@@ -2031,22 +2131,83 @@ class QwenSparseAttnBackend(AttentionBackend):
                 torch.zeros(shape, dtype=dtype, device=device),
             )
             self._fa2_scratch[key] = buffers
+        elif buffers[0].shape[0] < capacity:
+            if capturing:
+                # Growing reallocates: a capture must never hand a graph a
+                # second buffer under a key it already read (B3).
+                self._note_prealloc_miss("fa2_scratch_growth", key)
+                return None
+            if key in self._fa2_scratch_pinned:
+                # A graph still replays the smaller buffer: keep its storage
+                # alive across this eager growth, then swap in the bigger
+                # one for eager callers (B3).
+                self._pinned_keepalive.extend(buffers)
+            shape = (capacity, num_kv_heads, head_dim)
+            buffers = (
+                torch.zeros(shape, dtype=dtype, device=device),
+                torch.zeros(shape, dtype=dtype, device=device),
+            )
+            self._fa2_scratch[key] = buffers
+        elif capturing:
+            # This capture takes the buffer now: freeze it against growth
+            # and eviction for as long as the graphs can replay it (B3).
+            self._fa2_scratch_pinned.add(key)
         return buffers[0][:capacity], buffers[1][:capacity]
 
     def _get_trtllm_sparse_tables(self, batch, pages_per_row, page, device):
-        key = (batch, pages_per_row, device)
+        # Rows round up to a power-of-two bucket (like the NVFP4 identity
+        # cache), so eager batch drift cannot blow up the key space, and a
+        # graph replay reads cu/block_tables by address: entries a capture
+        # took are pinned against eviction and are never reallocated under
+        # the same key (B1/B3). A capture-time miss returns None; the caller
+        # falls back with a logged reason instead of allocating on the
+        # graph's private pool.
+        bucket = max(self._cuda_graph_max_tokens, 1)
+        while bucket < batch:
+            bucket *= 2
+        key = (bucket, pages_per_row, device)
         cached = self._trtllm_sparse_tables.get(key)
+        try:
+            capturing = (
+                device.type in ("cuda", "meta")
+                and torch.cuda.is_current_stream_capturing()
+            )
+        except Exception:
+            # Driver-less hosts (CI containers, Triton interpret) raise on the
+            # probe; they never capture, so eager allocation is the answer.
+            capturing = False
         if cached is None:
+            if capturing:
+                self._note_prealloc_miss("trtllm_sparse_tables", key)
+                return None
+            while len(self._trtllm_sparse_tables) >= _NVFP4_SPARSE_TABLE_CACHE:
+                victim = next(
+                    (
+                        k
+                        for k in self._trtllm_sparse_tables
+                        if k not in self._trtllm_sparse_pinned
+                    ),
+                    None,
+                )
+                if victim is None:
+                    # All entries are graph-held: a soft cap violation beats
+                    # evicting a buffer a captured graph still addresses.
+                    break
+                self._trtllm_sparse_tables.pop(victim)
             stride = pages_per_row * page
-            cu = torch.arange(batch + 1, dtype=torch.int32, device=device) * stride
+            cu = torch.arange(bucket + 1, dtype=torch.int32, device=device) * stride
             block_tables = (
-                torch.arange(batch, dtype=torch.int32, device=device)[:, None]
+                torch.arange(bucket, dtype=torch.int32, device=device)[:, None]
                 * pages_per_row
-                + torch.arange(pages_per_row, dtype=torch.int32, device=device)[None, :]
+                + torch.arange(pages_per_row, dtype=torch.int32, device=device)[
+                    None, :
+                ]
             ).contiguous()
             cached = (cu, block_tables)
             self._trtllm_sparse_tables[key] = cached
-        return cached
+        elif capturing:
+            self._trtllm_sparse_pinned.add(key)
+        return cached[0][: batch + 1], cached[1][:batch]
 
     def _nvfp4_fp8_gather_scales(self, nvfp4_scales):
         # FP8 scratch: gathers receive g / descale (descale = E2M1_MAX * g) and
@@ -2089,19 +2250,61 @@ class QwenSparseAttnBackend(AttentionBackend):
             self._nvfp4_split_k_skip_notes.add(reason)
             logger.info("QSA NVFP4 split-K skipped: %s", reason)
 
+    def _note_prealloc_miss(self, kind: str, key) -> None:
+        # A capture-time table/scratch miss is a prealloc gap, not a fatal
+        # state: the route falls back. Name the gap once so the log shows
+        # which buffer was never preallocated without spamming per replay.
+        note = (kind, str(key))
+        if note not in self._prealloc_miss_notes:
+            self._prealloc_miss_notes.add(note)
+            logger.warning(
+                "QSA CUDA graph: %s %s was not preallocated before capture; "
+                "falling back instead of allocating in-capture",
+                kind,
+                key,
+            )
+
     def _nvfp4_sparse_decode_tables(self, rows, stride, device):
         # Synthetic pool for the split-K kernel over the page-strided scratch:
         # row r, column c -> slot r * stride + c (identity slot table). A table
         # row depends only on (r, c), so rows round up to a shared capacity
         # mirror and the cache stays bounded against eager row-count drift.
+        # The split-K kernel captured by a graph holds these tables by
+        # address: misses inside a capture return None (the route falls back
+        # to trtllm), and entries a capture took are pinned against eviction
+        # (B1/B3). init_cuda_graph_state preallocates the capture sizes.
         cap_rows = max(self._cuda_graph_max_tokens, 1)
         while cap_rows < rows:
             cap_rows *= 2
         key = (cap_rows, stride)
         cached = self._nvfp4_sparse_tables.get(key)
+        try:
+            capturing = (
+                device.type in ("cuda", "meta")
+                and torch.cuda.is_current_stream_capturing()
+            )
+        except Exception:
+            # Driver-less hosts (CI containers, Triton interpret) raise on the
+            # probe; they never capture, so eager allocation is the answer.
+            capturing = False
         if cached is None:
+            if capturing:
+                self._note_prealloc_miss("nvfp4_identity_tables", key)
+                return None
             while len(self._nvfp4_sparse_tables) >= _NVFP4_SPARSE_TABLE_CACHE:
-                self._nvfp4_sparse_tables.pop(next(iter(self._nvfp4_sparse_tables)))
+                victim = next(
+                    (
+                        k
+                        for k in self._nvfp4_sparse_tables
+                        if k not in self._nvfp4_sparse_tables_pinned
+                    ),
+                    None,
+                )
+                if victim is None:
+                    # Every entry is graph-held: keep the cap soft rather
+                    # than free a table a captured graph still addresses.
+                    break
+                self._nvfp4_sparse_tables.pop(victim)
             slots = (
                 torch.arange(cap_rows, dtype=torch.int32, device=device)[:, None]
                 * stride
@@ -2118,6 +2321,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 torch.arange(cap_rows, dtype=torch.int32, device=device),
             )
             self._nvfp4_sparse_tables[key] = cached
+        elif capturing:
+            self._nvfp4_sparse_tables_pinned.add(key)
         return cached
 
     def _forward_nvfp4_sparse_decode(
@@ -2175,16 +2380,24 @@ class QwenSparseAttnBackend(AttentionBackend):
         qwen_sparse_valid_counts_triton(
             sequence_lens, topk_indices, valid_counts, rows, topk
         )
-        cu_strided, _ = self._get_trtllm_sparse_tables(
-            rows, pages_per_row, page, device
-        )
-        packed_k, packed_v = self._get_fa2_scratch(
+        cu_tables = self._get_trtllm_sparse_tables(rows, pages_per_row, page, device)
+        if cu_tables is None:
+            # The trtllm route below would allocate in-capture; let it use
+            # its own fallback instead (B1).
+            self._note_nvfp4_split_k_skip("capture miss: trtllm sparse tables")
+            return None
+        cu_strided, _ = cu_tables
+        scratch = self._get_fa2_scratch(
             capacity_rows * stride,
             kv_heads,
             kv_head_dim,
             torch.float8_e4m3fn,
             k_buffer.device,
         )
+        if scratch is None:
+            self._note_nvfp4_split_k_skip("capture miss: packed fp8 scratch")
+            return None
+        packed_k, packed_v = scratch
         qwen_sparse_kv_extraction_compact_nvfp4_triton(
             k_buffer,
             v_buffer,
@@ -2202,9 +2415,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             topk,
             zero_fill_cols=stride,
         )
-        slots_table, columns_table, row_index = self._nvfp4_sparse_decode_tables(
-            rows, stride, device
-        )
+        identity = self._nvfp4_sparse_decode_tables(rows, stride, device)
+        if identity is None:
+            self._note_nvfp4_split_k_skip("capture miss: split-K identity tables")
+            return None
+        slots_table, columns_table, row_index = identity
         output = qsa_sparse_decode(
             q=(q * k_d).contiguous(),
             k_cache=packed_k,
@@ -2249,9 +2464,16 @@ class QwenSparseAttnBackend(AttentionBackend):
                 raise RuntimeError("QSA CUDA graph metadata is incomplete")
         else:
             valid_counts = torch.empty(batch, dtype=torch.int32, device=device)
-        cu_strided, block_tables = self._get_trtllm_sparse_tables(
-            batch, pages_per_row, page, device
-        )
+        cu_tables = self._get_trtllm_sparse_tables(batch, pages_per_row, page, device)
+        if cu_tables is None:
+            # Terminal route: no downstream fallback, so name the prealloc
+            # gap instead of letting the kernel read an unallocated table (B1).
+            raise RuntimeError(
+                "QSA CUDA graph state is incomplete: strided sparse tables for "
+                f"batch={batch} pages_per_row={pages_per_row} were not "
+                "preallocated before capture"
+            )
+        cu_strided, block_tables = cu_tables
         capacity_rows = self._cuda_graph_max_tokens if metadata.is_cuda_graph else batch
         # TRTLLM-gen takes BF16 q with FP8-E4M3 KV: an FP8 pool keeps its FP8 KV
         # only where validated (SM10x), SM120 re-gathers it to BF16. NVFP4 rows
@@ -2269,13 +2491,22 @@ class QwenSparseAttnBackend(AttentionBackend):
                 packed_dtype = torch.float8_e4m3fn
         num_kv_heads = k_buffer.shape[1]
         head_dim = k_buffer.shape[2] * 2 if nvfp4 is not None else k_buffer.shape[2]
-        packed_k, packed_v = self._get_fa2_scratch(
+        scratch = self._get_fa2_scratch(
             max(capacity_rows, batch) * stride,
             num_kv_heads,
             head_dim,
             packed_dtype,
             k_buffer.device,
         )
+        if scratch is None:
+            # Terminal route: name the prealloc gap instead of reading an
+            # unallocated scratch (B1).
+            raise RuntimeError(
+                "QSA CUDA graph state is incomplete: packed KV scratch for "
+                f"heads={num_kv_heads} head_dim={head_dim} dtype={packed_dtype} "
+                "was not preallocated before capture"
+            )
+        packed_k, packed_v = scratch
         if nvfp4 is not None and new_kv is not None:
             raise NotImplementedError("fused K/V prepare does not support NVFP4 KV")
         if new_kv is not None:
@@ -2556,13 +2787,22 @@ class QwenSparseAttnBackend(AttentionBackend):
             if metadata.is_cuda_graph
             else batch * topk
         )
-        packed_k, packed_v = self._get_fa2_scratch(
+        scratch = self._get_fa2_scratch(
             scratch_capacity,
             kv_heads,
             kv_head_dim,
             q.dtype,
             k_buffer.device,
         )
+        if scratch is None:
+            # Terminal route: the FA2 fallback has no fallback of its own, so
+            # name the prealloc gap instead of reading unallocated scratch (B1).
+            raise RuntimeError(
+                "QSA CUDA graph state is incomplete: FA2 varlen scratch for "
+                f"heads={kv_heads} head_dim={kv_head_dim} dtype={q.dtype} was "
+                "not preallocated before capture"
+            )
+        packed_k, packed_v = scratch
         row_requests = (
             metadata.row_req_pool_indices
             if metadata.row_req_pool_indices is not None
