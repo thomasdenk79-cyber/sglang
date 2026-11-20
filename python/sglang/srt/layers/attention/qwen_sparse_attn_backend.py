@@ -10,7 +10,7 @@ import logging
 import math
 from copy import copy
 from functools import lru_cache
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import msgspec
 import torch
@@ -39,6 +39,16 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_pending_ring_slots,
     build_rope_position_matrix,
     compressed_decode_view,
+)
+from sglang.srt.layers.attention.qsa.plan_guard import (
+    BLOCK_ALIGNMENT,
+    SLOT_OVERFLOW,
+    extend_plan_violations,
+    format_violations,
+    guard_enabled,
+    guard_strict,
+    raisable,
+    verify_enabled,
 )
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
@@ -72,6 +82,61 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
+
+
+def _qsa_brief(value, limit: int = 8) -> str:
+    """Render a plan tensor or scalar compactly for a guard message."""
+    if isinstance(value, torch.Tensor):
+        if value.numel() <= limit:
+            return str(value.flatten().tolist())
+        head = value.flatten()[:limit].tolist()
+        return f"{head}...(+{value.numel() - limit})"
+    return str(value)
+
+
+def _as_int_list(value) -> List[int]:
+    """Host mirror as plain ints, never a D2H sync.
+
+    ``ForwardBatch`` keeps its CPU mirrors as either tensor or list depending on
+    the path that built them. A CUDA tensor here would mean the caller leaked a
+    device tensor into a mirror slot; reading it would stall the hot path once
+    per forward, so it is refused instead of synced. Anything unreadable yields
+    an empty list: a diagnostic helper must not be able to fail a forward.
+    """
+    if value is None:
+        return []
+    if isinstance(value, torch.Tensor):
+        if value.is_cuda:
+            return []
+        return value.flatten().tolist()
+    try:
+        return [int(v) for v in value]
+    except (TypeError, ValueError):
+        return []
+
+
+def _qsa_verify_invariant(cond: torch.Tensor, rule: str, **fields) -> None:
+    """Raise a named error for a broken plan invariant, on diagnostic runs only.
+
+    ``SGLANG_QSA_PLAN_GUARD_VERIFY=1`` evaluates on the host the same condition
+    the sticky ``torch._assert_async`` below enforces, at one D2H sync per write
+    plan. Without it a device assert is reported by whichever launch notices
+    first: the 2026-11-20 rc2 crash under full KV surfaced as a flashinfer
+    ``cudaErrorAssert`` in ``mxfp8_quantize_cute_dsl`` and named neither rule
+    nor row. CUDA graph capture cannot sync, so the check is skipped there.
+    """
+    if _is_npu or cond.numel() == 0 or not verify_enabled():
+        return
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return
+    if bool(cond.all().item()):
+        return
+    rows = (~cond).nonzero().flatten()
+    detail = " ".join(f"{name}={_qsa_brief(value)}" for name, value in fields.items())
+    raise AssertionError(
+        f"QSA compressed write plan breaks {rule}: rows {rows[:8].tolist()} of "
+        f"{cond.numel()} violate it; {detail}"
+    )
 
 
 def _flatten_qsa_kv_cache(cache: torch.Tensor, name: str) -> torch.Tensor:
@@ -620,6 +685,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         # back to a CPU check and synchronizes; keep this diagnostic guard
         # on other platforms without adding a host sync to the NPU path.
         if not _is_npu:
+            _qsa_verify_invariant(
+                end_blocks * compress_ratio <= token_slot_table.shape[1],
+                SLOT_OVERFLOW,
+                end_blocks=end_blocks,
+                compress_ratio=compress_ratio,
+                slot_width=token_slot_table.shape[1],
+                capacity=capacity,
+            )
             torch._assert_async(
                 (end_blocks * compress_ratio <= token_slot_table.shape[1]).all()
             )
@@ -681,6 +754,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         # misaligned prefix would leave a shared group half-written.
         # As in _qsa_write_plan, skip the CPU-fallback assertion on NPU.
         if not _is_npu:
+            _qsa_verify_invariant(
+                prefix_lens % ratio == 0,
+                BLOCK_ALIGNMENT,
+                prefix_lens=prefix_lens,
+                lengths=lengths,
+                extend_lens=extend_lens,
+                compress_ratio=ratio,
+            )
             torch._assert_async((prefix_lens % ratio == 0).all())
         # Each row spans at most ceil(extend_len / ratio) blocks, so the
         # token count and row count bound the plan without a sync.
@@ -695,6 +776,74 @@ class QwenSparseAttnBackend(AttentionBackend):
             row_token_starts=row_token_starts,
             prefix_lens=prefix_lens,
         )
+
+    def _qsa_plan_guard(
+        self,
+        forward_batch,
+        *,
+        speculative_paged: bool,
+        token_slot_table,
+        sequence_lengths,
+    ) -> None:
+        """Name a broken compressed-write rule before the launch that would trip it.
+
+        The device guards in ``_qsa_write_plan`` are bare ``torch._assert_async``
+        calls: a device assert is sticky and asynchronous, so a broken rule used
+        to be blamed on whichever kernel polled first. This reads the batch's CPU
+        mirrors only (never a device tensor, so no D2H sync) and logs the
+        offending rows; ``SGLANG_QSA_PLAN_GUARD_STRICT`` additionally raises.
+        The speculative path is skipped — its row lengths exist only on device,
+        so a host rule there would model them rather than measure them.
+        """
+        if speculative_paged or not guard_enabled():
+            return
+        try:
+            rows = int(sequence_lengths.numel())
+            if rows == 0:
+                return
+            ratio = self.token_to_kv_pool.qsa_compress_ratio
+            seq_host = _as_int_list(forward_batch.seq_lens_cpu)
+            ext_host = _as_int_list(forward_batch.extend_seq_lens_cpu)
+            if not seq_host or not ext_host:
+                return
+            seq_host = seq_host[:rows]
+            ext_host = ext_host[:rows]
+            if len(seq_host) != len(ext_host):
+                # Mirrors disagree (DP padding, trimmed batch); the device guards
+                # and the verify switch are the authority here, do not guess.
+                logger.debug(
+                    "QSA plan guard skipped: host mirrors disagree, "
+                    f"seq={len(seq_host)}, extend={len(ext_host)}, rows={rows}"
+                )
+                return
+            input_ids = getattr(forward_batch, "input_ids", None)
+            capacity = None
+            if input_ids is not None:
+                capacity = int(input_ids.numel()) // ratio + rows
+            width_blocks = int(token_slot_table.shape[1]) // ratio
+            violations = extend_plan_violations(
+                seq_host,
+                ext_host,
+                compress_ratio=ratio,
+                slot_width_blocks=width_blocks,
+                capacity=capacity,
+            )
+        except Exception as exc:
+            # Attribution is a diagnostic; it must never be the reason a forward
+            # fails. The device guards below still enforce every rule.
+            logger.warning("QSA plan guard skipped after error: %r", exc)
+            return
+        if not violations:
+            return
+        message = (
+            "QSA compressed write plan breaks host invariants: "
+            f"mode={forward_batch.forward_mode}, rows={rows}, ratio={ratio}, "
+            f"slot_width_blocks={width_blocks}, capacity={capacity}; "
+            + format_violations(violations)
+        )
+        logger.error(message)
+        if guard_strict() and raisable(violations):
+            raise AssertionError(message)
 
     def _metadata_from_forward_batch(self, forward_batch) -> QwenSparseAttnMetadata:
         self._require_chain_speculation(
@@ -799,6 +948,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         pending_ring_slots = None
         compress_group_ring_locs = None
         extend_rope_matrix = None
+        self._qsa_plan_guard(
+            forward_batch,
+            speculative_paged=speculative_paged,
+            token_slot_table=token_slot_table,
+            sequence_lengths=sequence_lengths,
+        )
         write_locs, group_positions, group_sequence_ids, group_member_rows = (
             self._qsa_build_write_plan(
                 forward_batch=forward_batch,
