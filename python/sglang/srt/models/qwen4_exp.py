@@ -2552,6 +2552,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             )
 
         shards_rows = _shards_rows_over_cp(forward_batch)
+        dflash_layers = getattr(self, "_dflash_completed_layers", ())
+        if dflash_layers and shards_rows:
+            raise ValueError("Flash-Next DFlash2 capture does not support CP sharding")
         if shards_rows:
             hidden_states, positions = cp_split_before_forward(
                 hidden_states, positions, forward_batch
@@ -2615,6 +2618,11 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 )
 
             normalized_input = norms.output
+            if i in dflash_layers:
+                if hidden_states.shape[-1] != self.hc_count * self.hidden_size:
+                    raise ValueError("Flash-Next DFlash2 capture has invalid HC width")
+                streams = hidden_states.unflatten(-1, (self.hc_count, self.hidden_size))
+                aux_hidden_states.capture(streams.mean(dim=-2), owned=True)
 
         if breakable_ple:
             _breakable_commit_ple_batch(batch=ple_batch)
@@ -2644,6 +2652,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 if capture is not None and capture.need_capture()
                 else None
             )
+        if dflash_layers:
+            return hidden_states, aux_hidden_states
         if not forward_batch.forward_mode.is_idle():
             return hidden_states, hc_hidden_states
 
@@ -2704,6 +2714,8 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         )
         if isinstance(model_output, PPProxyTensors):
             return model_output
+        if getattr(self, "_dflash_completed_layers", ()):
+            return model_output
         if isinstance(model_output, tuple):
             hidden_states, self.last_hc_hidden_states = model_output
             self.last_hc_hidden_states = self._captured_hc_hidden_states(
@@ -2745,6 +2757,21 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self.deepstack_visual_indexes = (
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
+
+    def set_dflash_layers_to_capture(self, layer_ids):
+        if layer_ids is None or list(layer_ids) != [5, 15, 25, 35, 45]:
+            raise ValueError("Flash-Next DFlash2 requires layers [5, 15, 25, 35, 45]")
+        parallel = get_parallel()
+        if parallel.tp_size != 1 or parallel.pp_size != 1 or parallel.attn_cp_size != 1:
+            raise ValueError("Flash-Next DFlash2 capture requires TP1, PP1 and CP1")
+        if self.model.hc_count != 4 or len(self.model.layers) <= layer_ids[-1]:
+            raise ValueError(
+                "Flash-Next DFlash2 requires four HC streams and 46 layers"
+            )
+        if self.capture_aux_hidden_states:
+            raise ValueError("Flash-Next auxiliary capture is already configured")
+        self.model._dflash_completed_layers = tuple(layer_ids)
+        self.capture_aux_hidden_states = True
 
     def get_embed_and_head(self):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None

@@ -223,12 +223,13 @@ does not necessarily affect a concurrent multi-token draft batch.
   do not measure our NVFP4 checkpoint or SM120. Its reference target capture
   uses completed layers 5, 15, 25, 35 and 45, averaging four hyper-connection
   streams; the model card supplies a TP1 capture patch.
-- Our candidate `qwen4_exp.py` does not contain that specialized capture.
-  Its inherited generic capture marks layers, while `Qwen4ExpVLModel.forward`
-  consumes the returned tuple as hyper-connection state. The reference capture
-  contract is therefore not established here; trace and test the actual target
-  features before treating DFlash2 as usable. This is not a diagnosis of the
-  historical cache-resume failure below.
+- The candidate now captures the completed-layer features and forwards them
+  to DFlash2, restricted to the reference layer IDs, four HC streams and
+  TP1/PP1/CP1. A 48-layer CPU regression fixture fails on the previous code
+  and passes with the candidate; normal MTP wrapper behavior is also covered.
+  The fixture does not establish on-device feature fidelity, speculative
+  correctness or performance. This is not a diagnosis of the historical
+  cache-resume failure below.
 - Historical Pennyroyal 3.1.1 comparison: `qwen38-flashnext-nvfp4-kv/docs/results.md`
   section 8 reports C1 decode ratios of 0.883 versus NEXTN across its cases,
   173.1 versus 61.2 seconds for a 480K agent prefill, and a warm/cold logprob
