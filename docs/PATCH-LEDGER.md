@@ -268,6 +268,37 @@ performance, and flag-off parity remain unverified. Test each switch against
 the same post-fix source, and verify MTP correctness before performance
 comparisons.
 
+**Local C4/C5 row-width candidate.** Based on `2179ec464a`; independent
+review of the original diff snapshot SHA-256
+`2e3ea23907a5207dde1d3a597784725f9cb145eab76f8b574bd41b78de1c1ec7`
+found no new significant issue. The candidate adds M=5 test coverage alongside
+M=4 for both MXFP8 paths and clears fused-norm split-K counters before eager
+launches. It adds no tuning plan and does not establish a performance gain.
+M is the actual token-row count, not the number of concurrent requests; graph
+padding and speculative execution can change the relationship. Confirm runtime
+dispatch at C4 and C5 before attributing any result.
+
+The split-K graph risk predates this diff. At base `2179ec464a`, both kernels
+rely on zero counters at launch and reset them in the last CTA. The regular
+decode graph backend warms up on the capture stream before capture; successful,
+serialized executions are expected to leave counters zero. A dirty counter can
+produce an incomplete or unwritten result. Captured launches skip the new eager
+clear, and graph replay uses the capture-time workspace; recovery after an
+interrupted launch and overlapping replays sharing a workspace are not proven
+safe or proven reachable in this deployment. Do not enable either MXFP8 GEMV
+switch for graph serving until SM120 graph correctness, workspace ownership,
+replay serialization and failure recovery are independently validated.
+Both switches remain off by default. Eager clearing alone is not graph recovery.
+
+Local validation: the existing knowledge venv's pytest command for
+`test_mxfp8_norm_gated_gemv.py` and `test_mxfp8_skinny_gemv.py` stopped at
+collection with two `ModuleNotFoundError: No module named 'torch'` errors, so
+neither CPU nor Triton-interpreter tests ran. System Python also lacks torch.
+Ruff 0.17.5 formatting passed for all three changed Python files; `--select F
+--ignore F841` passed. Full Ruff reported 25 findings, all also present at
+the base (17 in the kernel, 2 in fused-norm tests, 6 in skinny tests).
+No GPU, CUDA graph, service or performance test was run.
+
 **Window prerequisite review, 2026-11-21.** A separate read-only review of
 operator tasks 192 and 202 found the following blockers; it did not run tests
 or provide a formal operator approval. Paths below are relative to

@@ -47,7 +47,7 @@ REAL_SHAPES = [
 # MXFP8 in the checkpoint, but a [96, 2560] layer is dequantized to BF16 at load
 # by Fp8LinearMethod._dequantize_mxfp8_small_shape_to_bf16 (n < 128), so it
 # never reaches this kernel.
-M_VALUES = [1, 2, 4, 8, 16]
+M_VALUES = [1, 2, 4, 5, 8, 16]
 
 _ALL_KS = sorted({k for _, _, k, _ in REAL_SHAPES})
 _SHAPE_BY_NAME = {name: (n, k) for name, n, k, _ in REAL_SHAPES}
@@ -645,8 +645,9 @@ _INTERPRETER_CHECK = textwrap.dedent(
 
     # (a) every real shape at every spec width, on the PRODUCTION plan of the
     # real (N, K): this is what runs the tuned BLOCK_N / SPLITS / USE_DOT tiles.
+    # M counts token rows, which need not equal request concurrency.
     for name, n, k in SHAPES:
-        for m in (1, 2, 4, 8, 16):
+        for m in (1, 2, 4, 5, 8, 16):
             cfg = g._plan(m, n, k, SMS)
             w, e = quantize(N_SUB, k)
             launch(name + "|prod", N_SUB, k, m, cfg, w, e,
