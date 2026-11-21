@@ -291,7 +291,8 @@ CPU visibility and fail-closed regression checks. The mixed GPU-probing test
 file's CPU registration is disabled, including its existing CPU recipe tests:
 their quantization imports can initialize CUDA through FlashInfer. The focused
 CUDA suite registers all six recipe tests, the gather cases and the MTP
-integration case on `1-gpu-small`; class setup fails in CI when CUDA is
+integration case in the per-commit `base-b-test-1-gpu-small` suite, which is
+dispatched for main-package changes; class setup fails in CI when CUDA is
 unavailable or the interpreter is enabled, including named test selection.
 A CPU-only regression checks recipe discovery and runs the six real test
 methods, bypassing the unrelated quantization package initializer; it does not
