@@ -32,11 +32,9 @@ four rows per request has 16 rows at C4 and 20 at C5, before graph padding or
 other effects; C5 therefore falls back. For the [512, 2560] gate the skinny
 plan differs at M=1 and M>1. Both routes are disabled in invariant mode and
 during torch.compile.
-For the enabled, unquantized Qwen gate in invariant mode, ATen linear is used
-instead of the normal gate dispatch, which can itself select a GEMV backend.
-Forward hooks on the gate, including global hooks, are rejected in that
-fallback; use the torch BF16 backend to preserve them. With the flag off,
-the existing gate dispatch is unchanged.
+For the enabled, unquantized Qwen gate in invariant mode, the gate module
+still runs its hooks while its linear method selects ATen instead of a
+batch-dependent GEMV backend. With the flag off, dispatch is unchanged.
 
 **Flag**: ``SGLANG_ROUTER_GEMV=1`` (default 0), resolved once per MoE block in
 ``Qwen2MoeSparseMoeBlock.__init__`` and only for the Qwen MoE model families

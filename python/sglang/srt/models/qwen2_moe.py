@@ -83,10 +83,6 @@ from sglang.srt.layers.moe.utils import (
     uses_per_rank_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.unquant import (
-    UnquantizedLinearMethod,
-    get_bf16_gemm_backend,
-)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -402,6 +398,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and _is_cuda
             and config.model_type in ("qwen4_exp_text", "qwen3_5_moe_text")
         )
+        self.gate._router_invariant_linear = self._router_gemv_enabled
         # When enable_shared_expert_fusion, the shared expert runs inside the MoE kernel
         # (via _append_shared_to_topk_output); a separate shared_expert MLP would
         # double-count. If fusion is off (num_fused_shared_experts == 0), keep shared_expert.
@@ -757,31 +754,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         """
         weight = getattr(self.gate, "weight", None)
         bias = getattr(self.gate, "bias", None)
-        if (
-            self._router_gemv_enabled
-            and is_batch_invariant_mode_enabled()
-            and type(self.gate) is ReplicatedLinear
-            and type(self.gate.quant_method) is UnquantizedLinearMethod
-            and (
-                get_bf16_gemm_backend().is_gemv()
-                or get_bf16_gemm_backend().is_cutedsl()
-            )
-        ):
-            if (
-                self.gate._forward_pre_hooks
-                or self.gate._forward_hooks
-                or nn.modules.module._global_forward_pre_hooks
-                or nn.modules.module._global_forward_hooks
-            ):
-                raise RuntimeError(
-                    "Invariant router fallback cannot bypass linear forward hooks; "
-                    "use the torch BF16 GEMM backend instead."
-                )
-            return F.linear(
-                hidden_states,
-                weight,
-                None if self.gate.skip_bias_add else bias,
-            )
         if (
             self._router_gemv_enabled
             and weight is not None

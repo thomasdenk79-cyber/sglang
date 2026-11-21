@@ -85,17 +85,25 @@ _INTERPRETER_CHECK = textwrap.dedent(
     assert torch.equal(got[4], got[5][:4]), "a token's logits moved with the batch"
     assert torch.equal(got[4], got[8][:4]), "padding a batch changed a token's logits"
 
-    w_router.zero_()
+    # Large opposing K blocks cancel across split-K partitions. A small,
+    # representable difference at the top-k boundary must survive that sum.
+    blocks = torch.where((torch.arange(rk) // 128) % 2 == 0, 128.0, -128.0)
+    w_router.copy_(blocks.expand(rn, -1).bfloat16())
     w_router[:, 0] = -1
-    w_router[:20, 0] = (0.5 + torch.arange(20) / 256).bfloat16()
+    w_router[:, 1] = 256
+    w_router[:20, 0] = (0.5 + torch.arange(20) / 128).bfloat16()
     w_router[-1, 0] = 1000
-    x_all.zero_()
-    x_all[:, 0] = 1
+    x_all.fill_(1)
+    assert w_router[0, :128].float().sum() > 16000
+    assert w_router[0, 128:256].float().sum() < -16000
     for m in (1, 4, 5, 16):
         y = torch.empty((m, rn), dtype=torch.bfloat16)
         g._launch(ws, cnt, x_all[:m], w_router, one, y, m, rn, rk, False,
                   g._plan(m, rn, rk, False, 2, 188))
-        ref = (x_all[:m].float() @ w_router.float().T).bfloat16()
+        ref = (x_all[:m].double() @ w_router.double().T).bfloat16()
+        ordered = ref.float().sort(dim=-1, descending=True).values
+        assert (ordered[:, 9] - ordered[:, 10] >= 1 / 128).all()
+        torch.testing.assert_close(y.float(), ref.float(), rtol=0, atol=1 / 128)
         assert torch.equal(y.topk(10).indices, ref.topk(10).indices), m
     print("OK")
     """
