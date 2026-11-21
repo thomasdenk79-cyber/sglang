@@ -47,6 +47,9 @@ measurements of this candidate. An adversarial BF16 CPU Triton-interpreter
 fixture changes top-k relative to an FP64 reference; the test records this
 as an expected failure. Actual GPU dispatch, CUDA graph behavior, top-k
 parity and performance remain unverified.
+Review disposition: keep ``SGLANG_ROUTER_GEMV`` and
+``SGLANG_SM120_BF16_SKINNY_GEMV`` off until GPU parity, routing and quality
+checks have been completed.
 
 **Numerics**: the bias-free path returns BF16 logits, while the biased path
 returns FP32. Neither promises identical logits or expert choices to the
