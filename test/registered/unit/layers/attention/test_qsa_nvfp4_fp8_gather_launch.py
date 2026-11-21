@@ -39,6 +39,7 @@ def _backend(**attrs):
     obj._nvfp4_split_k_gate_inputs = (False, True, True, True, True)
     obj._nvfp4_split_k_requested = False
     obj._nvfp4_kv_plan_logged = True
+    obj._qsa_fused_gather_counts = False
     obj._nvfp4_split_k_skip_notes = set()
     for key, value in attrs.items():
         setattr(obj, key, value)
@@ -61,6 +62,14 @@ def _scales():
 
 
 class TestScratchModeAndGate(CustomTestCase):
+    def test_fused_gather_counts_defaults_off(self):
+        from sglang.srt.environ import envs
+
+        with envs.SGLANG_OPT_QSA_FUSED_GATHER_COUNTS.override(False):
+            self.assertFalse(envs.SGLANG_OPT_QSA_FUSED_GATHER_COUNTS.get())
+            envs.SGLANG_OPT_QSA_FUSED_GATHER_COUNTS.clear()
+            self.assertFalse(envs.SGLANG_OPT_QSA_FUSED_GATHER_COUNTS.get())
+
     def test_mtp_shared_selection_keeps_tail_after_padding(self):
         state = _module().QSAMTPSharedSparseIndices(
             layer_ids=[3], num_requests=2, token_topk=4, tail_width=3, device="cpu"
@@ -184,9 +193,12 @@ class TestScratchModeAndGate(CustomTestCase):
 
 
 class TestTrtllmLaunchFolding(CustomTestCase):
-    def _run(self, scratch_dtype):
+    def _run(self, scratch_dtype, fused_counts=False, graph=False):
         qb = _module()
-        obj = _backend(_nvfp4_scratch_dtype=scratch_dtype)
+        obj = _backend(
+            _nvfp4_scratch_dtype=scratch_dtype,
+            _qsa_fused_gather_counts=fused_counts,
+        )
         batch, q_heads, topk = 2, 4, 37
         q = torch.randn(batch, q_heads, DIM)
         k_buffer = torch.zeros(8, HEADS, HALF_DIM, dtype=torch.uint8)
@@ -194,9 +206,11 @@ class TestTrtllmLaunchFolding(CustomTestCase):
         req_to_token = torch.arange(8 * 96, dtype=torch.int32).reshape(8, 96)
         obj.req_to_token_pool = types.SimpleNamespace(req_to_token=req_to_token)
         metadata = types.SimpleNamespace(
-            is_cuda_graph=False,
+            is_cuda_graph=graph,
             sequence_lengths=torch.tensor([90, 40], dtype=torch.int32),
-            fa2_valid_counts=None,
+            fa2_valid_counts=torch.full((batch,), -7, dtype=torch.int32)
+            if graph
+            else None,
             row_req_pool_indices=None,
         )
         forward_batch = types.SimpleNamespace(
@@ -214,8 +228,13 @@ class TestTrtllmLaunchFolding(CustomTestCase):
 
         def fake_compact(*args, **kwargs):
             launches["compact"] = (args, kwargs)
+            if kwargs["valid_counts"] is not None:
+                kwargs["valid_counts"].copy_(
+                    (topk_indices >= 0).sum(-1).to(torch.int32)
+                )
 
         def fake_counts(seq_lens, indices, valid, b, t):
+            launches["counts"] = True
             valid.copy_((indices[:b] >= 0).sum(-1).to(torch.int32))
 
         def fake_decode(**kwargs):
@@ -245,6 +264,18 @@ class TestTrtllmLaunchFolding(CustomTestCase):
             qb.qwen_sparse_kv_extraction_compact_nvfp4_triton = orig[0]
             qb.qwen_sparse_valid_counts_triton = orig[1]
         return out, launches, q, scales
+
+    def test_opt_in_counts_reach_paged_decode(self):
+        for enabled, graph in ((False, False), (True, False), (True, True)):
+            with self.subTest(enabled=enabled, graph=graph):
+                _, launches, _, _ = self._run(torch.bfloat16, enabled, graph)
+                counts = launches["decode"]["seq_lens"]
+                self.assertEqual(counts.tolist(), [37, 20])
+                self.assertEqual("counts" in launches, not enabled)
+                self.assertIs(
+                    launches["compact"][1]["valid_counts"],
+                    counts if enabled else None,
+                )
 
     def test_fp8_mode_reaches_kernels(self):
         out, launches, q, scales = self._run(torch.float8_e4m3fn)

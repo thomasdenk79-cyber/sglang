@@ -268,6 +268,28 @@ performance, and flag-off parity remain unverified. Test each switch against
 the same post-fix source, and verify MTP correctness before performance
 comparisons.
 
+**QSA paged-gather count fusion candidate (2026-11-21).**
+`SGLANG_OPT_QSA_FUSED_GATHER_COUNTS=1` opts in; the default is off.
+The TRTLLM paged sparse path normally launches a valid-count reduction and a
+separate KV gather. This candidate writes each count in one gather program,
+removing the separate reduction launch without changing the index list, its
+ordering, scratch shape, or dequantization. It covers plain and NVFP4 gathers,
+including BF16 and FP8 scratch. Fused KV prepare, split-K decode and varlen
+fallback remain unchanged. The count output is available after the whole gather
+launch completes, before paged attention consumes it.
+
+The HyperBurst 2026-09-07 `docs/lab-notes/EXCLUSIVE_TIME_MAP_0907.md` reports
+an `_compact_kv` difference between code-edit and prose workloads; its traces
+are for batch 1, W4/W16 and another fork, not this C4/C5 candidate. They do
+not establish a speedup or the cause. The new path eliminates a launch but
+adds a reduction to one gather program per row, which could be slower.
+Triton interpreter tests cover exact counts, byte-identical scratch output,
+padding, duplicates, out-of-range indices, non-power-of-two width and the MTP
+tail regression. SM120 compilation, CUDA graph replay and deterministic GPU
+numerics remain untested. In the approved window, compare off/on on the same
+source and configuration, first verify graph replay and numerical parity, then
+measure count/gather kernels and C4/C5 end-to-end with dispatch attribution.
+
 **Window prerequisite review, 2026-11-21.** A separate read-only review of
 operator tasks 192 and 202 found the following blockers; it did not run tests
 or provide a formal operator approval. Paths below are relative to

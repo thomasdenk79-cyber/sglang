@@ -156,6 +156,120 @@ class TestQSANVFP4Gathers(CustomTestCase):
         counts = self._compact(torch.bfloat16, zero_fill=True)
         self.assertEqual(counts.tolist(), [37, 20, 10])
 
+    def test_fused_counts_match_separate_pass_and_gather(self):
+        from sglang.srt.layers.attention.qsa.nvfp4_kv import (
+            qwen_sparse_kv_extraction_compact_nvfp4_triton,
+        )
+        from sglang.srt.layers.attention.qsa.sparse_attn import (
+            qwen_sparse_kv_extraction_compact_triton,
+            qwen_sparse_valid_counts_triton,
+        )
+
+        batch, topk, stride = 5, 37, 64
+        indices = torch.full((batch, 41), -1, dtype=torch.int32, device=DEVICE)[
+            :, :topk
+        ]
+        indices[0, :4] = torch.tensor([2, 0, 3, 4], device=DEVICE)
+        indices[1, :5] = torch.tensor([1, -1, 3, 5, 20], device=DEVICE)
+        indices[2, :3] = torch.tensor([7, 7, 6], device=DEVICE)
+        indices[3, :] = torch.arange(topk, device=DEVICE)
+        lengths = torch.tensor([5, 6, 8, 37, 0], dtype=torch.int32, device=DEVICE)
+        requests = torch.tensor([3, 1, 1, 2, 0], dtype=torch.int32, device=DEVICE)
+        mapping = torch.arange(400, device=DEVICE, dtype=torch.int32).reshape(4, 100)
+        mapping %= self.slots
+        cu_k = torch.arange(batch + 1, dtype=torch.int32, device=DEVICE) * stride
+        expected_counts = torch.empty(batch, dtype=torch.int32, device=DEVICE)
+        qwen_sparse_valid_counts_triton(lengths, indices, expected_counts, batch, topk)
+        self.assertEqual(expected_counts.tolist(), [4, 3, 3, 37, 0])
+
+        for nvfp4, dtype in (
+            (False, torch.bfloat16),
+            (True, torch.bfloat16),
+            (True, torch.float8_e4m3fn),
+        ):
+            with self.subTest(nvfp4=nvfp4, dtype=dtype):
+                results = []
+                for fused in (False, True):
+                    counts = torch.full_like(expected_counts, -77)
+                    out_k = torch.full(
+                        (batch * stride, HEADS, DIM),
+                        float("nan"),
+                        device=DEVICE,
+                    ).to(dtype)
+                    out_v = out_k.clone()
+                    common = (
+                        mapping,
+                        requests,
+                        indices,
+                        lengths,
+                        cu_k,
+                        out_k,
+                        out_v,
+                        batch,
+                        topk,
+                    )
+                    kwargs = {
+                        "zero_fill_cols": stride,
+                        "valid_counts": counts if fused else None,
+                    }
+                    if nvfp4:
+                        qwen_sparse_kv_extraction_compact_nvfp4_triton(
+                            self.k,
+                            self.v,
+                            self.k_sf,
+                            self.v_sf,
+                            self.k_g,
+                            self.v_g,
+                            *common,
+                            **kwargs,
+                        )
+                    else:
+                        qwen_sparse_kv_extraction_compact_triton(
+                            self.k_ref.to(torch.bfloat16),
+                            self.v_ref.to(torch.bfloat16),
+                            *common,
+                            **kwargs,
+                        )
+                    if fused:
+                        self.assertTrue(torch.equal(counts, expected_counts))
+                    results.append((out_k.view(torch.uint8), out_v.view(torch.uint8)))
+                for old, new in zip(*results):
+                    self.assertTrue(torch.equal(old, new))
+
+    def test_fused_counts_cover_full_non_power_of_two_topk(self):
+        from sglang.srt.layers.attention.qsa.sparse_attn import (
+            qwen_sparse_kv_extraction_compact_triton,
+        )
+
+        topk, stride = 2051, 2112
+        indices = torch.full((1, topk), -1, dtype=torch.int32, device=DEVICE)
+        indices[0, :3] = torch.tensor([2, 0, 1], device=DEVICE)
+        indices[0, -1] = 2
+        lengths = torch.tensor([3], dtype=torch.int32, device=DEVICE)
+        requests = torch.tensor([0], dtype=torch.int32, device=DEVICE)
+        mapping = torch.arange(3, dtype=torch.int32, device=DEVICE).reshape(1, 3)
+        cu_k = torch.tensor([0, stride], dtype=torch.int32, device=DEVICE)
+        pool = torch.ones((3, 1, 16), dtype=torch.bfloat16, device=DEVICE)
+        out_k = torch.empty((stride, 1, 16), dtype=torch.bfloat16, device=DEVICE)
+        out_v = torch.empty_like(out_k)
+        counts = torch.full((1,), -1, dtype=torch.int32, device=DEVICE)
+        qwen_sparse_kv_extraction_compact_triton(
+            pool,
+            pool,
+            mapping,
+            requests,
+            indices,
+            lengths,
+            cu_k,
+            out_k,
+            out_v,
+            1,
+            topk,
+            zero_fill_cols=stride,
+            valid_counts=counts,
+        )
+        self.assertEqual(counts.tolist(), [4])
+
     def test_mtp_shared_tail_survives_nvfp4_pack(self):
         from sglang.srt.layers.attention.qsa.nvfp4_kv import (
             nvfp4_fp8_descale,
@@ -188,6 +302,7 @@ class TestQSANVFP4Gathers(CustomTestCase):
         for dtype in (torch.bfloat16, torch.float8_e4m3fn):
             out_k = torch.empty(32, HEADS, DIM, dtype=dtype, device=DEVICE)
             out_v = torch.empty_like(out_k)
+            fused_counts = torch.full_like(counts, -1)
             fp8 = dtype == torch.float8_e4m3fn
             k_g = nvfp4_fp8_gather_scale(self.k_g) if fp8 else self.k_g
             v_g = nvfp4_fp8_gather_scale(self.v_g) if fp8 else self.v_g
@@ -208,7 +323,9 @@ class TestQSANVFP4Gathers(CustomTestCase):
                 2,
                 7,
                 zero_fill_cols=16,
+                valid_counts=fused_counts,
             )
+            self.assertTrue(torch.equal(fused_counts, counts))
             for row, positions in enumerate(([0, 1, 2, 3, 4], [1, 3, 4, 5])):
                 slots = req_to_token[row, positions].long()
                 n = len(positions)
