@@ -5,12 +5,8 @@ The gathers are checked bit-exactly against an independent PyTorch dequant
 the Triton kernels run on CPU under ``TRITON_INTERPRET=1`` (or on CUDA).
 """
 
-import importlib.util
 import os
-import subprocess
-import sys
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import torch
@@ -18,7 +14,11 @@ import torch
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=90, suite="base-a-test-cpu")
+register_cpu_ci(
+    est_time=60,
+    suite="base-a-test-cpu",
+    disabled="Mixed CPU/GPU fixture probes GPU; focused interpreter tests run separately",
+)
 
 if os.environ.get("TRITON_INTERPRET") == "1":
     DEVICE = "cpu"
@@ -29,119 +29,6 @@ else:
 
 HEADS, DIM = 2, 256
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
-FUSED_COUNT_TESTS = (
-    "TestQSANVFP4Gathers.test_fused_counts_match_separate_pass_and_gather",
-    "TestQSANVFP4Gathers.test_fused_counts_cover_full_non_power_of_two_topk",
-    "TestQSANVFP4Gathers.test_mtp_shared_tail_survives_nvfp4_pack",
-)
-FUSED_COUNT_INTERPRETER_TESTS = FUSED_COUNT_TESTS[:2]
-
-
-_INTERPRETER_RUNNER = """
-import builtins, runpy, sys, types, unittest, torch
-
-def no_cuda(*args, **kwargs):
-    raise BaseException("CUDA initialization in CPU interpreter")
-
-original_import = builtins.__import__
-def guarded_import(name, *args, **kwargs):
-    if name == "pynvml":
-        raise BaseException("NVML import in CPU interpreter")
-    return original_import(name, *args, **kwargs)
-
-builtins.__import__ = guarded_import
-torch.cuda.is_available = lambda: False
-torch.cuda.device_count = lambda: 0
-torch.cuda._lazy_init = no_cuda
-# CustomTestCase's CI class setup probes NVML; these CPU cases start no servers.
-test_utils = types.ModuleType("sglang.test.test_utils")
-test_utils.CustomTestCase = unittest.TestCase
-sys.modules["sglang.test.test_utils"] = test_utils
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name="__main__")
-"""
-
-
-# CustomTestCase performs a CI NVML idle check even for CPU-only tests.
-class TestQSAFusedCountsCPU(unittest.TestCase):
-    def _run_interpreter(self):
-        env = dict(os.environ, TRITON_INTERPRET="1")
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                _INTERPRETER_RUNNER,
-                os.path.abspath(__file__),
-                *FUSED_COUNT_INTERPRETER_TESTS,
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Ran 2 tests", result.stderr)
-        self.assertNotIn("skipped=", result.stderr)
-
-    def test_fused_counts_in_triton_interpreter(self):
-        self._run_interpreter()
-
-    def test_interpreter_with_hidden_gpu_in_ci(self):
-        with mock.patch.dict(
-            os.environ, {"CUDA_VISIBLE_DEVICES": "", "SGLANG_IS_IN_CI": "true"}
-        ):
-            self._run_interpreter()
-
-    def test_interpreter_preserves_visible_devices(self):
-        for value in (None, "", "-1", "GPU-example"):
-            with (
-                self.subTest(value=value),
-                mock.patch.dict(os.environ),
-                mock.patch("subprocess.run") as run,
-            ):
-                if value is None:
-                    os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-                else:
-                    os.environ["CUDA_VISIBLE_DEVICES"] = value
-                run.return_value.returncode = 0
-                run.return_value.stdout = ""
-                run.return_value.stderr = "Ran 2 tests"
-                self._run_interpreter()
-                self.assertEqual(
-                    run.call_args.kwargs["env"].get("CUDA_VISIBLE_DEVICES"), value
-                )
-
-    def test_cuda_ci_fails_closed_but_local_run_skips(self):
-        from sglang.srt.environ import envs
-
-        path = (
-            Path(__file__).resolve().parents[3]
-            / "kernels/ops/attention/qsa/test_qsa_fused_gather_counts.py"
-        )
-        spec = importlib.util.spec_from_file_location("_qsa_cuda_guard_test", path)
-        module = importlib.util.module_from_spec(spec)
-        with mock.patch("torch.cuda.is_available", return_value=False):
-            spec.loader.exec_module(module)
-            for in_ci, interpret, available, expect_error in (
-                (True, "0", False, True),
-                (True, "1", True, True),
-                (True, "0", True, True),
-                (False, "0", False, False),
-            ):
-                with (
-                    self.subTest(in_ci=in_ci, interpret=interpret, available=available),
-                    envs.SGLANG_IS_IN_CI.override(in_ci),
-                    mock.patch.dict(os.environ, {"TRITON_INTERPRET": interpret}),
-                    mock.patch("torch.cuda.is_available", return_value=available),
-                ):
-                    suite = module.load_tests(unittest.defaultTestLoader, None, None)
-                    result = unittest.TestResult()
-                    suite.run(result)
-                    self.assertEqual(
-                        bool(result.errors or result.failures), expect_error
-                    )
-                    if not in_ci:
-                        self.assertEqual(len(result.skipped), 3)
 
 
 def quantize_nvfp4(x, g):

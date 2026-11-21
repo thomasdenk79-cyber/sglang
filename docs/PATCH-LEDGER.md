@@ -286,9 +286,13 @@ adds a reduction to one gather program per row, which could be slower.
 Triton interpreter tests cover exact counts, byte-identical scratch output,
 padding, duplicates, out-of-range indices, non-power-of-two width and the MTP
 tail regression. CPU CI runs the two gather equivalence cases in a fresh
-Triton-interpreter process without GPU or NVML checks. The focused CUDA kernel
-suite registers those cases and the MTP integration case on `1-gpu-small`;
-the CI runner fails when CUDA is unavailable or the interpreter is enabled.
+Triton-interpreter process without GPU or NVML checks, alongside the existing
+CPU visibility and fail-closed regression checks. The mixed GPU-probing test
+file's CPU registration is disabled, including its existing CPU recipe tests:
+their quantization imports can initialize CUDA through FlashInfer. The focused
+CUDA kernel suite registers those gather cases and the
+MTP integration case on `1-gpu-small`; class setup fails in CI when CUDA is
+unavailable or the interpreter is enabled, including named test selection.
 SM120 compilation, CUDA graph replay and deterministic GPU
 numerics remain untested. In the approved window, compare off/on on the same
 source and configuration, first verify graph replay and numerical parity, then
