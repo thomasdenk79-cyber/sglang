@@ -84,17 +84,25 @@ _KERNEL_SCRIPT = textwrap.dedent(
             if m < rg.BLOCK_M:
                 assert torch.isfinite(got).all(), (m, "unwritten row")
 
-    # A large outlier makes a global error tolerance blind to a top-k swap.
-    # The boundary experts are separated by one BF16 step.
-    w.zero_()
+    # Opposing K blocks make the top-k boundary cancellation-sensitive;
+    # the outlier makes a global tolerance blind to a boundary swap.
+    blocks = torch.where((torch.arange(K) // 128) % 2 == 0, 128.0, -128.0)
+    w.copy_(blocks.expand(N, -1).bfloat16())
     w[:, 0] = -1
-    w[:20, 0] = (0.5 + torch.arange(20) / 256).bfloat16()
+    w[:, 1] = 256
+    w[:20, 0] = (0.5 + torch.arange(20) / 128).bfloat16()
     w[-1, 0] = 1000
-    x = torch.zeros(16, K, dtype=torch.bfloat16)
-    x[:, 0] = 1
-    for b in (None, torch.zeros(N, dtype=torch.bfloat16)):
+    x = torch.ones(16, K, dtype=torch.bfloat16)
+    assert w[0, :128].float().sum() > 16000
+    assert w[0, 128:256].float().sum() < -16000
+    for b in (None, torch.full((N,), 0.125, dtype=torch.bfloat16)):
         got = launch(x, b)
-        ref = rg.router_gemv_reference(x, w, b)
+        ref = x.double() @ w.double().T
+        if b is not None:
+            ref += b.double()
+        ordered = ref.sort(dim=-1, descending=True).values
+        assert (ordered[:, 9] - ordered[:, 10] >= 1 / 128).all()
+        torch.testing.assert_close(got.double(), ref, rtol=0, atol=1 / 128)
         assert torch.equal(got.topk(10).indices, ref.topk(10).indices)
     print("KERNEL-OK")
     """
@@ -316,9 +324,6 @@ def test_invariant_real_gate_bypasses_configured_gemv(monkeypatch, rows):
     monkeypatch.setattr(
         unquant, "get_bf16_gemm_backend", lambda: unquant.Bf16GemmBackend.GEMV
     )
-    monkeypatch.setattr(
-        q2m, "get_bf16_gemm_backend", lambda: unquant.Bf16GemmBackend.GEMV
-    )
 
     def gemv(xx, ww, bias):
         calls.append((xx, ww, bias))
@@ -329,6 +334,7 @@ def test_invariant_real_gate_bypasses_configured_gemv(monkeypatch, rows):
     assert torch.equal(_call(stub, x, fn), torch.ones(rows, N, dtype=torch.bfloat16))
     assert len(calls) == 1  # The unchanged flag-off baseline reaches the backend.
     stub._router_gemv_enabled = True
+    gate._router_invariant_linear = True
     assert torch.equal(_call(stub, x, fn), torch.zeros(rows, N, dtype=torch.bfloat16))
     assert len(calls) == 1
 
@@ -344,39 +350,66 @@ def test_invariant_torch_backend_keeps_real_gate_hooks(monkeypatch):
     gate.register_forward_hook(lambda *args: calls.append("gate"))
     monkeypatch.setattr(q2m, "is_batch_invariant_mode_enabled", lambda: True)
     monkeypatch.setattr(
-        q2m, "get_bf16_gemm_backend", lambda: unquant.Bf16GemmBackend.TORCH
+        unquant, "get_bf16_gemm_backend", lambda: unquant.Bf16GemmBackend.TORCH
     )
     monkeypatch.setattr(unquant, "use_intel_amx_backend", lambda layer: False)
     stub, fn = _stub(True, gate)
+    gate._router_invariant_linear = True
     x, _ = _operands()
     assert torch.equal(_call(stub, x, fn), torch.zeros(4, N, dtype=torch.bfloat16))
     assert calls == ["gate"]
 
 
 @pytest.mark.parametrize("global_hook", [False, True])
-def test_invariant_gemv_backend_rejects_gate_hooks(monkeypatch, global_hook):
+@pytest.mark.parametrize("rows", [1, 16, 20])
+@pytest.mark.parametrize("backend", ["GEMV", "CUTEDSL"])
+def test_invariant_real_gate_preserves_hooks(monkeypatch, global_hook, rows, backend):
     import sglang.srt.layers.quantization.unquant as unquant
     import sglang.srt.models.qwen2_moe as q2m
     from sglang.srt.layers.linear import ReplicatedLinear
 
     gate = ReplicatedLinear(K, N, bias=False, params_dtype=torch.bfloat16)
+    gate.weight.data.zero_()
+    gate._router_invariant_linear = True
+    calls = []
+
+    def before(module, args):
+        if module is gate:
+            calls.append("pre")
+
+    def after(module, args, output):
+        if module is gate:
+            calls.append("post")
+            return output[0] + 2, output[1]
+
     if global_hook:
-        handle = torch.nn.modules.module.register_module_forward_hook(
-            lambda *args: None
-        )
+        pre = torch.nn.modules.module.register_module_forward_pre_hook(before)
+        post = torch.nn.modules.module.register_module_forward_hook(after)
     else:
-        handle = gate.register_forward_hook(lambda *args: None)
+        pre = gate.register_forward_pre_hook(before)
+        post = gate.register_forward_hook(after)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
     monkeypatch.setattr(q2m, "is_batch_invariant_mode_enabled", lambda: True)
+    monkeypatch.setattr(unquant, "is_batch_invariant_mode_enabled", lambda: True)
+    monkeypatch.setattr(unquant, "use_intel_amx_backend", lambda layer: False)
     monkeypatch.setattr(
-        q2m, "get_bf16_gemm_backend", lambda: unquant.Bf16GemmBackend.GEMV
+        unquant, "get_bf16_gemm_backend", lambda: unquant.Bf16GemmBackend[backend]
+    )
+    monkeypatch.setattr(
+        unquant,
+        "_bf16_gemm_dispatch_impl",
+        lambda *args: pytest.fail("batch-dependent backend called"),
     )
     stub, fn = _stub(True, gate)
-    x, _ = _operands()
+    x, _ = _operands(m=rows)
     try:
-        with pytest.raises(RuntimeError, match="cannot bypass linear forward hooks"):
-            _call(stub, x, fn)
+        assert torch.equal(
+            _call(stub, x, fn), torch.full((rows, N), 2, dtype=torch.bfloat16)
+        )
+        assert calls == ["pre", "post"]
     finally:
-        handle.remove()
+        pre.remove()
+        post.remove()
 
 
 @pytest.mark.parametrize("rows,router", [(16, True), (20, False)])

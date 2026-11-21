@@ -1083,6 +1083,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and not layer.weight.requires_grad
             and (bias is None or not bias.requires_grad)
         ):
+            if (
+                getattr(layer, "_router_invariant_linear", False)
+                and is_batch_invariant_mode_enabled()
+            ):
+                return F.linear(x, layer.weight, bias)
             if torch.compiler.is_compiling():
                 # The m-dependent kernel heuristic would guard on the symbolic
                 # token dim under Dynamo and recompile per shape bucket; the
