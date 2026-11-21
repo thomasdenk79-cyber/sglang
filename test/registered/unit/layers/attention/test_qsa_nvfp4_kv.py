@@ -156,6 +156,78 @@ class TestQSANVFP4Gathers(CustomTestCase):
         counts = self._compact(torch.bfloat16, zero_fill=True)
         self.assertEqual(counts.tolist(), [37, 20, 10])
 
+    def test_mtp_shared_tail_survives_nvfp4_pack(self):
+        from sglang.srt.layers.attention.qsa.nvfp4_kv import (
+            nvfp4_fp8_descale,
+            nvfp4_fp8_gather_scale,
+            qwen_sparse_kv_extraction_compact_nvfp4_triton,
+        )
+        from sglang.srt.layers.attention.qsa.sparse_attn import (
+            qwen_sparse_valid_counts_triton,
+        )
+        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+            QSAMTPSharedSparseIndices,
+        )
+
+        state = QSAMTPSharedSparseIndices(
+            layer_ids=[3], num_requests=2, token_topk=4, tail_width=3, device=DEVICE
+        )
+        requests = torch.tensor([0, 1], device=DEVICE)
+        state.capture(
+            torch.tensor([[0, 1, -1, -1], [1, -1, 3, -1]], device=DEVICE),
+            requests,
+            torch.tensor([2, 4], device=DEVICE),
+            3,
+        )
+        indices = state.lookup(requests, torch.tensor([4, 5], device=DEVICE), 3)
+        seq_lens = torch.tensor([5, 6], dtype=torch.int32, device=DEVICE)
+        req_to_token = torch.arange(20, dtype=torch.int32, device=DEVICE).reshape(2, 10)
+        counts = torch.empty(2, dtype=torch.int32, device=DEVICE)
+        qwen_sparse_valid_counts_triton(seq_lens, indices, counts, 2, 7)
+        cu_k = torch.tensor([0, 16, 32], dtype=torch.int32, device=DEVICE)
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            out_k = torch.empty(32, HEADS, DIM, dtype=dtype, device=DEVICE)
+            out_v = torch.empty_like(out_k)
+            fp8 = dtype == torch.float8_e4m3fn
+            k_g = nvfp4_fp8_gather_scale(self.k_g) if fp8 else self.k_g
+            v_g = nvfp4_fp8_gather_scale(self.v_g) if fp8 else self.v_g
+            qwen_sparse_kv_extraction_compact_nvfp4_triton(
+                self.k,
+                self.v,
+                self.k_sf,
+                self.v_sf,
+                k_g,
+                v_g,
+                req_to_token,
+                requests,
+                indices,
+                seq_lens,
+                cu_k,
+                out_k,
+                out_v,
+                2,
+                7,
+                zero_fill_cols=16,
+            )
+            for row, positions in enumerate(([0, 1, 2, 3, 4], [1, 3, 4, 5])):
+                slots = req_to_token[row, positions].long()
+                n = len(positions)
+                self.assertEqual(int(counts[row]), n)
+                for actual, expected, scale in (
+                    (out_k, self.k_ref, self.k_g),
+                    (out_v, self.v_ref, self.v_g),
+                ):
+                    values = actual[row * 16 : row * 16 + n].float()
+                    true = expected[slots]
+                    if fp8:
+                        descale = nvfp4_fp8_descale(scale)
+                        error = (values * descale - true).abs()
+                        self.assertTrue(
+                            bool((error <= true.abs() * 2**-3 + descale * 2**-8).all())
+                        )
+                    else:
+                        self.assertTrue(torch.equal(values, true.to(dtype).float()))
+
     def test_prefill_pack_matches_reference(self):
         from sglang.srt.layers.attention.qsa.nvfp4_kv import pack_qsa_prefill_kv_nvfp4
 

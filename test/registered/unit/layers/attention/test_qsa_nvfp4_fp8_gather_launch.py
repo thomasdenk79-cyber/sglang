@@ -61,6 +61,32 @@ def _scales():
 
 
 class TestScratchModeAndGate(CustomTestCase):
+    def test_mtp_shared_selection_keeps_tail_after_padding(self):
+        state = _module().QSAMTPSharedSparseIndices(
+            layer_ids=[3], num_requests=2, token_topk=4, tail_width=3, device="cpu"
+        )
+        requests = torch.tensor([0, 1])
+        selected = torch.tensor([[0, 1, -1, -1], [1, -1, 3, -1]])
+        state.capture(selected, requests, torch.tensor([2, 4]), 3)
+
+        for positions, expected in (
+            ([4, 5], [[0, 1, 2, 3, 4, -1, -1], [1, 3, 4, 5, -1, -1, -1]]),
+            ([2, 4], [[0, 1, 2, -1, -1, -1, -1], [1, 3, 4, -1, -1, -1, -1]]),
+        ):
+            result = state.lookup(requests, torch.tensor(positions), 3)
+            self.assertEqual(result.tolist(), expected)
+        self.assertTrue(torch.equal(state.indices[0, :2, :4], selected))
+
+    def test_mtp_shared_selection_excludes_future_and_empty_slots(self):
+        state = _module().QSAMTPSharedSparseIndices(
+            layer_ids=[3], num_requests=2, token_topk=3, tail_width=2, device="cpu"
+        )
+        requests = torch.tensor([0, 1])
+        selected = torch.tensor([[2, 0, 7], [-1, -1, -1]])
+        state.capture(selected, requests, torch.tensor([3, 5]), 3)
+        result = state.lookup(requests, torch.tensor([3, 0]), 3)
+        self.assertEqual(result.tolist(), [[2, 0, 3, -1, -1], [-1] * 5])
+
     def test_scratch_is_bf16_unless_fp8_is_requested(self):
         from sglang.srt.environ import envs
 

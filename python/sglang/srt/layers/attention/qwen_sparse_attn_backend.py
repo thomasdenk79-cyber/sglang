@@ -308,7 +308,16 @@ class QSAMTPSharedSparseIndices:
         out[:, out.shape[1] - self.tail_width :] = torch.where(valid, tail, -1).to(
             out.dtype
         )
-        return out
+        # Packed attention reads a valid prefix, but MTP tails can follow padding.
+        valid = (out >= 0) & (out <= current_positions.unsqueeze(1))
+        valid_rank = valid.cumsum(dim=1)
+        columns = torch.arange(out.shape[1], device=out.device)
+        destinations = torch.where(
+            valid, valid_rank - 1, valid_rank[:, -1:] + columns - valid_rank
+        )
+        return torch.empty_like(out).scatter_(
+            1, destinations, torch.where(valid, out, -1)
+        )
 
 
 class QSAStepView(msgspec.Struct, frozen=True):
