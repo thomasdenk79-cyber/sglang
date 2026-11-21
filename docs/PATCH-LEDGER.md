@@ -215,6 +215,14 @@ requires an appropriate checkpoint or a separately validated conversion and
 has not been measured. The GEMV is limited to one-token MoE calls, so it
 does not necessarily affect a concurrent multi-token draft batch.
 
+`docs/experiments/draft-w4a4.env` and `draft-w4a16.env` are validated queue
+syntax templates, not approved jobs: they cover C1/C4 once and use separate
+scratch cache roots. Before any run, pin image digest, source, model and
+launcher; define repeated C1 and C3-C5 tests, correctness and quality gates;
+and establish runtime kernel attribution, including fallbacks. The current
+queue parser cannot express C3 or C5. Admit jobs only through the operator's
+exclusive GPU window and preserve the live service until then.
+
 ### 4.5 Speculative alternatives: evidence and gates
 
 - **DFlash2 is a separate candidate, not DFly2.** Inco publishes a
