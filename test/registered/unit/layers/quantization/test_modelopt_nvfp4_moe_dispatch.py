@@ -133,6 +133,45 @@ def _method_set_up_for(backend: MoeRunnerBackend) -> ModelOptNvFp4FusedMoEMethod
 
 
 class TestNvFp4MoeDispatch(CustomTestCase):
+    def test_draft_gemv_and_nvfp4_cutlass_fallback(self):
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            FlashInferCutlassMoeQuantInfo,
+        )
+
+        method = _method_set_up_for(MoeRunnerBackend.FLASHINFER_CUTLASS_SM120_SWIGLU)
+        layer = _trtllm_prepared_layer()
+        layer._cutlass_swiglu_params = (None, None, None)
+        layer.w2_input_scale_quant = torch.tensor(3.0)
+        layer.w13_blockscale_swizzled = torch.empty(8, dtype=torch.uint8)
+        layer.w2_blockscale_swizzled = torch.empty(8, dtype=torch.uint8)
+        dispatch = object()
+
+        for draft_result in (None, "gemv-output"):
+            with self.subTest(draft_result=draft_result):
+                method.runner = _Runner()
+                method.draft_moe_gemv = mock.Mock()
+                method.draft_moe_gemv.maybe_apply.return_value = draft_result
+                with _live_backend(MoeRunnerBackend.FLASHINFER_CUTLASS_SM120_SWIGLU):
+                    out = method.apply(layer, dispatch)
+                if draft_result is not None:
+                    self.assertEqual(out, "gemv-output")
+                    self.assertEqual(method.runner.calls, [])
+                else:
+                    self.assertEqual(out, "combine-input")
+                    ((seen_dispatch, info),) = method.runner.calls
+                    self.assertIs(seen_dispatch, dispatch)
+                    self.assertIsInstance(info, FlashInferCutlassMoeQuantInfo)
+                    self.assertEqual(info.quant_type, "fp4")
+                    self.assertIs(info.w13_weight, layer.w13_weight)
+                    self.assertIs(info.quant_scales[0], layer.w13_input_scale_quant)
+                    self.assertIs(info.quant_scales[3], layer.w2_input_scale_quant)
+
+        method.draft_moe_gemv = None
+        method.runner = _Runner()
+        with _live_backend(MoeRunnerBackend.FLASHINFER_CUTLASS_SM120_SWIGLU):
+            self.assertEqual(method.apply(layer, dispatch), "combine-input")
+        self.assertEqual(method.runner.calls[0][1].quant_type, "fp4")
+
     def test_routed_trtllm_takes_the_trtllm_path(self):
         for backend in (
             MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED,

@@ -215,6 +215,37 @@ requires an appropriate checkpoint or a separately validated conversion and
 has not been measured. The GEMV is limited to one-token MoE calls, so it
 does not necessarily affect a concurrent multi-token draft batch.
 
+### 4.5 Speculative alternatives: evidence and gates
+
+- **DFlash2 is a separate candidate, not DFly2.** Inco publishes a
+  [Flash-Next-specific DFlash2 draft](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2)
+  and reports gains over MTP on FP8 Flash-Next and one GB300; those numbers
+  do not measure our NVFP4 checkpoint or SM120. Its reference target capture
+  uses completed layers 5, 15, 25, 35 and 45, averaging four hyper-connection
+  streams; the model card supplies a TP1 capture patch.
+- Our candidate `qwen4_exp.py` does not contain that specialized capture.
+  Its inherited generic capture marks layers, while `Qwen4ExpVLModel.forward`
+  consumes the returned tuple as hyper-connection state. The reference capture
+  contract is therefore not established here; trace and test the actual target
+  features before treating DFlash2 as usable. This is not a diagnosis of the
+  historical cache-resume failure below.
+- Historical Pennyroyal 3.1.1 comparison: `qwen38-flashnext-nvfp4-kv/docs/results.md`
+  section 8 reports C1 decode ratios of 0.883 versus NEXTN across its cases,
+  173.1 versus 61.2 seconds for a 480K agent prefill, and a warm/cold logprob
+  difference of 3.99 versus 0.061 with four next-token mismatches. The report
+  suspects `extra_buffer_lazy`, but did not isolate the cause. These are old,
+  specific results, not proof about this candidate. Reproduce checkpoint
+  correctness first with the reference feature capture, compare cache
+  strategies and FP8/NVFP4 KV one variable at a time, then measure C1 and
+  concurrent workloads and acceptance with identical settings.
+- **Tencent DFly2** uses a trained five-layer drafter sharing Hy4's sparse
+  indices and target KV cache, according to the
+  [Hy4 model card](https://huggingface.co/tencent/Hy4-flash). Hy4's
+  sparse/MLA layout and trained draft differ from Flash-Next's QSA/GDN and
+  MTP. Index/cache sharing is a research direction, not a compatible toggle;
+  investigate QSA index and cache lifetime, training, and license requirements
+  before any port. No Flash-Next DFly2 result is claimed.
+
 ## 5. Hyperburst comparison ledger (HB block, pre-landed from Akte 142 / Margot 2026-11-19)
 
 Source of details: [HB] (parity table; every number carries source commit, configuration
