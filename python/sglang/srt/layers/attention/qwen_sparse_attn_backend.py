@@ -378,6 +378,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._nvfp4_scratch_dtype = _nvfp4_scratch_dtype_from_mode(
             envs.SGLANG_QSA_NVFP4_SCRATCH.get()
         )
+        self._qsa_fused_gather_counts = envs.SGLANG_OPT_QSA_FUSED_GATHER_COUNTS.get()
         # Relaxed split-K gate for NVFP4: the pool guard above rejects NVFP4
         # pools, so the FP8 scratch path re-gates on its own eligibility here.
         # Pool presence is frozen False-safe: the routing check already demands
@@ -2317,9 +2318,11 @@ class QwenSparseAttnBackend(AttentionBackend):
                 visible_page_size=page,
             )
         else:
-            qwen_sparse_valid_counts_triton(
-                sequence_lens, topk_indices, valid_counts, batch, topk
-            )
+            fused_counts = self._qsa_fused_gather_counts and stride > 0
+            if not fused_counts:
+                qwen_sparse_valid_counts_triton(
+                    sequence_lens, topk_indices, valid_counts, batch, topk
+                )
             row_requests = (
                 metadata.row_req_pool_indices
                 if metadata.row_req_pool_indices is not None
@@ -2340,6 +2343,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     batch,
                     topk,
                     zero_fill_cols=stride,
+                    valid_counts=valid_counts if fused_counts else None,
                 )
             else:
                 qwen_sparse_kv_extraction_compact_triton(
@@ -2355,6 +2359,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     batch,
                     topk,
                     zero_fill_cols=stride,
+                    valid_counts=valid_counts if fused_counts else None,
                 )
         kc = (
             packed_k[: batch * stride]

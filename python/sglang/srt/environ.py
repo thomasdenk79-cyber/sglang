@@ -1591,6 +1591,7 @@ class Envs:
     # read the selected KV straight from the pool in a split-K CUDA kernel
     # instead of packing it into a bf16 scratch for FlashInfer's trtllm decode.
     SGLANG_ENABLE_QSA_SPARSE_DECODE_CUDA = EnvBool(False)
+    SGLANG_OPT_QSA_FUSED_GATHER_COUNTS = EnvBool(False)
     # NVFP4 QSA KV: dtype of the scratch the dequantizing gathers write.  fp8
     # stores value / (6 * global_scale) -- E2M1_MAX * block_scale / 6
     # never exceeds the E4M3 range -- so the scratch matches the FP8-cache

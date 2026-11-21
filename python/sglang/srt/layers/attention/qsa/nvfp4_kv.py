@@ -75,6 +75,7 @@ def _compact_kv_nvfp4(
     cu_k,
     out_k,
     out_v,
+    counts,
     topk: tl.constexpr,
     heads: tl.constexpr,
     dim: tl.constexpr,
@@ -84,6 +85,8 @@ def _compact_kv_nvfp4(
     BLOCK_TOPK: tl.constexpr,
     BLOCK_D: tl.constexpr,
     ZERO_FILL: tl.constexpr,
+    FUSED_COUNTS: tl.constexpr,
+    BLOCK_COUNTS: tl.constexpr,
 ):
     # Same row selection and layouts as sparse_attn._compact_kv; only the element
     # read differs.
@@ -91,6 +94,15 @@ def _compact_kv_nvfp4(
     cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
     dims = tl.arange(0, BLOCK_D)
     length = tl.load(seq_lens + batch)
+    if FUSED_COUNTS and head == 0 and block == 0:
+        count_cols = tl.arange(0, BLOCK_COUNTS)
+        count_pos = tl.load(
+            indices + batch * idx_stride + count_cols,
+            mask=count_cols < topk,
+            other=-1,
+        )
+        count_valid = (count_pos >= 0) & (count_pos < length)
+        tl.store(counts + batch, tl.sum(count_valid.to(tl.int32), axis=0))
     req = tl.load(req_indices + batch)
     pack_start = tl.load(cu_k + batch)
     valid_count = tl.load(cu_k + batch + 1) - pack_start
@@ -151,6 +163,7 @@ def qwen_sparse_kv_extraction_compact_nvfp4_triton(
     batch,
     topk,
     zero_fill_cols: int = 0,
+    valid_counts=None,
 ):
     """NVFP4 twin of ``sparse_attn.qwen_sparse_kv_extraction_compact_triton``.
 
@@ -158,6 +171,7 @@ def qwen_sparse_kv_extraction_compact_nvfp4_triton(
     (any 1-byte dtype); k_g/v_g: 1-element float32 device tensors;
     out_k/out_v: ``[rows, heads, dim]`` BF16 or FP8 scratch. ``zero_fill_cols``
     has the same meaning as in the FP8/BF16 kernel.
+    If ``valid_counts`` is supplied, ``cu_k`` must already be independent of it.
     """
     heads, dim = _check_layer(k, k_sf)
     _check_layer(v, v_sf)
@@ -178,6 +192,7 @@ def qwen_sparse_kv_extraction_compact_nvfp4_triton(
         cu_k,
         out_k,
         out_v,
+        valid_counts if valid_counts is not None else seq_lens,
         topk,
         heads,
         dim,
@@ -187,6 +202,8 @@ def qwen_sparse_kv_extraction_compact_nvfp4_triton(
         BLOCK_TOPK=block_topk,
         BLOCK_D=triton.next_power_of_2(dim),
         ZERO_FILL=zero_fill,
+        FUSED_COUNTS=valid_counts is not None,
+        BLOCK_COUNTS=triton.next_power_of_2(topk) if valid_counts is not None else 1,
         num_warps=8,
     )
 
