@@ -162,6 +162,59 @@ Upstream: local. **Single copy on t15** — no origin ref (see §2). GPU effect:
 | `db598c0b88` | spec: keep the capture path off a ladderless worker |
 | `182f38c4bb` | test: pin the capture path against a worker without bucket hooks |
 
+### 4.4 HyperBurst integration candidate (2026-11-21)
+
+`integration/hyperburst-20261121` combines `rc/qwen38-rc2` at `a218e765f4`,
+`perf/hb-lowrow-kernels` at `4eb9a38b69`, and `perf/hb-prune-pdl` at
+`7ee989227b`. This is a candidate, not the live server. The hardened prune
+and PDL files match the latter branch. See [R] QFN-0193..QFN-0214 for
+individual patch provenance.
+
+| Experiment | Opt-in environment variable | Default |
+|---|---|---|
+| Draft MoE W4A16 GEMV | `SGLANG_OPT_DRAFT_MOE_GEMV=1` | off |
+| Router GEMV | `SGLANG_ROUTER_GEMV=1` | off |
+| GDN norm into GEMV | `SGLANG_NORM_INTO_GEMV=1` | off |
+| MTP entry FC GEMV | `SGLANG_MTP_FC_GEMV=1` | off |
+| Triton PDL | `SGLANG_TRITON_PDL=1` | off |
+| Lossy singleton pruning | `SGLANG_MOE_SINGLETON_PRUNE_TAU` | 0, off |
+
+Prune controls and the above switches reject malformed values when read.
+Draft GEMV now refuses non-SM120 devices; the reviewed source branch did not
+enforce its documented architecture restriction.
+Enable only one candidate at a time in the operator-coordinated GPU window;
+measure acceptance rate and quality for non-bit-identical paths, and require
+quality evaluation for lossy pruning. CPU tests do not establish SM120
+correctness, CUDA graph safety, or a performance win.
+
+CPU-only P16 checks with `CUDA_VISIBLE_DEVICES=` and isolated test copies:
+PDL/prune/environment JIT lane 93 passed, 19 skipped; PDL/prune Triton
+interpreter lane 76 passed, 18 skipped; strict environment lane 19 passed.
+The draft, router, fused-norm, and MTP FC suites passed 71 tests with five
+SM120-dependent skips.
+The tested files are `test/registered/unit/kernels/test_triton_pdl.py`,
+`test/registered/unit/layers/moe/test_moe_prune_singleton.py`, and
+`test/registered/unit/test_environ.py`, plus the four GEMV test modules under
+`test/registered/unit/{moe,layers,models}`. Skips include incompatible JIT
+versus interpreter lanes and hardware-dependent tests. The SM120 guard regression
+test fails on `4eb9a38b69` and passes on this candidate; three selected draft
+tests passed in the guarded lane. Before strict controls, 0/9 malformed
+settings raised; after hardening, 9/9 raised.
+
+**Draft evidence.** The saved `exp-t1-00-baseline-r20` startup log reports
+`Qwen4ExpForCausalLMMTP`, `quant=modelopt_mixed`, 1.52 GB, and
+`speculative_moe_runner_backend=flashinfer_cutlass_sm120_swiglu`.
+`--speculative-draft-model-quantization unquant` resolves to `None`, but
+`ModelConfig._verify_quantization` can detect mixed checkpoint quantization
+again. Mixed precision resolves each layer separately. The SM120 SwiGLU and
+CUTLASS dispatch paths use NVFP4 activations when their respective gates
+apply; the exact path and loaded tensor formats for the running draft still
+need runtime confirmation. The opt-in GEMV keeps activations BF16 but reads
+packed FP4 expert weights: **W4A16, not W16 weights**. A fully BF16 draft
+requires an appropriate checkpoint or a separately validated conversion and
+has not been measured. The GEMV is limited to one-token MoE calls, so it
+does not necessarily affect a concurrent multi-token draft batch.
+
 ## 5. Hyperburst comparison ledger (HB block, pre-landed from Akte 142 / Margot 2026-11-19)
 
 Source of details: [HB] (parity table; every number carries source commit, configuration

@@ -6,10 +6,11 @@
 # `_store_split`, `_w8a16_gemv_kernel`, `_plan`, `_fit` and the tables are
 # unchanged except the counter reset, now an atomic exchange like the in-tree
 # router_gemv / lora_a fixups. Deviations: only the BF16 entry point is exposed;
-# PDL is not wired (USE_PDL stays False); the split-K scratch is keyed by
-# (device, stream) instead of the donor's manual slot, and a scratch miss during
-# graph capture falls back to the caller's GEMM instead of allocating in the
-# graph pool.
+# PDL is wired through ``sglang.kernels.triton_pdl`` (``USE_PDL`` and
+# ``launch_pdl`` both follow ``SGLANG_TRITON_PDL``, default off); the split-K
+# scratch is keyed by (device, stream) instead of the donor's manual slot, and
+# a scratch miss during graph capture falls back to the caller's GEMM instead
+# of allocating in the graph pool.
 """Triton skinny GEMM for small decode/verify batches (M <= 16) on SM120.
 
 y[M, N] = x[M, K] @ W[N, K]^T with bf16 x and W, fp32 accumulation and bf16
@@ -38,15 +39,7 @@ import torch
 import triton
 import triton.language as tl
 
-
-@triton.jit
-def pdl_wait(USE_PDL: tl.constexpr):
-    pass
-
-
-@triton.jit
-def pdl_trigger(USE_PDL: tl.constexpr):
-    pass
+from sglang.kernels.triton_pdl import pdl_trigger, pdl_wait, triton_pdl_enabled
 
 
 @triton.jit
@@ -174,6 +167,9 @@ def _w8a16_gemv_kernel(
         # Gated RMSNorm folded into the A-load; the group is exactly one
         # BLOCK_K tile (asserted by the planner), so the row statistics are
         # local to the tile and nothing extra is read for them.
+        # Everything read before pdl_wait must be memory the preceding kernel
+        # does not write: no caller passes a norm= today, and one that passes a
+        # norm weight produced in-stream would read it a kernel too early.
         norm_w = tl.load(nw_ptr + offs_k).to(tl.float32)
     # x comes from the previous kernel; the weight/scale loads below are all
     # inside the reduction loop, so the wait sits at the top and what PDL buys
@@ -499,6 +495,17 @@ def _launch(
     z, nw, norm_g, norm_eps, norm_sigmoid = (x, x, 0, 0.0, False)
     if norm is not None:
         z, nw, norm_g, norm_eps, norm_sigmoid = norm
+    pdl = triton_pdl_enabled()
+    if pdl and norm is not None:
+        # The PDL build reads norm_w before pdl_wait, which is only safe for
+        # tensors no in-stream kernel writes; a norm weight produced upstream
+        # would be read one kernel too early. No caller passes norm= today,
+        # so fail loud instead of shipping that race to a future one.
+        raise RuntimeError(
+            "sm120_bf16_skinny_gemv: fused-norm launches require "
+            "SGLANG_TRITON_PDL off (the gate preloads the norm weight before "
+            "gdc_wait); unset the flag to use norm fusion"
+        )
     _w8a16_gemv_kernel[(n_blocks, splits)](
         x,
         w,
@@ -530,7 +537,11 @@ def _launch(
         EVEN_K=K % block_k == 0,
         W_KN=(w.stride(0) == 1) if w_kn is None else w_kn,
         USE_DOT=use_dot,
-        USE_PDL=False,
+        USE_PDL=pdl,
+        # launch_pdl is a CUDA-only Triton launch kwarg; the HIP backend has no
+        # such option and rejects unknown kwargs, so omit it rather than pass
+        # False. The kernel body's USE_PDL above stays from the same read.
+        **({"launch_pdl": True} if pdl else {}),
         SEG_NB0=seg_nb0,
         NORM_G=norm_g,
         NORM_SIGMOID=norm_sigmoid,

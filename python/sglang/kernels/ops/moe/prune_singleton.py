@@ -5,7 +5,8 @@ The routed-expert grouped GEMM of a small batch is bound by expert weight
 reads, so every *distinct* expert costs a full weight read. A route that is the
 only route to its expert in the current MoE call (a singleton) costs that whole
 read for one row; a route to an expert another row also uses costs nothing
-extra. ``SGLANG_MOE_PRUNE_SINGLETON_TAU`` masks every route that is
+extra. ``SGLANG_MOE_SINGLETON_PRUNE_TAU`` (deprecated alias:
+``SGLANG_MOE_PRUNE_SINGLETON_TAU``) masks every route that is
 
 * the only route to its expert within the call,
 * below ``tau`` in routing weight, and
@@ -16,17 +17,37 @@ for batches of ``[MIN_ROWS, MAX_ROWS]`` rows. A masked route gets expert id
 ``-1`` (unless ``KEEP_IDS``) and weight 0. FlashInfer's CUTLASS MoE and the
 SM120 SwiGLU kernels skip expert ids outside ``[0, num_experts)``, so nothing
 downstream changes; ``-1`` also cannot collide with a fused shared-expert slot.
-Every row keeps its top route, so no live row loses all of its experts. Ids
-outside ``[0, num_expert_slots)`` are neither counted nor pruned. Rows that
+Every live row keeps its highest-weight live route, so no live row loses all of
+its experts: an id outside ``[0, num_expert_slots)`` is neither counted, pruned
+nor ranked, so a stale weight parked on a dead id cannot cost a real route its
+top-``MIN_RANK`` seat. Rows that
 upstream masked as padding (all ids ``-1``) are ignored; unmasked stale rows of
 a padded graph bucket still count. ``RENORM`` rescales the surviving routed
 weights of a pruned row back to that row's routed weight sum before pruning;
-rows without a pruned route are unchanged.
+rows without a pruned route are unchanged. HyperBurst's ``RENORM`` instead
+divides the survivors by their own weight sum; as in HB, the default here is
+off, so a pruned row keeps the surviving weights as-is and loses the dropped
+routing mass.
 
 The work is one single-CTA Triton kernel over the ``[M, k]`` top-k tensors, in
-place, without host sync or allocation, so it is CUDA-graph capturable once
-the histogram scratch exists. It changes the model output (lossy); defaults
-leave it off.
+place and without host sync, so it is CUDA-graph capturable once the histogram
+scratch exists. ``RENORM`` additionally allocates the pre-prune row sum and
+launches the rescale kernels on top of that; it is off by default, like every
+other knob here. The feature changes the model output (lossy).
+
+Cost of the pre-step, and the follow-up. This is HyperBurst's *p1* shape: the
+selection is one extra Triton launch ahead of the MoE call rather than folded
+into FlashInfer's routing prologue (their *p2* variant edits the prologue in
+``csrc`` and needs a FlashInfer rebuild, so it is the follow-up, not this
+port). The extra launch is what p1 pays for that independence: HB measured the
+routing prologue grow 256.5 -> 484.2 us/step for p1 (hyperburst
+``docs/lab-notes/P2_LOG.md:242``) while the csrc p2 variant saved 836 us/step
+at W4, so p1 keeps only part of the prize and the launch is the reason. Judge
+any measured gain here against the p1 numbers, not the p2 envelope.
+
+The launch honours ``SGLANG_TRITON_PDL`` (see ``sglang.kernels.triton_pdl``);
+with the flag off the PTX and the launch config are identical to the
+un-instrumented kernel.
 """
 
 from __future__ import annotations
@@ -37,6 +58,8 @@ from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 import torch
+
+from sglang.kernels.triton_pdl import pdl_trigger, pdl_wait, triton_pdl_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +85,7 @@ def get_prune_config() -> PruneConfig:
     from sglang.srt.environ import envs
 
     cfg = PruneConfig(
-        tau=envs.SGLANG_MOE_PRUNE_SINGLETON_TAU.get(),
+        tau=envs.SGLANG_MOE_SINGLETON_PRUNE_TAU.get(),
         min_rank=envs.SGLANG_MOE_PRUNE_MIN_RANK.get(),
         min_rows=envs.SGLANG_MOE_PRUNE_MIN_ROWS.get(),
         max_rows=envs.SGLANG_MOE_PRUNE_MAX_ROWS.get(),
@@ -80,14 +103,35 @@ def get_prune_config() -> PruneConfig:
     return cfg
 
 
-def _within_row_rank(topk_weights: torch.Tensor) -> torch.Tensor:
-    """0-based rank by weight, larger first; the column index breaks ties."""
+def _within_row_rank(
+    topk_weights: torch.Tensor,
+    routed: Optional[int] = None,
+    valid: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """0-based rank by weight, larger first; the column index breaks ties.
+
+    Only the first ``routed`` columns compete, which is what makes the top-route
+    protection actually protect: a fused shared-expert column carries a fixed
+    weight (``moe_fused_gate`` writes 1.0), so counting it would hand it rank 0
+    and push every routed route of the row to rank >= 1, where a light row loses
+    its entire routed contribution -- the opposite of the "every row keeps its
+    top route" invariant above.
+
+    With ``valid`` given, only live routed experts compete as well. An id
+    outside ``[0, num_expert_slots)`` has no weight in the MoE, so letting one
+    compete would let a stale value rank above the row's only real route.
+    """
     w = topk_weights.float()
     k = w.shape[1]
+    competing = k if routed is None else routed
     col = torch.arange(k, device=w.device)
     gt = (w[:, None, :] > w[:, :, None]) | (
         (w[:, None, :] == w[:, :, None]) & (col[None, None, :] < col[None, :, None])
     )
+    if valid is not None:
+        gt = gt & valid[:, None, :]
+    if competing < k:
+        gt[:, :, competing:] = False
     return gt.sum(dim=2)
 
 
@@ -122,7 +166,7 @@ def prune_singleton_mask_reference(
         valid
         & (cnt == 1)
         & (topk_weights.float() < tau)
-        & (_within_row_rank(topk_weights) >= min_rank)
+        & (_within_row_rank(topk_weights, k - num_shared_cols, valid) >= min_rank)
         & (torch.arange(k, device=ids.device) < k - num_shared_cols)[None, :]
     )
 
@@ -183,7 +227,11 @@ def _kernel():
         SENTINEL_: tl.constexpr,
         KEEP_IDS: tl.constexpr,
         PAIRWISE: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ):
+        # ids/weights are the preceding routing kernel's output, so every load
+        # below is dependent: the wait only buys the block-scheduling ramp.
+        pdl_wait(USE_PDL)
         r = tl.arange(0, MP)
         c = tl.arange(0, KP)
         off = r[:, None] * K + c[None, :]
@@ -192,10 +240,19 @@ def _kernel():
         w = tl.load(w_ptr + off, mask=m, other=0.0).to(tl.float32)
         valid = m & (ids >= 0) & (ids < NUM_SLOTS)
 
+        # Rank competes over the routed columns only: a fused shared column at
+        # rank 0 would make every routed route of the row rank >= 1 and so
+        # prunable, dropping the row's whole routed contribution. It competes
+        # over *live* columns only for the same reason -- ``valid`` already
+        # implies the row is in range, so it replaces the plain row mask, and a
+        # stale weight on an invalid id can no longer outrank a real route.
         gt = (w[:, None, :] > w[:, :, None]) | (
             (w[:, None, :] == w[:, :, None]) & (c[None, None, :] < c[None, :, None])
         )
-        rank = tl.sum((gt & m[:, None, :]).to(tl.int32), axis=2)
+        rank = tl.sum(
+            (gt & valid[:, None, :] & (c[None, None, :] < K_ROUTED)).to(tl.int32),
+            axis=2,
+        )
 
         if PAIRWISE:
             cnt = tl.zeros([MP, KP], tl.int32)
@@ -231,8 +288,50 @@ def _kernel():
             tl.where(prune, 0.0, w).to(w_ptr.dtype.element_ty),
             mask=m,
         )
+        pdl_trigger(USE_PDL)
 
     return _prune_singleton_kernel
+
+
+def _launch_prune_kernel_(
+    *,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    cnt: Optional[torch.Tensor],
+    m: int,
+    k: int,
+    num_expert_slots: int,
+    num_shared_cols: int,
+    cfg: PruneConfig,
+) -> None:
+    """Launch the prune kernel: one CTA covering the whole ``[m, k]`` block.
+
+    ``cnt=None`` selects the pairwise counting path inside the kernel.
+    """
+    import triton
+
+    pdl = triton_pdl_enabled()
+    # launch_pdl is a CUDA-only Triton launch kwarg; the HIP backend has no
+    # such option and rejects unknown kwargs, so omit it rather than pass False.
+    _kernel()[(1,)](
+        topk_ids,
+        topk_weights,
+        cnt if cnt is not None else topk_ids,
+        m,
+        cfg.tau,
+        cfg.min_rank,
+        num_expert_slots,
+        k - num_shared_cols,
+        K=k,
+        MP=triton.next_power_of_2(m),
+        KP=triton.next_power_of_2(k),
+        SENTINEL_=SENTINEL,
+        KEEP_IDS=cfg.keep_ids,
+        PAIRWISE=cnt is None,
+        USE_PDL=pdl,
+        num_warps=4,
+        **({"launch_pdl": True} if pdl else {}),
+    )
 
 
 def maybe_prune_singleton_routes_(
@@ -274,14 +373,15 @@ def maybe_prune_singleton_routes_(
         )
         return
 
-    import triton
-
     before = (
         topk_weights[:, : k - num_shared_cols].sum(dim=-1, keepdim=True)
         if cfg.renorm
         else None
     )
-    # Per stream, so launches on different streams never share counters.
+    # Keyed by (device, stream handle, slots): the kernel adds, reads and
+    # re-zeroes its counters inside one launch, so a per-stream key keeps that
+    # sequence exclusive to the stream's queue; a launch aborted between add
+    # and reset is the only way stale counts survive into the next launch.
     key = (
         topk_ids.device,
         torch.cuda.current_stream(topk_ids.device).cuda_stream,
@@ -299,22 +399,15 @@ def maybe_prune_singleton_routes_(
                 num_expert_slots, dtype=torch.int32, device=topk_ids.device
             )
             _COUNTS[key] = cnt
-    _kernel()[(1,)](
-        topk_ids,
-        topk_weights,
-        cnt if cnt is not None else topk_ids,
-        m,
-        cfg.tau,
-        cfg.min_rank,
-        num_expert_slots,
-        k - num_shared_cols,
-        K=k,
-        MP=triton.next_power_of_2(m),
-        KP=triton.next_power_of_2(k),
-        SENTINEL_=SENTINEL,
-        KEEP_IDS=cfg.keep_ids,
-        PAIRWISE=cnt is None,
-        num_warps=4,
+    _launch_prune_kernel_(
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        cnt=cnt,
+        m=m,
+        k=k,
+        num_expert_slots=num_expert_slots,
+        num_shared_cols=num_shared_cols,
+        cfg=cfg,
     )
     if before is not None:
         _renorm_pruned_rows_(topk_weights, before, k - num_shared_cols)

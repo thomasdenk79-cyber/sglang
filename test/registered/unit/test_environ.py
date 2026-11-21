@@ -293,5 +293,42 @@ class TestDocumentedBooleanKnobs(unittest.TestCase):
                     self.assertIs(field.get(), expected)
 
 
+class TestLossyAndExperimentalKnobsAreStrict(unittest.TestCase):
+    """Malformed experimental settings must not silently change a test arm."""
+
+    KNOBS = {
+        "SGLANG_MOE_SINGLETON_PRUNE_TAU": 0.0,
+        "SGLANG_TRITON_PDL": False,
+        "SGLANG_OPT_DRAFT_MOE_GEMV": False,
+        "SGLANG_ROUTER_GEMV": False,
+        "SGLANG_NORM_INTO_GEMV": False,
+        "SGLANG_MTP_FC_GEMV": False,
+        "SGLANG_MOE_PRUNE_MIN_RANK": 1,
+        "SGLANG_MOE_PRUNE_MIN_ROWS": 2,
+        "SGLANG_MOE_PRUNE_MAX_ROWS": 64,
+        "SGLANG_MOE_PRUNE_RENORM": False,
+        "SGLANG_MOE_PRUNE_KEEP_IDS": False,
+    }
+
+    def test_registered_defaults_and_strict(self):
+        for name, default in self.KNOBS.items():
+            with self.subTest(name=name):
+                field = vars(type(envs)).get(name)
+                self.assertIsNotNone(field, f"{name} is not registered on envs")
+                self.assertIs(field.strict, True)
+                with patch.dict(os.environ):
+                    os.environ.pop(name, None)
+                    os.environ.pop("SGLANG_MOE_PRUNE_SINGLETON_TAU", None)
+                    self.assertEqual(field.get(), default)
+
+    def test_invalid_values_raise_instead_of_changing_the_experiment(self):
+        for name in self.KNOBS:
+            with self.subTest(name=name):
+                field = vars(type(envs))[name]
+                with field.override("not-a-valid-value"):
+                    with self.assertRaisesRegex(ValueError, name):
+                        field.get()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -46,12 +46,17 @@ def _default_on_in_ci() -> bool:
 class EnvField:
     _allow_set_name = True
 
-    def __init__(self, default: Any, secret: bool = False):
+    def __init__(self, default: Any, secret: bool = False, strict: bool = False):
         self.default = default
         # NOTE: environ can only accept str values, so we need a flag to indicate
         # whether the env var is explicitly set to None.
         self._set_to_none = False
         self.secret = secret
+        # strict: an unparsable value raises instead of warning and falling back
+        # to the default. For knobs whose default silently disables a feature
+        # the operator believes is on (e.g. the prune tau), so a typo must not
+        # turn a pruned arm into the un-pruned baseline.
+        self.strict = strict
 
     def __set_name__(self, owner, name):
         assert EnvField._allow_set_name, "Usage like `a = envs.A` is not allowed"
@@ -80,6 +85,8 @@ class EnvField:
         try:
             return self.parse(value)
         except ValueError as e:
+            if self.strict:
+                raise ValueError(f"Invalid value for {self.name}: {e}") from e
             default = self._resolve_default()
             warnings.warn(
                 f'Invalid value for {self.name}: {e}, using default "{default}"'
@@ -153,6 +160,23 @@ class EnvBool(EnvField):
         raise ValueError(f'"{value}" is not a valid boolean value')
 
 
+class EnvBoolCompat(EnvBool):
+    """``EnvBool`` that also accepts on/enable and off/disable.
+
+    For knobs ported from HyperBurst, whose launcher scripts and docs already
+    spell these values; pair with ``strict=True`` so unknown spellings raise
+    instead of silently leaving the knob off.
+    """
+
+    def parse(self, value: str) -> bool:
+        value = value.lower()
+        if value in ["true", "1", "yes", "y", "on", "enable"]:
+            return True
+        if value in ["false", "0", "no", "n", "off", "disable"]:
+            return False
+        raise ValueError(f'"{value}" is not a valid boolean value')
+
+
 class EnvInt(EnvField):
     def parse(self, value: str) -> int:
         try:
@@ -169,8 +193,14 @@ class _DeprecatedEnvFallback:
         SGLANG_NEW_NAME = EnvBoolWithAlias(True, deprecated_name="SGLANG_OLD_NAME")
     """
 
-    def __init__(self, default: Any, deprecated_name: str, secret: bool = False):
-        super().__init__(default, secret=secret)
+    def __init__(
+        self,
+        default: Any,
+        deprecated_name: str,
+        secret: bool = False,
+        strict: bool = False,
+    ):
+        super().__init__(default, secret=secret, strict=strict)
         self.deprecated_name = deprecated_name
 
     def get(self) -> Any:
@@ -208,6 +238,10 @@ class EnvFloat(EnvField):
             return float(value)
         except ValueError:
             raise ValueError(f'"{value}" is not a valid float value')
+
+
+class EnvFloatWithAlias(_DeprecatedEnvFallback, EnvFloat):
+    pass
 
 
 class GateGemvMode(IntEnum):
@@ -1476,18 +1510,42 @@ class Envs:
     # Route the BF16 skinny linears (MoE router gate, MTP fc) at M <= 16 to the
     # split-K Triton GEMV tuned for sm_120 instead of cuBLAS.
     SGLANG_SM120_BF16_SKINNY_GEMV = EnvBool(False)
+    # Opt-in: the draft model's one-token MoE call runs the route-parallel W4A16
+    # NVFP4 GEMV (layers/moe/draft_moe_gemv.py) instead of FlashInfer CUTLASS.
+    # Draft numerics only; sm_120, EP/TP 1, gated silu layers without limits.
+    SGLANG_OPT_DRAFT_MOE_GEMV = EnvBool(False, strict=True)
+    # Opt-in: the MoE router gate of a Qwen MoE block runs a Triton GEMV at
+    # 1..16 rows instead of the cuBLAS GEMM the ReplicatedLinear issues
+    # (layers/moe/router_gemv.py). Bias-free gates keep BF16 logits through the
+    # in-tree skinny GEMV; a gate with a bias gets FP32 logits.
+    SGLANG_ROUTER_GEMV = EnvBool(False, strict=True)
+    # Opt-in: fold the GDN gated RMSNorm (RMSNormGated over head_v_dim,
+    # norm_before_gate) into the A-load of the MXFP8 out_proj GEMV
+    # (layers/quantization/mxfp8_norm_gated_gemv.py). Measured shapes only;
+    # every other call keeps the separate norm kernel.
+    SGLANG_NORM_INTO_GEMV = EnvBool(False, strict=True)
+    # Opt-in: the MTP entry projections (fc_embedding, fc_hidden) run the
+    # split-K Triton skinny GEMV at 1..16 rows instead of cuBLAS. The kernel is
+    # the in-tree one the MoE router gate uses; this flag turns the MTP entry
+    # on by itself, without the router or the GDN in_proj_ba route.
+    SGLANG_MTP_FC_GEMV = EnvBool(False, strict=True)
     # Lossy, opt-in: drop small-batch MoE routes that are the only route to
     # their expert in the call and weigh less than TAU, saving that expert's
     # weight read. 0 disables. MIN_RANK keeps each row's top routes, MIN_ROWS
     # and MAX_ROWS bound the batch sizes it touches. KEEP_IDS zeroes the weight
     # but keeps the id (equivalence control without the GEMM saving). RENORM
     # restores a pruned row's routed weight sum.
-    SGLANG_MOE_PRUNE_SINGLETON_TAU = EnvFloat(0.0)
-    SGLANG_MOE_PRUNE_MIN_RANK = EnvInt(1)
-    SGLANG_MOE_PRUNE_MIN_ROWS = EnvInt(2)
-    SGLANG_MOE_PRUNE_MAX_ROWS = EnvInt(64)
-    SGLANG_MOE_PRUNE_RENORM = EnvBool(False)
-    SGLANG_MOE_PRUNE_KEEP_IDS = EnvBool(False)
+    # SGLANG_MOE_PRUNE_SINGLETON_TAU (HyperBurst's spelling) is the accepted
+    # deprecated alias of this knob. Strict: an unparsable value (e.g. "0,08")
+    # raises at the first prune call instead of silently disabling pruning.
+    SGLANG_MOE_SINGLETON_PRUNE_TAU = EnvFloatWithAlias(
+        0.0, deprecated_name="SGLANG_MOE_PRUNE_SINGLETON_TAU", strict=True
+    )
+    SGLANG_MOE_PRUNE_MIN_RANK = EnvInt(1, strict=True)
+    SGLANG_MOE_PRUNE_MIN_ROWS = EnvInt(2, strict=True)
+    SGLANG_MOE_PRUNE_MAX_ROWS = EnvInt(64, strict=True)
+    SGLANG_MOE_PRUNE_RENORM = EnvBool(False, strict=True)
+    SGLANG_MOE_PRUNE_KEEP_IDS = EnvBool(False, strict=True)
     # Experimental Nemotron small-M NVFP4 path; validated only on SM120.
     SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every
@@ -1582,6 +1640,12 @@ class Envs:
     # torch.compile backend for CPU graphs (defaults to "inductor"; "eager" or "aot_eager" for debugging)
     SGLANG_CPU_GRAPH_COMPILE_BACKEND = EnvStr("inductor")
     SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE = EnvInt(256)
+    # Programmatic dependent launch for the fork's Triton kernels that do not
+    # carry PDL already; see python/sglang/kernels/triton_pdl.py. No-op off
+    # sm_90+ and when unset, where the PTX and launch configs stay unmodified.
+    # Accepts HyperBurst's on/enable spellings; any other invalid value raises
+    # at the first instrumented launch instead of silently staying off.
+    SGLANG_TRITON_PDL = EnvBoolCompat(False, strict=True)
 
     # ===================================================================
     # Expert parallel load balancing
