@@ -218,11 +218,12 @@ does not necessarily affect a concurrent multi-token draft batch.
 `docs/experiments/draft-w4a4.env` and `draft-w4a16.env` are queue templates,
 not approved jobs: they request decode and a C1/C3-C5 concurrency sweep once,
 with separate scratch cache roots. The isolated queue branch
-`integration/gpuq-c3c5-20261121` at `fa7f83ec31` is needed for C3/C5; the
-live parser rejects them. Before any run, pin image digest, source, model and
-launcher; define repetitions, correctness and quality gates; and establish runtime kernel
-attribution, including fallbacks. Admit jobs only through the operator's
-exclusive GPU window and preserve the live service until then.
+`integration/gpuq-c3c5-20261121` at `9d79350a86` is needed to run and report
+C3/C5; the live parser rejects them. Before any run, pin image digest, source,
+model and launcher; define repetitions, correctness and quality gates; and
+establish runtime kernel attribution, including fallbacks. Admit jobs only
+through the operator's exclusive GPU window and preserve the live service until
+then.
 
 ### 4.5 Speculative alternatives: evidence and gates
 
