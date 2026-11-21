@@ -28,19 +28,22 @@ def _load_cases():
     return cases
 
 
+def _require_cuda():
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        reason = "CUDA tests cannot use the Triton interpreter"
+    elif not torch.cuda.is_available():
+        reason = "CUDA tests require an available GPU"
+    else:
+        return
+    if envs.SGLANG_IS_IN_CI.get():
+        raise RuntimeError(reason)
+    raise unittest.SkipTest(reason)
+
+
 class TestQSAFusedGatherCountsCUDA(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if os.environ.get("TRITON_INTERPRET") == "1":
-            reason = "CUDA tests cannot use the Triton interpreter"
-        elif not torch.cuda.is_available():
-            reason = "CUDA tests require an available GPU"
-        else:
-            reason = None
-        if reason is not None:
-            if envs.SGLANG_IS_IN_CI.get():
-                raise RuntimeError(reason)
-            raise unittest.SkipTest(reason)
+        _require_cuda()
         cls.cases = _load_cases()
         if cls.cases.DEVICE != "cuda":
             raise RuntimeError("CUDA tests did not select the CUDA device")
@@ -58,6 +61,38 @@ class TestQSAFusedGatherCountsCUDA(unittest.TestCase):
 
     def test_mtp_shared_tail_survives_nvfp4_pack(self):
         self.cases.TestQSANVFP4Gathers.test_mtp_shared_tail_survives_nvfp4_pack(self)
+
+
+class TestQSANVFP4RecipeCUDA(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        _require_cuda()
+        cls.cases = _load_cases()
+
+    def _method(self, num_layers=12):
+        return self.cases.TestQSANVFP4Recipe._method(self, num_layers)
+
+    def test_buffers_have_linear_scales_and_no_workspace(self):
+        self.cases.TestQSANVFP4Recipe.test_buffers_have_linear_scales_and_no_workspace(
+            self
+        )
+
+    def test_cell_size_counts_codes_and_scales_only(self):
+        self.cases.TestQSANVFP4Recipe.test_cell_size_counts_codes_and_scales_only(self)
+
+    def test_plain_reads_fail_loudly(self):
+        self.cases.TestQSANVFP4Recipe.test_plain_reads_fail_loudly(self)
+
+    def test_global_scale_rows_cover_model_layer_ids(self):
+        self.cases.TestQSANVFP4Recipe.test_global_scale_rows_cover_model_layer_ids(self)
+
+    def test_rejects_other_fp4_recipes(self):
+        self.cases.TestQSANVFP4Recipe.test_rejects_other_fp4_recipes(self)
+
+    def test_block_format_constants_match_the_quantizer(self):
+        self.cases.TestQSANVFP4Recipe.test_block_format_constants_match_the_quantizer(
+            self
+        )
 
 
 if __name__ == "__main__":
