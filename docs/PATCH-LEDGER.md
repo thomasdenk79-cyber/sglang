@@ -3,6 +3,27 @@
 Status: 2026-11-19 11:04 UTC · Created by operator task 140 (Akte 140) · Maintainer: operator; update
 this ledger whenever a commit lands on `rc/qwen38-rc*` or a feature branch changes.
 
+## Offline candidate: batched draft MoE GEMV
+
+The HyperBurst-derived W4A16 path admits one token only; its multi-token draft calls
+fall back to FlashInfer CUTLASS. The independently opt-in
+`SGLANG_OPT_DRAFT_MOE_BATCHED_GEMV` extends the existing two-kernel grid with
+isolated per-token activations, partials and counters for batches of 2–5. It does
+not enable the separate single-token switch. The hypothesis is more parallel
+work and less CUTLASS launch overhead at C4/C5; the actual draft batch shape,
+performance and dispatch frequency are unmeasured.
+
+The path requires SM120, the existing draft NVFP4 CUTLASS layer/layout and its
+shape and parallelism guards, contiguous BF16 input and matching contiguous
+top-k tensors. Batch-invariant, deterministic, single- or two-batch overlap
+modes, unsupported batches, and first use during CUDA graph capture fall back
+to CUTLASS. Scratch is
+allocated on eager first use per route count for up to five tokens. W4A16
+arithmetic differs from W4A4 CUTLASS; CPU interpreter parity does not establish
+SM120 numerics, cross-CTA ordering, graph replay, draft acceptance or quality.
+The per-layer workspace is not reentrant across concurrent streams.
+No GPU test, performance claim or deployment authorization is implied.
+
 ## 1. Scope and sources of truth
 
 | Ref | Path | Role |

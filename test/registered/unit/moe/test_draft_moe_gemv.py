@@ -207,9 +207,75 @@ _KERNEL_SCRIPT = textwrap.dedent(
     print(f"skipped-route rel_l2={rel3:.3e}")
     assert rel3 < 2e-2, f"rel_l2 skipped {rel3}"
     assert int(ws.counters.abs().sum()) == 0, "counters dirty after skipped route"
+
     print("KERNEL-OK")
     """
 )
+
+_BATCH_CHECK = textwrap.dedent(
+    """
+    xb = (torch.randn(5, H) * 0.1).to(torch.bfloat16)
+    batch_ids = torch.randint(0, E, (5, R), dtype=torch.int64)
+    batch_ids[1, 2] = -1
+    batch_ids[3, :] = -1
+    batch_weights = torch.rand(5, R)
+    batch_ws = dmg.make_workspace(
+        num_routes=5 * R, hidden_size=5 * H, intermediate_size=I,
+        device=torch.device("cpu"),
+    )
+
+    def run_batch(x, ids, weights, workspace):
+        return dmg.draft_moe_gemv(
+            hidden_states=x, topk_ids=ids, topk_weights=weights,
+            w13_weight=codes13, w13_blockscale_swizzled=sf13,
+            w13_weight_scale_2=s2_13, w2_weight=codes2,
+            w2_blockscale_swizzled=sf2, w2_weight_scale_2=s2_2,
+            workspace=workspace,
+        )
+
+    singles = torch.cat([
+        run_batch(xb[i:i+1], batch_ids[i:i+1], batch_weights[i:i+1], ws)
+        for i in range(5)
+    ])
+    for batch_size in (4, 5, 2, 5):
+        out_batch = run_batch(
+            xb[:batch_size], batch_ids[:batch_size],
+            batch_weights[:batch_size], batch_ws,
+        )
+        assert torch.equal(out_batch, singles[:batch_size]), "cross-token interference"
+        assert int(batch_ws.counters.abs().sum()) == 0, "batch counters dirty"
+    print("BATCH-KERNEL-OK")
+    """
+)
+
+
+def test_batched_kernels_match_single_tokens():
+    cfg = (
+        "dmg.DraftMoeGemvConfig(block_n1=8, block_k1=128, warps1=4, stages1=2, "
+        "block_n2=16, block_k2=128, splits2=3, warps2=2, stages2=3)"
+    )
+    script = (
+        _KERNEL_SCRIPT.replace(
+            "H, I, E, R = 2560, 640, 4, 10", "H, I, E, R = 128, 128, 4, 4"
+        )
+        .replace('print("KERNEL-OK")', _BATCH_CHECK)
+        .replace("workspace=ws,", f"workspace=ws, cfg={cfg},")
+        .replace("workspace=workspace,", f"workspace=workspace, cfg={cfg},")
+        .replace(
+            'device=torch.device("cpu"),', f'device=torch.device("cpu"), cfg={cfg},'
+        )
+    )
+    env = dict(os.environ, TRITON_INTERPRET="1")
+    r = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert r.returncode == 0, f"interpreter run failed:\n{r.stdout}\n{r.stderr}"
+    assert "BATCH-KERNEL-OK" in r.stdout
 
 
 def test_kernels_match_reference():
@@ -324,6 +390,148 @@ def test_maybe_apply_falls_back():
     # Non-contiguous activations.
     t = torch.zeros(H, 2, dtype=torch.bfloat16).t()
     assert runner.maybe_apply(layer=None, dispatch_output=_dispatch(x=t)) is None
+
+
+def test_batched_dispatch_guards_and_workspace(monkeypatch):
+    runner = dmg.DraftMoeGemvRunner(enable_single=False, enable_batched=True)
+    layer = SimpleNamespace(
+        **_meta_layer_tensors(),
+        w13_weight_scale_2=torch.ones(8, 2, device="meta"),
+        w2_weight_scale_2=torch.ones(8, device="meta"),
+        layer_id=1,
+    )
+    launched = []
+    monkeypatch.setattr(
+        dmg,
+        "draft_moe_gemv",
+        lambda **kw: launched.append(kw) or torch.zeros_like(kw["hidden_states"]),
+    )
+    monkeypatch.setattr(dmg, "batch_invariant_or_deterministic", lambda: False)
+    monkeypatch.setattr(
+        dmg,
+        "get_exec",
+        lambda: SimpleNamespace(
+            overlap=SimpleNamespace(
+                enable_two_batch_overlap=False, enable_single_batch_overlap=False
+            )
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    d4 = _dispatch(x=torch.zeros(4, H, dtype=torch.bfloat16))
+    assert runner.maybe_apply(layer=layer, dispatch_output=d4) is None
+    assert not runner._batch_workspaces
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert runner.maybe_apply(layer=layer, dispatch_output=d4) is not None
+    ws = launched[-1]["workspace"]
+    assert ws.act.shape == (5 * 10, I)
+    assert ws.counters.shape == (5 * H // dmg.DEFAULT_CONFIG.block_n2,)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert runner.maybe_apply(layer=layer, dispatch_output=d4) is not None
+    assert launched[-1]["workspace"] is ws
+    wider = _dispatch(
+        x=torch.zeros(5, H, dtype=torch.bfloat16),
+        ids=torch.zeros(5, 12, dtype=torch.int64),
+    )
+    assert runner.maybe_apply(layer=layer, dispatch_output=wider) is None
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert runner.maybe_apply(layer=layer, dispatch_output=wider) is not None
+    assert launched[-1]["workspace"] is not ws
+
+    for dispatch in (
+        _dispatch(),
+        _dispatch(x=torch.zeros(6, H, dtype=torch.bfloat16)),
+        _dispatch(x=torch.zeros(4, H, dtype=torch.bfloat16), ids=torch.zeros(1, 10)),
+        _dispatch(x=torch.zeros(4, H // 2, dtype=torch.bfloat16)),
+        _dispatch(x=torch.zeros(4, H, dtype=torch.float32)),
+        _dispatch(
+            x=torch.zeros(4, H, dtype=torch.bfloat16),
+            ids=torch.zeros(4, 10, dtype=torch.float32),
+        ),
+        _dispatch(
+            x=torch.zeros(4, H, dtype=torch.bfloat16),
+            wts=torch.zeros(4, 10, dtype=torch.float16),
+        ),
+        _dispatch(
+            x=torch.zeros(4, H, dtype=torch.bfloat16),
+            ids=torch.empty(4, 0, dtype=torch.int64),
+        ),
+        d4._replace(topk_output=SimpleNamespace()),
+        _dispatch(x=torch.zeros(4, H, dtype=torch.bfloat16, requires_grad=True)),
+    ):
+        assert runner.maybe_apply(layer=layer, dispatch_output=dispatch) is None
+    monkeypatch.setattr(dmg, "batch_invariant_or_deterministic", lambda: True)
+    assert runner.maybe_apply(layer=layer, dispatch_output=d4) is None
+    assert len(launched) == 3
+
+
+def test_batched_dispatch_rejects_overlap_modes(monkeypatch):
+    runner = dmg.DraftMoeGemvRunner(enable_single=False, enable_batched=True)
+    d4 = _dispatch(x=torch.zeros(4, H, dtype=torch.bfloat16))
+    monkeypatch.setattr(dmg, "batch_invariant_or_deterministic", lambda: False)
+    for two_batch, single_batch in ((True, False), (False, True)):
+        monkeypatch.setattr(
+            dmg,
+            "get_exec",
+            lambda: SimpleNamespace(
+                overlap=SimpleNamespace(
+                    enable_two_batch_overlap=two_batch,
+                    enable_single_batch_overlap=single_batch,
+                )
+            ),
+        )
+        assert runner.maybe_apply(layer=None, dispatch_output=d4) is None
+
+
+def test_nonstandard_topk_falls_back_with_both_flags():
+    runner = dmg.DraftMoeGemvRunner(enable_single=True, enable_batched=True)
+    dispatch = _dispatch(x=torch.zeros(4, H, dtype=torch.bfloat16))
+    assert (
+        runner.maybe_apply(
+            layer=None, dispatch_output=dispatch._replace(topk_output=SimpleNamespace())
+        )
+        is None
+    )
+
+
+def test_batched_dispatch_respects_both_determinism_modes(monkeypatch):
+    from sglang.srt.layers.quantization import mxfp8_input
+
+    runner = dmg.DraftMoeGemvRunner(enable_single=False, enable_batched=True)
+    d4 = _dispatch(x=torch.zeros(4, H, dtype=torch.bfloat16))
+    monkeypatch.setattr(
+        dmg,
+        "batch_invariant_or_deterministic",
+        mxfp8_input.batch_invariant_or_deterministic,
+    )
+    for batch_invariant, deterministic in ((True, False), (False, True)):
+        monkeypatch.setattr(
+            mxfp8_input, "is_batch_invariant_mode_enabled", lambda: batch_invariant
+        )
+        monkeypatch.setattr(
+            mxfp8_input,
+            "get_exec",
+            lambda: SimpleNamespace(
+                deterministic=SimpleNamespace(
+                    enable_deterministic_inference=deterministic
+                )
+            ),
+        )
+        assert runner.maybe_apply(layer=None, dispatch_output=d4) is None
+
+
+def test_batched_flag_is_independent_and_default_off():
+    from sglang.srt.environ import envs
+
+    with envs.SGLANG_OPT_DRAFT_MOE_BATCHED_GEMV.override(False):
+        assert not envs.SGLANG_OPT_DRAFT_MOE_BATCHED_GEMV.get()
+        runner = dmg.DraftMoeGemvRunner()
+        assert (
+            runner.maybe_apply(
+                layer=None,
+                dispatch_output=_dispatch(x=torch.zeros(4, H, dtype=torch.bfloat16)),
+            )
+            is None
+        )
 
 
 def test_activation_width_mismatch_falls_back(monkeypatch):

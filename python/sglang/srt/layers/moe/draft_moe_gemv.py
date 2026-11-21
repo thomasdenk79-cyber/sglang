@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 aiueo52 and contributors
 
-"""Route-parallel W4A16 NVFP4 MoE GEMV for the draft model's one-token MoE call.
+"""Route-parallel W4A16 NVFP4 MoE GEMV for draft model MoE calls.
 
 Port of the donor path (aiueo52/sglang-rtxpro6000 @5105985116eb00dea8e6138aabeb53633
 87cb9de, ``python/sglang/srt/layers/moe/draft_moe_gemv.py``, Apache-2.0). The
@@ -71,10 +71,13 @@ from sglang.srt.layers.moe.token_dispatcher.standard import (
     StandardCombineInput,
     StandardDispatchOutput,
 )
+from sglang.srt.layers.moe.topk import StandardTopKOutput, StandardTopKOutputPacked
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import (
     _FP4_TRICK,
     _unpack_dequant,
 )
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_sm120
 
 if TYPE_CHECKING:
@@ -87,6 +90,8 @@ logger = logging.getLogger(__name__)
 _SF_TILE_ROWS = 128
 _SF_COL_GROUP = 4
 _FP4_BLOCK = 16
+# Experimental cap chosen for C4/C5, not a measured performance threshold.
+_MAX_BATCH_TOKENS = 5
 
 # PDL is not wired in this tree; the flag and the no-op hooks mirror
 # kernels/ops/gemm/sm120_bf16_skinny_gemv.py.
@@ -184,6 +189,7 @@ def _draft_moe_up_gate_kernel(
     act_ptr,
     H: tl.constexpr,
     I: tl.constexpr,
+    R: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
     G_UP_OFF: tl.constexpr,
@@ -191,6 +197,10 @@ def _draft_moe_up_gate_kernel(
 ):
     pid_n = tl.program_id(0)
     r = tl.program_id(1)
+    token = tl.program_id(2)
+    x_ptr += token * H
+    ids_ptr += token * R
+    act_ptr += token * R * I
     KB: tl.constexpr = BK // 2
     KP: tl.constexpr = H // 16
     rows, sf_rows = _swizzled_rows(pid_n, KP, BN)
@@ -248,6 +258,13 @@ def _draft_moe_down_kernel(
 ):
     pid_n = tl.program_id(0)
     pid_s = tl.program_id(1)
+    token = tl.program_id(2)
+    act_ptr += token * R * I
+    ids_ptr += token * R
+    w_ptr += token * R
+    out_ptr += token * H
+    part_ptr += token * H * S2
+    cnt_ptr += token * (H // BN)
     KB: tl.constexpr = BK // 2
     KP: tl.constexpr = I // 16
     rows, sf_rows = _swizzled_rows(pid_n, KP, BN)
@@ -340,12 +357,15 @@ def draft_moe_gemv(
     workspace: DraftMoeWorkspace,
     cfg: DraftMoeGemvConfig = DEFAULT_CONFIG,
 ) -> torch.Tensor:
-    """One-token MoE: hidden_states [1, H] bf16, topk_* [1, R] -> [1, H] bf16 (new tensor)."""
+    """MoE: hidden_states [B, H] bf16, topk_* [B, R] -> [B, H] bf16."""
     inter = w13_weight.shape[1] // 2
     hidden = w13_weight.shape[2] * 2
     routes = topk_ids.shape[1]
-    out = torch.empty((1, hidden), dtype=torch.bfloat16, device=hidden_states.device)
-    _draft_moe_up_gate_kernel[(inter // cfg.block_n1, routes)](
+    tokens = hidden_states.shape[0]
+    out = torch.empty(
+        (tokens, hidden), dtype=torch.bfloat16, device=hidden_states.device
+    )
+    _draft_moe_up_gate_kernel[(inter // cfg.block_n1, routes, tokens)](
         hidden_states,
         topk_ids,
         w13_weight.view(torch.uint8),
@@ -355,6 +375,7 @@ def draft_moe_gemv(
         workspace.act,
         H=hidden,
         I=inter,
+        R=routes,
         BN=cfg.block_n1,
         BK=cfg.block_k1,
         G_UP_OFF=1
@@ -364,7 +385,7 @@ def draft_moe_gemv(
         num_warps=cfg.warps1,
         num_stages=cfg.stages1,
     )
-    _draft_moe_down_kernel[(hidden // cfg.block_n2, cfg.splits2)](
+    _draft_moe_down_kernel[(hidden // cfg.block_n2, cfg.splits2, tokens)](
         workspace.act,
         topk_ids,
         topk_weights,
@@ -391,6 +412,8 @@ def draft_moe_gemv(
 def _is_one_token_call(dispatch_output: StandardDispatchOutput) -> bool:
     x = dispatch_output.hidden_states
     topk_output = dispatch_output.topk_output
+    if not isinstance(topk_output, (StandardTopKOutput, StandardTopKOutputPacked)):
+        return False
     topk_ids = topk_output.topk_ids
     topk_weights = topk_output.topk_weights
     return (
@@ -418,12 +441,47 @@ def _is_one_token_call(dispatch_output: StandardDispatchOutput) -> bool:
     )
 
 
-class DraftMoeGemvRunner:
-    """The one-token path of one draft MoE layer; owns that layer's scratch."""
+def _is_batched_call(dispatch_output: StandardDispatchOutput) -> bool:
+    x = dispatch_output.hidden_states
+    topk = dispatch_output.topk_output
+    if not isinstance(topk, (StandardTopKOutput, StandardTopKOutputPacked)):
+        return False
+    ids, weights = topk.topk_ids, topk.topk_weights
+    return (
+        x.dim() == 2
+        and 2 <= x.shape[0] <= _MAX_BATCH_TOKENS
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and dispatch_output.hidden_states_scale is None
+        and ids.dim() == 2
+        and ids.shape[0] == x.shape[0]
+        and ids.shape[1] > 0
+        and ids.dtype in (torch.int32, torch.int64)
+        and weights.dtype == torch.float32
+        and ids.device == x.device
+        and weights.device == x.device
+        and weights.shape == ids.shape
+        and ids.is_contiguous()
+        and weights.is_contiguous()
+        and not (torch.is_grad_enabled() and (x.requires_grad or weights.requires_grad))
+    )
 
-    def __init__(self, cfg: DraftMoeGemvConfig = DEFAULT_CONFIG) -> None:
+
+class DraftMoeGemvRunner:
+    """Draft MoE GEMV runner with per-layer scratch."""
+
+    def __init__(
+        self,
+        cfg: DraftMoeGemvConfig = DEFAULT_CONFIG,
+        *,
+        enable_single: bool = True,
+        enable_batched: bool = False,
+    ) -> None:
         self._cfg = cfg
+        self._enable_single = enable_single
+        self._enable_batched = enable_batched
         self._workspace: DraftMoeWorkspace | None = None
+        self._batch_workspaces: dict[int, DraftMoeWorkspace] = {}
         self._warned_capture = False
         self._warned_routes = False
         self._warned_width = False
@@ -431,12 +489,20 @@ class DraftMoeGemvRunner:
     def maybe_apply(
         self, *, layer: FusedMoE, dispatch_output: DispatchOutput
     ) -> StandardCombineInput | None:
-        """The combine input of an eligible one-token call; None means take CUTLASS."""
+        """Return None when the call must use CUTLASS."""
         if not isinstance(dispatch_output, StandardDispatchOutput):
             return None
-        if not _is_one_token_call(dispatch_output):
+        single = self._enable_single and _is_one_token_call(dispatch_output)
+        batched = (
+            self._enable_batched
+            and _is_batched_call(dispatch_output)
+            and not batch_invariant_or_deterministic()
+            and not get_exec().overlap.enable_two_batch_overlap
+            and not get_exec().overlap.enable_single_batch_overlap
+        )
+        if not (single or batched):
             return None
-        # k1 reads x as [1, H] with H taken from w13_weight; a narrower
+        # k1 reads x as [B, H] with H taken from w13_weight; a narrower
         # activation would read past its storage. The dispatcher owns both
         # operands and cannot produce the mismatch, but a runner reused
         # outside maybe_apply must not turn one into an OOB read.
@@ -451,7 +517,11 @@ class DraftMoeGemvRunner:
                 )
                 self._warned_width = True
             return None
-        workspace = self._get_workspace(layer=layer, dispatch_output=dispatch_output)
+        workspace = (
+            self._get_workspace(layer=layer, dispatch_output=dispatch_output)
+            if single
+            else self._get_batch_workspace(layer=layer, dispatch_output=dispatch_output)
+        )
         if workspace is None:
             return None
         topk_output = dispatch_output.topk_output
@@ -510,6 +580,24 @@ class DraftMoeGemvRunner:
         )
         return self._workspace
 
+    def _get_batch_workspace(
+        self, *, layer: FusedMoE, dispatch_output: StandardDispatchOutput
+    ) -> DraftMoeWorkspace | None:
+        routes = dispatch_output.topk_output.topk_ids.shape[1]
+        workspace = self._batch_workspaces.get(routes)
+        if workspace is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            workspace = make_workspace(
+                num_routes=_MAX_BATCH_TOKENS * routes,
+                hidden_size=_MAX_BATCH_TOKENS * layer.w13_weight.shape[2] * 2,
+                intermediate_size=layer.w13_weight.shape[1] // 2,
+                device=dispatch_output.hidden_states.device,
+                cfg=self._cfg,
+            )
+            self._batch_workspaces[routes] = workspace
+        return workspace
+
 
 def _layer_unsupported_reason(experts: FusedMoE) -> str | None:
     runner_config = experts.moe_runner_config
@@ -532,8 +620,13 @@ def _layer_unsupported_reason(experts: FusedMoE) -> str | None:
     )
 
 
-def enable_draft_moe_gemv(experts: torch.nn.Module) -> bool:
-    """Opt one draft-model FusedMoE layer into the one-token GEMV; True if it applied."""
+def enable_draft_moe_gemv(
+    experts: torch.nn.Module,
+    *,
+    enable_single: bool = True,
+    enable_batched: bool = False,
+) -> bool:
+    """Opt one draft-model FusedMoE layer into GEMV; True if it applied."""
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
     from sglang.srt.layers.quantization.modelopt_quant import (
         ModelOptNvFp4FusedMoEMethod,
@@ -556,6 +649,8 @@ def enable_draft_moe_gemv(experts: torch.nn.Module) -> bool:
             reason,
         )
         return False
-    experts.quant_method.draft_moe_gemv = DraftMoeGemvRunner()
+    experts.quant_method.draft_moe_gemv = DraftMoeGemvRunner(
+        enable_single=enable_single, enable_batched=enable_batched
+    )
     logger.info("draft MoE GEMV enabled for layer %d", experts.layer_id)
     return True

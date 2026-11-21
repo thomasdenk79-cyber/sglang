@@ -300,6 +300,7 @@ class TestLossyAndExperimentalKnobsAreStrict(unittest.TestCase):
         "SGLANG_MOE_SINGLETON_PRUNE_TAU": 0.0,
         "SGLANG_TRITON_PDL": False,
         "SGLANG_OPT_DRAFT_MOE_GEMV": False,
+        "SGLANG_OPT_DRAFT_MOE_BATCHED_GEMV": False,
         "SGLANG_ROUTER_GEMV": False,
         "SGLANG_NORM_INTO_GEMV": False,
         "SGLANG_MTP_FC_GEMV": False,
