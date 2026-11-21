@@ -188,15 +188,37 @@ def test_fp32_split_order_can_change_topk():
 
 _ROUNDING_INTERPRETER = textwrap.dedent(
     """
+    import importlib.machinery
+    import importlib.util
     import json
+    import os
+    import sys
+    import types
     import numpy as np
     import torch
     import triton.language as tl
     from triton.runtime import interpreter as itp
     from sglang.kernels.ops.gemm import sm120_bf16_skinny_gemv as g
-    from test.registered.unit.layers.quantization.test_sm120_bf16_skinny_gemv import (
-        _rounding_fixture,
+    if os.environ["ROUTER_GEMV_SHADOW_TEST"] == "1":
+        shadow = types.ModuleType("test")
+        shadow.__file__ = "/nonexistent/shadow/test/__init__.py"
+        shadow.__path__ = []
+        shadow.__spec__ = importlib.machinery.ModuleSpec(
+            "test",
+            importlib.machinery.SourceFileLoader("test", shadow.__file__),
+            is_package=True,
+        )
+        shadow.__spec__.submodule_search_locations = shadow.__path__
+        sys.modules["test"] = shadow
+        assert importlib.util.find_spec("test.registered") is None
+    fixture_dir = os.environ["ROUTER_GEMV_FIXTURE_DIR"]
+    sys.path.insert(0, fixture_dir)
+    import test_sm120_bf16_skinny_gemv as fixture
+    assert os.path.samefile(
+        fixture.__file__, os.path.join(fixture_dir, "test_sm120_bf16_skinny_gemv.py")
     )
+    if os.environ["ROUTER_GEMV_SHADOW_TEST"] == "1":
+        assert sys.modules["test"] is shadow
 
     dot = itp.InterpreterBuilder.create_dot
     def widen(h):
@@ -208,7 +230,7 @@ _ROUNDING_INTERPRETER = textwrap.dedent(
     itp.InterpreterBuilder.create_dot = lambda self, a, b, *r: dot(
         self, widen(a), widen(b), *r
     )
-    x, w = _rounding_fixture()
+    x, w = fixture._rounding_fixture()
     m, n, k = 4, *w.shape
     out = torch.full((m, n), float("nan"), dtype=torch.bfloat16)
     ws = torch.empty(g._WS_FLOATS)
@@ -227,19 +249,7 @@ _ROUNDING_INTERPRETER = textwrap.dedent(
 )
 
 
-def test_rounding_sensitive_topk_in_triton_interpreter():
-    env = dict(os.environ, TRITON_INTERPRET="1")
-    root = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 5))
-    env["PYTHONPATH"] = os.pathsep.join([root, env.get("PYTHONPATH", "")])
-    out = subprocess.run(
-        [sys.executable, "-c", _ROUNDING_INTERPRETER],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert out.returncode == 0, out.stderr[-4000:]
-    result = json.loads(out.stdout.strip().splitlines()[-1])
+def _check_rounding_result(result):
     assert result["reference"] == 0.125
     assert result["other_equal"]
     if set(result["actual_topk"]) != set(result["reference_topk"]):
@@ -251,6 +261,34 @@ def test_rounding_sensitive_topk_in_triton_interpreter():
             f"{result['reference']}; GPU behavior is unverified"
         )
     assert result["score"] == result["reference"]
+
+
+def test_rounding_result_accepts_correct_score_and_topk():
+    _check_rounding_result(
+        {
+            "reference": 0.125,
+            "score": 0.125,
+            "other_equal": True,
+            "actual_topk": list(range(10)),
+            "reference_topk": list(range(10)),
+        }
+    )
+
+
+@pytest.mark.parametrize("shadow_test", [False, True])
+def test_rounding_sensitive_topk_in_triton_interpreter(shadow_test):
+    env = dict(os.environ, TRITON_INTERPRET="1")
+    env["ROUTER_GEMV_FIXTURE_DIR"] = os.path.dirname(os.path.abspath(__file__))
+    env["ROUTER_GEMV_SHADOW_TEST"] = "1" if shadow_test else "0"
+    out = subprocess.run(
+        [sys.executable, "-c", _ROUNDING_INTERPRETER],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert out.returncode == 0, out.stderr[-4000:]
+    _check_rounding_result(json.loads(out.stdout.strip().splitlines()[-1]))
 
 
 def test_rejects_unsupported_operands():
