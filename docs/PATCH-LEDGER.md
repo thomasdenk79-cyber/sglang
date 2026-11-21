@@ -22,12 +22,43 @@ eager warmup. Each eager call allocates its own scratch and zeroed counters on
 the current stream; a CUDA device mismatch falls back. Allocator stream lifetime
 governs asynchronous reuse. Direct `draft_moe_gemv` callers must manage exclusive
 scratch and graph lifetime themselves. Graphs captured with older code must not
-be reused. Graph-based serving thus
-does not execute this candidate, and per-call allocation may offset its benefit.
+be reused. Ordinary captured segments use CUTLASS; breakable eager regions
+may still execute GEMV. Per-call allocation may offset any benefit.
 W4A16 differs numerically from W4A4 CUTLASS. CPU tests do not establish SM120
 cross-stream allocator behavior, cross-CTA ordering, numerics, acceptance or
 quality. Independent re-review and GPU validation remain required; no performance
 claim or deployment authorization is implied.
+
+### Graph ownership investigation
+
+- `speculative/eagle_draft_cuda_graph_runner.py` builds shared static input
+  buffers, then captures each shape through `backend.capture_one` with
+  `capture_inputs=None`; neither draft GEMV flag supplies a graph owner.
+- `arg_groups/cuda_graph_hook.py` includes 4 and 5 in default speculative
+  capture buckets, but configuration, alignment and captured request width can
+  change the actual rows. Confirm the graph key and MoE dispatch for each run.
+- `model_executor/runner_backend/full_cuda_graph_backend.py` keeps graphs and
+  outputs by shape, but its `replay_session` does not serialize replay.
+  `breakable_cuda_graph_backend.py` also shares output storage and the pool.
+  `runner_utils/pool.py` states prefill and decode do not replay concurrently,
+  but this does not establish a completion fence for every draft replay or
+  arbitrary concurrent caller. Its replay scope is a no-op when pool borrowing
+  is disabled and otherwise ends after enqueue, not GPU completion.
+- The inspected local PyTorch 2.13.0 `torch/cuda/graphs.py` describes pool sharing as a
+  hint and says input-liveness checking does not track custom CUDA kernels.
+  A Python reference or per-shape scratch alone therefore does not prove
+  exclusive ownership through asynchronous replay and teardown.
+
+Do not enable either GEMV in capture until the graph backend owns scratch per
+captured launch and concurrently replayable slot, retains it through graph
+destruction and in-flight work, and enforces replay/input/output/shared-pool
+serialization through device completion. The contract must cover recapture,
+dedup, breakable segments and failures. A future opt-in must fall back when
+those guarantees are unavailable. CPU tests should exercise ownership, cleanup
+and concurrent admission; after separate GPU authorization, test repeated and
+overlapping same/different-shape replay, eager interaction, counter reset,
+numeric reference and model acceptance on SM120. These are proposed gates, not
+evidence that such a path is correct or faster.
 
 ## 1. Scope and sources of truth
 
