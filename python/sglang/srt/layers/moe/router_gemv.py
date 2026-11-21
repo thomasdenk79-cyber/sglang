@@ -43,8 +43,10 @@ on CUDA; other rejected calls use ``ReplicatedLinear``. The layout gate demands
 so an odd multiple of 128 would read past every weight row.
 
 **Evidence**: donor measurements in docs/optimizations.md B3 are not
-measurements of this candidate. Actual GPU dispatch, CUDA graph behavior,
-top-k parity and performance require independent verification.
+measurements of this candidate. An adversarial BF16 CPU Triton-interpreter
+fixture changes top-k relative to an FP64 reference; the test records this
+as an expected failure. Actual GPU dispatch, CUDA graph behavior, top-k
+parity and performance remain unverified.
 
 **Numerics**: the bias-free path returns BF16 logits, while the biased path
 returns FP32. Neither promises identical logits or expert choices to the
