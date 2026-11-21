@@ -15,11 +15,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from sglang.srt.layers.moe import router_gemv as rg
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_cpu_ci(est_time=80, suite="base-a-test-cpu")
 
 # The gate of Qwen3.8-Flash-Next as Qwen2MoeSparseMoeBlock builds it.
 N, K = 512, 2560
@@ -68,7 +67,7 @@ _KERNEL_SCRIPT = textwrap.dedent(
         )
         return out
 
-    for m in (1, 2, 4, 8, 16):
+    for m in (1, 2, 4, 5, 8, 16):
         x = (torch.randn(m, K) * 0.5).to(torch.bfloat16)
         for with_bias in (False, True):
             b = bias if with_bias else None
@@ -84,6 +83,19 @@ _KERNEL_SCRIPT = textwrap.dedent(
             # checking that every row the launch owned is actually written.
             if m < rg.BLOCK_M:
                 assert torch.isfinite(got).all(), (m, "unwritten row")
+
+    # A large outlier makes a global error tolerance blind to a top-k swap.
+    # The boundary experts are separated by one BF16 step.
+    w.zero_()
+    w[:, 0] = -1
+    w[:20, 0] = (0.5 + torch.arange(20) / 256).bfloat16()
+    w[-1, 0] = 1000
+    x = torch.zeros(16, K, dtype=torch.bfloat16)
+    x[:, 0] = 1
+    for b in (None, torch.zeros(N, dtype=torch.bfloat16)):
+        got = launch(x, b)
+        ref = rg.router_gemv_reference(x, w, b)
+        assert torch.equal(got.topk(10).indices, ref.topk(10).indices)
     print("KERNEL-OK")
     """
 )
@@ -114,7 +126,7 @@ def test_shape_ok_accepts_the_real_gate():
     x, w = _operands()
     assert rg.router_gemv_shape_ok(x, w)
     assert rg.router_gemv_shape_ok(x, w, torch.zeros(N, dtype=torch.bfloat16))
-    for m in (1, 2, 4, 8, 16):
+    for m in (1, 2, 4, 5, 8, 16):
         xm, wm = _operands(m=m)
         assert rg.router_gemv_shape_ok(xm, wm), m
 
@@ -222,11 +234,13 @@ def test_hook_falls_through_to_the_linear(monkeypatch):
     assert gate2.calls == [x]
 
 
-def test_hook_uses_the_skinny_gemv_for_a_bias_free_gate(monkeypatch):
+@pytest.mark.parametrize("rows", [4, 5])
+def test_hook_uses_the_skinny_gemv_for_a_bias_free_gate(monkeypatch, rows):
+    """Direct decode row counts, not speculative verification request counts."""
     import sglang.kernels.ops.gemm.sm120_bf16_skinny_gemv as skinny
 
     seen = {}
-    out = torch.zeros(4, N, dtype=torch.bfloat16)
+    out = torch.zeros(rows, N, dtype=torch.bfloat16)
 
     def fake_linear(xx, ww):
         seen["args"] = (xx, ww)
@@ -235,8 +249,8 @@ def test_hook_uses_the_skinny_gemv_for_a_bias_free_gate(monkeypatch):
     monkeypatch.setattr(skinny, "is_sm120", lambda: True)
     monkeypatch.setattr(skinny, "bf16_skinny_gemv_applies", lambda xx, ww: True)
     monkeypatch.setattr(skinny, "bf16_skinny_linear", fake_linear)
-    x, w = _operands()
-    gate = _Gate(w, ret=(torch.zeros(4, N), None))
+    x, w = _operands(m=rows)
+    gate = _Gate(w, ret=(torch.zeros(rows, N), None))
     stub, fn = _stub(True, gate)
     assert _call(stub, x, fn) is out
     assert seen["args"] == (x, w)
@@ -244,10 +258,200 @@ def test_hook_uses_the_skinny_gemv_for_a_bias_free_gate(monkeypatch):
 
     # A scratch miss during capture hands the call back to the linear.
     monkeypatch.setattr(skinny, "bf16_skinny_linear", lambda xx, ww: None)
-    gate2 = _Gate(w, ret=(torch.zeros(4, N), None))
+    gate2 = _Gate(w, ret=(torch.zeros(rows, N), None))
     stub2, fn2 = _stub(True, gate2)
     assert _call(stub2, x, fn2) is gate2.ret[0]
     assert gate2.calls == [x]
+
+
+@pytest.mark.parametrize("rows", [4, 5])
+@pytest.mark.parametrize("mode", ["batch_invariant", "torch_compile"])
+def test_hook_keeps_the_linear_in_invariant_and_traced_runs(monkeypatch, rows, mode):
+    """Both routes are per-plan Triton launches, so they are refused where the
+    result must not depend on how the batch happens to be sized or traced.
+
+    Deterministic inference implies batch-invariant mode (the model runner's
+    ``maybe_enable_batch_invariant_mode``), so that one flag covers both.
+    """
+    import sglang.kernels.ops.gemm.sm120_bf16_skinny_gemv as skinny
+    import sglang.srt.layers.moe.router_gemv as rgmod
+    import sglang.srt.models.qwen2_moe as q2m
+
+    def refuse(*args, **kwargs):
+        raise AssertionError(f"router GEMV launched in {mode} mode")
+
+    monkeypatch.setattr(skinny, "is_sm120", lambda: True)
+    monkeypatch.setattr(skinny, "bf16_skinny_gemv_applies", lambda *a, **kw: True)
+    monkeypatch.setattr(skinny, "bf16_skinny_linear", refuse)
+    monkeypatch.setattr(rgmod, "router_gemv_applies", lambda *a, **kw: True)
+    monkeypatch.setattr(rgmod, "router_gemv", refuse)
+    if mode == "batch_invariant":
+        monkeypatch.setattr(q2m, "is_batch_invariant_mode_enabled", lambda: True)
+    else:
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+
+    x, w = _operands(m=rows)
+    sentry = (torch.zeros(rows, N, dtype=torch.bfloat16), None)
+    for bias in (None, torch.zeros(N, dtype=torch.bfloat16)):
+        gate = _Gate(w, bias=bias, ret=sentry)
+        stub, fn = _stub(True, gate)
+        assert _call(stub, x, fn) is sentry[0], (rows, mode, bias is not None)
+        assert gate.calls == [x], (rows, mode, bias is not None)
+
+
+@pytest.mark.parametrize("rows", [1, 16, 20])
+def test_invariant_real_gate_bypasses_configured_gemv(monkeypatch, rows):
+    import sglang.srt.layers.quantization.unquant as unquant
+    import sglang.srt.models.qwen2_moe as q2m
+    from sglang.srt.layers.linear import ReplicatedLinear
+
+    gate = ReplicatedLinear(K, N, bias=False, params_dtype=torch.bfloat16)
+    gate.weight.data.zero_()
+    x, _ = _operands(m=rows)
+    calls = []
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(q2m, "is_batch_invariant_mode_enabled", lambda: True)
+    monkeypatch.setattr(unquant, "is_batch_invariant_mode_enabled", lambda: True)
+    monkeypatch.setattr(unquant, "use_intel_amx_backend", lambda layer: False)
+    monkeypatch.setattr(
+        unquant, "get_bf16_gemm_backend", lambda: unquant.Bf16GemmBackend.GEMV
+    )
+    monkeypatch.setattr(
+        q2m, "get_bf16_gemm_backend", lambda: unquant.Bf16GemmBackend.GEMV
+    )
+
+    def gemv(xx, ww, bias):
+        calls.append((xx, ww, bias))
+        return torch.ones(rows, N, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(unquant, "_bf16_gemm_dispatch_impl", gemv)
+    stub, fn = _stub(False, gate)
+    assert torch.equal(_call(stub, x, fn), torch.ones(rows, N, dtype=torch.bfloat16))
+    assert len(calls) == 1  # The unchanged flag-off baseline reaches the backend.
+    stub._router_gemv_enabled = True
+    assert torch.equal(_call(stub, x, fn), torch.zeros(rows, N, dtype=torch.bfloat16))
+    assert len(calls) == 1
+
+
+def test_invariant_torch_backend_keeps_real_gate_hooks(monkeypatch):
+    import sglang.srt.layers.quantization.unquant as unquant
+    import sglang.srt.models.qwen2_moe as q2m
+    from sglang.srt.layers.linear import ReplicatedLinear
+
+    gate = ReplicatedLinear(K, N, bias=False, params_dtype=torch.bfloat16)
+    gate.weight.data.zero_()
+    calls = []
+    gate.register_forward_hook(lambda *args: calls.append("gate"))
+    monkeypatch.setattr(q2m, "is_batch_invariant_mode_enabled", lambda: True)
+    monkeypatch.setattr(
+        q2m, "get_bf16_gemm_backend", lambda: unquant.Bf16GemmBackend.TORCH
+    )
+    monkeypatch.setattr(unquant, "use_intel_amx_backend", lambda layer: False)
+    stub, fn = _stub(True, gate)
+    x, _ = _operands()
+    assert torch.equal(_call(stub, x, fn), torch.zeros(4, N, dtype=torch.bfloat16))
+    assert calls == ["gate"]
+
+
+@pytest.mark.parametrize("global_hook", [False, True])
+def test_invariant_gemv_backend_rejects_gate_hooks(monkeypatch, global_hook):
+    import sglang.srt.layers.quantization.unquant as unquant
+    import sglang.srt.models.qwen2_moe as q2m
+    from sglang.srt.layers.linear import ReplicatedLinear
+
+    gate = ReplicatedLinear(K, N, bias=False, params_dtype=torch.bfloat16)
+    if global_hook:
+        handle = torch.nn.modules.module.register_module_forward_hook(
+            lambda *args: None
+        )
+    else:
+        handle = gate.register_forward_hook(lambda *args: None)
+    monkeypatch.setattr(q2m, "is_batch_invariant_mode_enabled", lambda: True)
+    monkeypatch.setattr(
+        q2m, "get_bf16_gemm_backend", lambda: unquant.Bf16GemmBackend.GEMV
+    )
+    stub, fn = _stub(True, gate)
+    x, _ = _operands()
+    try:
+        with pytest.raises(RuntimeError, match="cannot bypass linear forward hooks"):
+            _call(stub, x, fn)
+    finally:
+        handle.remove()
+
+
+@pytest.mark.parametrize("rows,router", [(16, True), (20, False)])
+def test_verification_rows_dispatch_through_real_gate(monkeypatch, rows, router):
+    import sglang.kernels.ops.gemm.sm120_bf16_skinny_gemv as skinny
+    import sglang.srt.layers.quantization.unquant as unquant
+    from sglang.srt.layers.linear import ReplicatedLinear
+
+    gate = ReplicatedLinear(K, N, bias=False, params_dtype=torch.bfloat16)
+    gate.weight.data.zero_()
+    x, _ = _operands(m=rows)
+    calls = []
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(skinny, "is_sm120", lambda: True)
+    monkeypatch.setattr(skinny, "bf16_skinny_gemv_applies", lambda *args: True)
+    monkeypatch.setattr(
+        skinny,
+        "bf16_skinny_linear",
+        lambda xx, ww: (
+            calls.append("router") or torch.ones(rows, N, dtype=torch.bfloat16)
+        ),
+    )
+    monkeypatch.setattr(
+        unquant,
+        "maybe_sm120_bf16_skinny_linear",
+        lambda xx, ww: calls.append("linear") or None,
+    )
+    monkeypatch.setattr(unquant, "use_intel_amx_backend", lambda layer: False)
+    monkeypatch.setattr(
+        unquant, "get_bf16_gemm_backend", lambda: unquant.Bf16GemmBackend.GEMV
+    )
+    monkeypatch.setattr(
+        unquant,
+        "_bf16_gemm_dispatch_impl",
+        lambda xx, ww, bias: (
+            calls.append("backend") or torch.ones(rows, N, dtype=torch.bfloat16)
+        ),
+    )
+    stub, fn = _stub(True, gate)
+    _call(stub, x, fn)
+    assert calls == (["router"] if router else ["linear", "backend"])
+
+
+@pytest.mark.parametrize("sms", [148, 188])
+def test_router_rows_4_and_5_use_one_skinny_plan(sms):
+    """The skinny GEMV's bucket seam is between 4 and 5 rows."""
+    import sglang.kernels.ops.gemm.sm120_bf16_skinny_gemv as skinny
+
+    assert skinny._m_bucket(4) != skinny._m_bucket(5), "the seam is what is tested"
+    plans = {m: skinny._plan(m, N, K, False, 2, sms) for m in range(1, 17)}
+    assert plans[4] == plans[5], (plans[4], plans[5])
+    assert all(p == plans[4] for m, p in plans.items() if m > 1), plans
+    # M == 1 is the broadcast tile: the one width that reduces in another order,
+    # and the reason the hook must refuse batch-invariant runs (see the test
+    # above) instead of trusting the table.
+    assert plans[1] != plans[4], (plans[1], plans[4])
+    # Every one of those plans fits the preallocated split-K scratch.
+    for m, (block_n, block_k, splits, use_dot, _, _, _) in plans.items():
+        assert K % block_k == 0, (m, block_k)
+        if splits > 1:
+            m_pad = 16 if (use_dot or m > 1) else 1
+            n_blocks = -(-N // block_n)
+            assert splits <= skinny._MAX_SPLITS, (m, splits)
+            assert n_blocks <= skinny._WS_COUNTERS, (m, n_blocks)
+            assert n_blocks * splits * m_pad * block_n <= skinny._WS_FLOATS, (
+                m,
+                block_n,
+                splits,
+            )
+    # Both widths clear the layout half of both gates.
+    for m in (4, 5):
+        x, w = _operands(m=m)
+        assert tuple(w.shape) in skinny.SKINNY_BF16_SHAPES
+        assert rg.router_gemv_shape_ok(x, w)
+        assert rg.router_gemv_applies(x, w, require_cuda=False)
 
 
 def test_hook_uses_the_fp32_kernel_for_a_biased_gate(monkeypatch):

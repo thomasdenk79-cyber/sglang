@@ -7,11 +7,8 @@ Port of the donor path (aiueo52/sglang-rtxpro6000 @ flash-next-fast,
 ``python/sglang/srt/layers/moe/router_gemv.py``, Apache-2.0). Nothing in the
 kernel is changed; the docstring below records how it fits this tree.
 
-``SGLANG_ROUTER_GEMV=1`` routes the MoE gate -- a ``ReplicatedLinear``
-[num_experts, hidden] against a decode batch of 1..16 rows -- away from cuBLAS
-to this Triton kernel. At those widths cuBLAS launches a general MMA GEMM whose
-tile is mostly padding, while the gate is pure weight bandwidth: [512, 2560]
-BF16 = 2.6 MB read once per layer per step.
+``SGLANG_ROUTER_GEMV=1`` can route an eligible ``ReplicatedLinear`` gate
+([num_experts, hidden], 1..16 rows) to a Triton kernel.
 
 Two entry points, matching the donor's split:
 
@@ -30,31 +27,30 @@ Graph safety: the launch is a single kernel with no workspace, no split-K
 scratch and no counter, and the only allocation is the FP32 output, which a
 capture bakes into the graph pool. No host sync, no ``.item()``.
 
+**Rows**: the hook admits 1..16 rows, not requests. Target verification with
+four rows per request has 16 rows at C4 and 20 at C5, before graph padding or
+other effects; C5 therefore falls back. For the [512, 2560] gate the skinny
+plan differs at M=1 and M>1. Both routes are disabled in invariant mode and
+during torch.compile.
+For the enabled, unquantized Qwen gate in invariant mode, ATen linear is used
+instead of the normal gate dispatch, which can itself select a GEMV backend.
+Forward hooks on the gate, including global hooks, are rejected in that
+fallback; use the torch BF16 backend to preserve them. With the flag off,
+the existing gate dispatch is unchanged.
+
 **Flag**: ``SGLANG_ROUTER_GEMV=1`` (default 0), resolved once per MoE block in
 ``Qwen2MoeSparseMoeBlock.__init__`` and only for the Qwen MoE model families
-on CUDA; every guard in :func:`_forward_router_logits` that fails sends the
-call to the ``ReplicatedLinear`` unchanged. The layout gate demands
+on CUDA; other rejected calls use ``ReplicatedLinear``. The layout gate demands
 ``K % BLOCK_K == 0``: the k-loop steps BLOCK_K columns with unmasked loads,
 so an odd multiple of 128 would read past every weight row.
 
-**Gain**: the donor's record (docs/optimizations.md B3) has the cuBLAS pair --
-GEMM plus splitKreduce -- at 119 us per decode step over 61 calls, and the
-retuned skinny GEMV at 4.42 us per call at M == 16 (down from 6.18 us), worth
-about -86 us per step and 63 fewer kernels per step. One call per MoE layer
-per step, 48 layers on this checkpoint. Caveat from the same note: the
-donor's *dedicated* router kernel measured 7.5 us against cuBLAS's 5.0 us, so
-this module's biased FP32 entry point is a fallback for a gate that has a
-bias, not a speed claim -- this checkpoint's gate is bias-free and takes the
-in-tree skinny GEMV.
+**Evidence**: donor measurements in docs/optimizations.md B3 are not
+measurements of this candidate. Actual GPU dispatch, CUDA graph behavior,
+top-k parity and performance require independent verification.
 
-**VRAM**: 0. The kernel allocates nothing but its output.
-
-**Numerics**: the bias-free path returns BF16 logits from the same kernel the
-rest of this tree uses, so it is unchanged relative to cuBLAS up to the
-reduction order of split-K. The biased path returns FP32 logits where
-``ReplicatedLinear`` returned BF16: strictly more accurate, but not
-bit-identical, so a run that needs reproducible logits should keep the flag
-off or use the bias-free route.
+**Numerics**: the bias-free path returns BF16 logits, while the biased path
+returns FP32. Neither promises identical logits or expert choices to the
+normal linear path.
 """
 
 from __future__ import annotations
