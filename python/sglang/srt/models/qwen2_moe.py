@@ -24,13 +24,11 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
-from torch import nn
-from transformers import PretrainedConfig
-
 from sglang.kernels.ops.elementwise.elementwise import (
     fused_gate_sigmoid_mul,
     fused_gate_sigmoid_mul_add,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.distributed import (
     get_pp_indices,
@@ -85,6 +83,10 @@ from sglang.srt.layers.moe.utils import (
     uses_per_rank_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
+    get_bf16_gemm_backend,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -126,6 +128,8 @@ from sglang.srt.utils import (
     is_npu,
     use_intel_amx_backend,
 )
+from torch import nn
+from transformers import PretrainedConfig
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -746,12 +750,45 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         does carry a bias goes to ``layers/moe/router_gemv.py``, the donor's
         FP32-logit kernel. Anything the guards reject falls through to the
         ``ReplicatedLinear`` unchanged.
+
+        In invariant mode the unquantized gate uses ATen's invariant linear:
+        ReplicatedLinear can otherwise select a batch-dependent GEMV backend.
+        Deterministic inference enables batch-invariant mode at runner init.
         """
         weight = getattr(self.gate, "weight", None)
         bias = getattr(self.gate, "bias", None)
         if (
             self._router_gemv_enabled
+            and is_batch_invariant_mode_enabled()
+            and type(self.gate) is ReplicatedLinear
+            and type(self.gate.quant_method) is UnquantizedLinearMethod
+            and (
+                get_bf16_gemm_backend().is_gemv()
+                or get_bf16_gemm_backend().is_cutedsl()
+            )
+        ):
+            if (
+                self.gate._forward_pre_hooks
+                or self.gate._forward_hooks
+                or nn.modules.module._global_forward_pre_hooks
+                or nn.modules.module._global_forward_hooks
+            ):
+                raise RuntimeError(
+                    "Invariant router fallback cannot bypass linear forward hooks; "
+                    "use the torch BF16 GEMM backend instead."
+                )
+            return F.linear(
+                hidden_states,
+                weight,
+                None if self.gate.skip_bias_add else bias,
+            )
+        if (
+            self._router_gemv_enabled
             and weight is not None
+            # Not a Dynamo trace, and not a run that demands batch-invariant
+            # reductions: both routes are per-plan Triton launches.
+            and not torch.compiler.is_compiling()
+            and not is_batch_invariant_mode_enabled()
             and hidden_states.dim() == 2
             and 1 <= hidden_states.shape[0] <= 16
             and hidden_states.dtype == torch.bfloat16

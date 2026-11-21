@@ -5,10 +5,9 @@ import textwrap
 
 import pytest
 import torch
-from torch import nn
-
 from sglang.kernels.ops.gemm import sm120_bf16_skinny_gemv as g
 from sglang.test.ci.ci_register import register_cpu_ci
+from torch import nn
 
 register_cpu_ci(est_time=40, suite="base-a-test-cpu")
 
@@ -65,6 +64,39 @@ _INTERPRETER_CHECK = textwrap.dedent(
             err = (y.float() - ref).abs().max().item()
             assert err <= 1e-2 * ref.abs().max().item(), (n, k, m, cfg, err)
             assert int(cnt.abs().sum()) == 0, (n, k, m, cfg)
+
+    # Compare identical rows across the bucket boundary and one padded width.
+    rn, rk = 512, 2560
+    w_router = (torch.randn(rn, rk) * 0.05).bfloat16()
+    x_all = torch.randn(16, rk).bfloat16()
+    got = {}
+    for m in (4, 5, 8):
+        assert g._plan(m, rn, rk, False, 2, 188) == g._plan(4, rn, rk, False, 2, 188)
+        y = torch.full((m, rn), float("nan"), dtype=torch.bfloat16)
+        g._launch(ws, cnt, x_all[:m], w_router, one, y, m, rn, rk, False,
+                  g._plan(m, rn, rk, False, 2, 188))
+        assert torch.isfinite(y).all(), (m, "unwritten row")
+        assert int(cnt.abs().sum()) == 0, (m, "counters left dirty")
+        got[m] = y
+    ref_all = x_all[:8].float() @ w_router.float().T
+    for m in (4, 5, 8):
+        err = (got[m].float() - ref_all[:m]).abs().max().item()
+        assert err <= 1e-2 * ref_all.abs().max().item(), (m, err)
+    assert torch.equal(got[4], got[5][:4]), "a token's logits moved with the batch"
+    assert torch.equal(got[4], got[8][:4]), "padding a batch changed a token's logits"
+
+    w_router.zero_()
+    w_router[:, 0] = -1
+    w_router[:20, 0] = (0.5 + torch.arange(20) / 256).bfloat16()
+    w_router[-1, 0] = 1000
+    x_all.zero_()
+    x_all[:, 0] = 1
+    for m in (1, 4, 5, 16):
+        y = torch.empty((m, rn), dtype=torch.bfloat16)
+        g._launch(ws, cnt, x_all[:m], w_router, one, y, m, rn, rk, False,
+                  g._plan(m, rn, rk, False, 2, 188))
+        ref = (x_all[:m].float() @ w_router.float().T).bfloat16()
+        assert torch.equal(y.topk(10).indices, ref.topk(10).indices), m
     print("OK")
     """
 )
