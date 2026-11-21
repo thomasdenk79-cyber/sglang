@@ -841,6 +841,7 @@ def enabled(monkeypatch):
     monkeypatch.setattr(g, "is_sm120", lambda device=None: True)
     # The container has no GPU, so the import-time answer is False here.
     monkeypatch.setattr(fp8_mod, "_is_cuda", True)
+    monkeypatch.setattr(fp8_mod, "batch_invariant_or_deterministic", lambda: False)
     yield fp8_mod
 
 
@@ -904,6 +905,7 @@ def test_gate_refuses_non_sm120_and_flag_off(monkeypatch):
     layer = _layer(n=512, k=2560)
     monkeypatch.setitem(os.environ, "SGLANG_MXFP8_SKINNY_GEMV", "1")
     monkeypatch.setattr(fp8_mod, "_is_cuda", True)
+    monkeypatch.setattr(fp8_mod, "batch_invariant_or_deterministic", lambda: False)
     monkeypatch.setattr(g, "is_sm120", lambda device=None: False)
     assert not method._mxfp8_skinny_gemv_ok(layer, x, None)
     monkeypatch.setattr(g, "is_sm120", lambda device=None: True)
@@ -933,6 +935,26 @@ def test_fused_norm_and_skinny_gates_are_independent(
         assert method._mxfp8_skinny_gemv_enabled(torch.device("cpu")) is skinny_enabled
 
 
+@pytest.mark.parametrize("rows", [1, 4, 16])
+def test_batch_invariant_mode_bypasses_both_gemvs(enabled, monkeypatch, rows):
+    from sglang.srt.environ import envs
+
+    method = _method()
+    layer = _layer(n=128, k=128)
+    x = torch.randn(rows, 128, dtype=torch.bfloat16)
+    fallback = object()
+    method.w8a8_mxfp8_linear = lambda **kwargs: fallback
+    monkeypatch.setattr(enabled, "batch_invariant_or_deterministic", lambda: True)
+    monkeypatch.setattr(
+        g,
+        "mxfp8_skinny_gemv",
+        lambda *args, **kwargs: pytest.fail("skinny GEMV used in invariant mode"),
+    )
+    with envs.SGLANG_NORM_INTO_GEMV.override(True), torch.no_grad():
+        assert method.apply_norm_gated(layer, x, x, torch.ones(128), 128, 1e-5) is None
+        assert method.apply(layer, x) is fallback
+
+
 @pytest.mark.parametrize(
     "name", ["SGLANG_MXFP8_SKINNY_GEMV", "SGLANG_MXFP8_SKINNY_GEMV_MAX_M"]
 )
@@ -949,6 +971,7 @@ def test_max_m_env_bounds_the_gate(monkeypatch):
 
     method = _method()
     monkeypatch.setattr(fp8_mod, "_is_cuda", True)
+    monkeypatch.setattr(fp8_mod, "batch_invariant_or_deterministic", lambda: False)
     monkeypatch.setattr(g, "is_sm120", lambda device=None: True)
     monkeypatch.setitem(os.environ, "SGLANG_MXFP8_SKINNY_GEMV", "1")
     layer = _layer(n=512, k=2560)

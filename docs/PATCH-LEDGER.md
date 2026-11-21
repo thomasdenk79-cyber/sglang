@@ -252,6 +252,22 @@ and passed there. Four switch-combination cases and two malformed-setting
 cases also passed. CPU checks do not prove GPU numerics, graph behavior,
 dispatch coverage or speed.
 
+**Independent review and fixes.** The review found that MTP shared selections
+can contain padding before a valid draft tail, while packed QSA consumers read
+only the valid prefix. The selection now compacts valid positions in order;
+this also changes flag-off MTP behavior across KV formats, so old RC2 is not a
+flag-off equivalent baseline. The review also found that skinny GEMV bypassed
+batch-invariant mode; it now falls back when batch-invariant or deterministic
+inference is active. The new regressions failed before the fixes. P16 CPU and
+Triton interpreter checks after the fixes: 46 tests and 7 subtests passed,
+including BF16 and FP8 NVFP4 gather checks. Follow-up review found no further
+blocking code findings. The MXFP8, fused-norm and environment CPU lane then
+passed 141 tests and 3111 subtests; its interpreter-only entry test was
+deselected and had passed separately. SM120 numerical behavior, graph replay,
+performance, and flag-off parity remain unverified. Test each switch against
+the same post-fix source, and verify MTP correctness before performance
+comparisons.
+
 ### 4.6 Speculative alternatives: evidence and gates
 
 - **DFlash2 is a separate candidate, not DFly2.** Inco publishes a

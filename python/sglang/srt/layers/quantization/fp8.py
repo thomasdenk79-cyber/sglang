@@ -1566,6 +1566,8 @@ class Fp8LinearMethod(LinearMethodBase):
             return False
         if not self._mxfp8_skinny_gemv_enabled(weight.device):
             return False
+        if batch_invariant_or_deterministic():
+            return False
         if getattr(layer, "dequantized_bf16", False) or getattr(
             layer, "aiter_bpreshuffled", False
         ):
