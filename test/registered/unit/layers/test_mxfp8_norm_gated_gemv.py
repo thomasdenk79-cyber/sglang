@@ -26,7 +26,8 @@ register_cpu_ci(est_time=180, suite="base-a-test-cpu")
 
 # (M bucket, N, K, G) the donor measured, from _FUSED_NORM_BY_SHAPE.
 N_REAL, K_REAL, G = 2560, 6144, 128
-M_VALUES = [1, 2, 4, 8, 16]
+# M is the kernel's token-row count, not necessarily request concurrency.
+M_VALUES = [1, 2, 4, 5, 8, 16]
 
 
 def _operands(m=4, n=N_REAL, k=K_REAL, group=G, seed=0):
@@ -165,10 +166,13 @@ _KERNEL_SCRIPT = textwrap.dedent(
         (1, 128, g.plan_for(1, N_REAL, K, G), "swish"),
         (2, 128, g.plan_for(2, N_REAL, K, G), "swish"),
         (4, 128, g.plan_for(4, N_REAL, K, G), "swish"),
+        (5, 128, g.plan_for(5, N_REAL, K, G), "swish"),
         (8, 128, g.plan_for(8, N_REAL, K, G), "swish"),
         (16, 128, g.plan_for(16, N_REAL, K, G), "swish"),
         (1, 128, (64, 4, True, 8, 4), "swish"),
         (4, 128, (64, 4, True, 8, 4), "sigmoid"),
+        # Five token rows use the M == 16 tile with rows 5..15 masked.
+        (5, 128, (64, 4, True, 8, 3), "sigmoid"),
         (4, 128, (64, 1, True, 8, 4), "swish"),
         (1, 128, (64, 1, False, 8, 4), "swish"),
         (4, 100, (64, 4, True, 8, 4), "swish"),
@@ -285,6 +289,10 @@ def test_gate_accepts_the_real_call():
     x, z, norm_w, w, scale = _good()
     assert _applies(x, z, norm_w, w, scale)
     assert _applies(*_good(m=1), activation="sigmoid")
+    # M == 4 and M == 5 use different plan buckets.
+    assert _applies(*_good(m=4))
+    assert _applies(*_good(m=5))
+    assert g.plan_for(5, N_REAL, K_REAL, G) == g.plan_for(16, N_REAL, K_REAL, G)
     assert _applies(*_good(m=16))
 
 
@@ -489,13 +497,15 @@ def test_hook_returns_none_when_flag_off(monkeypatch):
     assert seen == []
 
 
-def test_hook_routes_the_measured_call(_flag_on):
+@pytest.mark.parametrize("tokens", [4, 5])
+def test_hook_routes_the_measured_call(_flag_on, tokens):
+    """Four and five token rows reach their respective fused plan buckets."""
     from sglang.srt.models import qwen3_5
 
-    self, core, z, shape, seen = _gdn_stub(tokens=4)
+    self, core, z, shape, seen = _gdn_stub(tokens=tokens)
     out = qwen3_5.Qwen3_5GatedDeltaNet._fused_norm_out_proj(self, core, z, shape)
-    assert out is not None and out.shape == (4, 7)
-    assert seen == [((4, 48 * G), (4, 48 * G), G, "swish")]
+    assert out is not None and out.shape == (tokens, 7)
+    assert seen == [((tokens, 48 * G), (tokens, 48 * G), G, "swish")]
 
 
 @pytest.mark.parametrize(
@@ -609,6 +619,7 @@ def test_launch_path_has_no_host_sync():
     _no_sync(inspect.getsource(g.fused_norm_gated_gemv), "fused_norm_gated_gemv")
     _no_sync(inspect.getsource(g._mxfp8_norm_gated_gemv_kernel.fn), "the kernel")
     _no_sync(inspect.getsource(g._workspace), "_workspace")
+    _no_sync(inspect.getsource(g._clear_counters), "_clear_counters")
     _no_sync(inspect.getsource(g.prealloc), "prealloc")
 
 
@@ -635,5 +646,108 @@ def test_prealloc_on_a_non_cuda_device_is_a_noop():
     try:
         g.prealloc(torch.device("cpu"))
         assert g.peek_scratch(torch.device("cpu")) is None
+    finally:
+        g.reset_workspaces()
+
+
+# --------------------------------------------------------------------------
+# Split-K counter hygiene (the silent-truncation guard)
+# --------------------------------------------------------------------------
+
+
+def _fake_kernel(monkeypatch):
+    """Record the fused GEMV launches instead of asking Triton to run them."""
+
+    class _Kernel:
+        def __init__(self):
+            self.calls = []
+
+        def __getitem__(self, grid):
+            def run(*args, **kwargs):
+                self.calls.append((grid, args, kwargs))
+
+            return run
+
+    kernel = _Kernel()
+    monkeypatch.setattr(g, "_mxfp8_norm_gated_gemv_kernel", kernel)
+    return kernel
+
+
+def _plan_of(m):
+    """(n_blocks, splits) the launch would use at this decode width."""
+    block_n, splits, _use_dot, _warps, _stages = g.plan_for(m, N_REAL, K_REAL, G)
+    return -(-N_REAL // block_n), splits
+
+
+def test_clear_counters_resets_eagerly_and_skips_a_capture():
+    n_blocks = _plan_of(4)[0]
+    cnt = torch.full((g._WS_COUNTERS,), 7, dtype=torch.int32)
+    g._clear_counters(cnt, n_blocks, capturing=False)
+    assert int(cnt[:n_blocks].abs().sum()) == 0
+    assert int(cnt[n_blocks:].abs().sum()) == 7 * (g._WS_COUNTERS - n_blocks)
+    # Captured launches rely on the kernel's reset rather than a replayed clear.
+    held = torch.full((g._WS_COUNTERS,), 7, dtype=torch.int32)
+    g._clear_counters(held, n_blocks, capturing=True)
+    assert int(held[:n_blocks].abs().sum()) == 7 * n_blocks, "memset inside a capture"
+
+
+@pytest.mark.parametrize("m", [4, 5])
+def test_eager_split_k_launch_clears_a_poisoned_counter(monkeypatch, m):
+    """A counter an aborted launch left behind must not truncate the reduction.
+
+    A dirty counter can trigger fixup before all partials are written or prevent
+    fixup entirely.
+    """
+    fake = _fake_kernel(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    g.reset_workspaces()
+    try:
+        x, z, norm_w, w, scale = _operands(m=m)
+        n_blocks, splits = _plan_of(m)
+        assert splits > 1, "the plan is not split-K, this case tests nothing"
+        _ws, cnt = g._workspace(torch.device("cpu"), False)
+        cnt[:] = 3  # every counter poisoned, as an aborted launch would leave it
+        y = g.fused_norm_gated_gemv(x, z, norm_w, w, scale, G, 1e-6)
+        assert y is not None and tuple(y.shape) == (m, N_REAL)
+        assert len(fake.calls) == 1, fake.calls
+        grid = fake.calls[0][0]
+        assert grid == (n_blocks, splits), grid
+        assert int(cnt[:n_blocks].abs().sum()) == 0, "launched on dirty counters"
+        # Only the N blocks this launch owns are cleared; the rest of the array
+        # belongs to other shapes sharing the scratch.
+        assert int(cnt[n_blocks:].abs().sum()) == 3 * (g._WS_COUNTERS - n_blocks)
+    finally:
+        g.reset_workspaces()
+
+
+def test_captured_launch_adds_no_memset_node(monkeypatch):
+    fake = _fake_kernel(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    g.reset_workspaces()
+    try:
+        x, z, norm_w, w, scale = _operands(m=5)
+        n_blocks, _splits = _plan_of(5)
+        _ws, cnt = g._workspace(torch.device("cpu"), False)
+        cnt[:n_blocks] = 5
+        assert g.fused_norm_gated_gemv(x, z, norm_w, w, scale, G, 1e-6) is not None
+        assert len(fake.calls) == 1
+        assert int(cnt[:n_blocks].abs().sum()) == 5 * n_blocks, "memset in a capture"
+    finally:
+        g.reset_workspaces()
+
+
+def test_single_split_launch_leaves_the_counters_alone(monkeypatch):
+    """SPLITS == 1 never reduces through the scratch, so it must not touch it."""
+    fake = _fake_kernel(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(g, "plan_for", lambda M, N, K, group: (64, 1, True, 8, 4))
+    g.reset_workspaces()
+    try:
+        x, z, norm_w, w, scale = _operands(m=4)
+        _ws, cnt = g._workspace(torch.device("cpu"), False)
+        cnt[:] = 5
+        assert g.fused_norm_gated_gemv(x, z, norm_w, w, scale, G, 1e-6) is not None
+        assert fake.calls[0][0] == (40, 1), fake.calls[0][0]
+        assert int(cnt.abs().sum()) == 5 * g._WS_COUNTERS, "touched unused counters"
     finally:
         g.reset_workspaces()

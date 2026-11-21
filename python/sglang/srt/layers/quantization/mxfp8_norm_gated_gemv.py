@@ -54,7 +54,10 @@ kernels per step for the graph launcher.
 **VRAM**: ~0. One split-K scratch of ``_WS_FLOATS`` fp32 + ``_WS_COUNTERS``
 int32 (~4 MiB) per (device, stream) that actually launches it, materialized at
 weight-load time by ``Fp8LinearMethod.process_weights_after_loading`` rather
-than inside a capture. No weight copies.
+than inside a capture. No weight copies. An eager split-K launch clears its
+counters first; a captured launch relies on the kernel's atomic-exchange reset.
+Dirty counters may produce incomplete or unwritten results. Graph replay
+safety remains unverified; see the patch ledger before enabling this path.
 
 **Numerics**: the fp32 sum of squares is re-associated relative to the
 standalone norm kernel, so the out_proj input is within ~1 ulp of bf16 rather
@@ -297,6 +300,12 @@ def _stream_id(device: torch.device) -> Any:
         return None
 
 
+def _clear_counters(cnt: torch.Tensor, n_blocks: int, capturing: bool) -> None:
+    # A graph would replay a captured clear on every decode step.
+    if not capturing:
+        cnt[:n_blocks].zero_()
+
+
 def _workspace(device: torch.device, capturing: bool):
     key = (device, _stream_id(device))
     ws = _WORKSPACES.get(key)
@@ -441,16 +450,21 @@ def fused_norm_gated_gemv(
     block_n, splits, use_dot, warps, stages = cfg
     if not norm_fused:
         z = x  # unused by the kernel; keeps the signature honest
-    ws_scratch = _workspace(x.device, torch.cuda.is_current_stream_capturing())
+    capturing = torch.cuda.is_current_stream_capturing()
+    ws_scratch = _workspace(x.device, capturing)
     if ws_scratch is None:
         return None
     ws, cnt = ws_scratch
+    n_blocks = -(-N // block_n)
+    if splits > 1:
+        # Guard the reduction against a counter an earlier launch left behind.
+        _clear_counters(cnt, n_blocks, capturing)
     y = (
         torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
         if out is None
         else out
     )
-    _mxfp8_norm_gated_gemv_kernel[(-(-N // block_n), splits)](
+    _mxfp8_norm_gated_gemv_kernel[(n_blocks, splits)](
         x,
         z,
         norm_weight,
