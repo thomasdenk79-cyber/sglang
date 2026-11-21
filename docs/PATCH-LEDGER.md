@@ -268,6 +268,28 @@ performance, and flag-off parity remain unverified. Test each switch against
 the same post-fix source, and verify MTP correctness before performance
 comparisons.
 
+**Window prerequisite review, 2026-11-21.** A separate read-only review of
+operator tasks 192 and 202 found the following blockers; it did not run tests
+or provide a formal operator approval. Paths below are relative to
+`/srv/community-repos/qwen38-flashnext-nvfp4-kv`, except the operator tasks
+under `/srv/luni-repos/luni-ai-operator/TASKS/`.
+
+- `gpuq-plan/check_arm.py:125` checks an implicit port 30011, whereas the
+  current queue defaults to production port 30000. Reconcile the actual port
+  policy and verify the queue-derived job configuration.
+- `gpuq-plan/check_arm.py:250` resolves an image reference twice rather than
+  comparing against the running production container's immutable image ID.
+- `gpuq-plan/window-1-owner.md:35` omits several abort conditions in task 197,
+  including OOM/Xid, memory, swap, health, disk and paired-run checks.
+- `scripts/session-replay/step.sh:66` may kill the gauge process before it
+  creates `gauges.tsv`; the task 202 test review reports two failures in
+  three full runs. Current repeatability and disposition require evidence.
+- The task 202 plan is historical and its judge remains blocked. Formal 192
+  and 202 reviews, task 25 Git isolation and the task 27 artifact gate must
+  complete before any queue admission. The current live queue rejects C3/C5;
+  the isolated queue candidate accepts the draft templates, but they remain
+  unpinned and are not authorized jobs.
+
 ### 4.6 Speculative alternatives: evidence and gates
 
 - **DFlash2 is a separate candidate, not DFly2.** Inco publishes a
