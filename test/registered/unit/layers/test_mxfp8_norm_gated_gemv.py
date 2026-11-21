@@ -661,9 +661,11 @@ def _fake_kernel(monkeypatch):
     class _Kernel:
         def __init__(self):
             self.calls = []
+            self.counter_snapshots = []
 
         def __getitem__(self, grid):
             def run(*args, **kwargs):
+                self.counter_snapshots.append(args[7].clone())
                 self.calls.append((grid, args, kwargs))
 
             return run
@@ -712,7 +714,10 @@ def test_eager_split_k_launch_clears_a_poisoned_counter(monkeypatch, m):
         assert len(fake.calls) == 1, fake.calls
         grid = fake.calls[0][0]
         assert grid == (n_blocks, splits), grid
-        assert int(cnt[:n_blocks].abs().sum()) == 0, "launched on dirty counters"
+        launched_cnt = fake.counter_snapshots[0]
+        assert int(launched_cnt[:n_blocks].abs().sum()) == 0, "dirty at launch"
+        assert torch.all(launched_cnt[n_blocks:] == 3)
+        assert int(cnt[:n_blocks].abs().sum()) == 0
         # Only the N blocks this launch owns are cleared; the rest of the array
         # belongs to other shapes sharing the scratch.
         assert int(cnt[n_blocks:].abs().sum()) == 3 * (g._WS_COUNTERS - n_blocks)
