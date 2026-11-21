@@ -285,7 +285,9 @@ not establish a speedup or the cause. The new path eliminates a launch but
 adds a reduction to one gather program per row, which could be slower.
 Triton interpreter tests cover exact counts, byte-identical scratch output,
 padding, duplicates, out-of-range indices, non-power-of-two width and the MTP
-tail regression. SM120 compilation, CUDA graph replay and deterministic GPU
+tail regression. CPU CI runs these three cases in a fresh Triton-interpreter
+process; the focused CUDA kernel suite registers the same cases on the
+`1-gpu-small` runner. SM120 compilation, CUDA graph replay and deterministic GPU
 numerics remain untested. In the approved window, compare off/on on the same
 source and configuration, first verify graph replay and numerical parity, then
 measure count/gather kernels and C4/C5 end-to-end with dispatch attribution.

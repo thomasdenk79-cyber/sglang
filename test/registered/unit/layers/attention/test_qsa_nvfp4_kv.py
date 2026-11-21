@@ -6,6 +6,8 @@ the Triton kernels run on CPU under ``TRITON_INTERPRET=1`` (or on CUDA).
 """
 
 import os
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
@@ -14,17 +16,43 @@ import torch
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_cpu_ci(est_time=90, suite="base-a-test-cpu")
 
-if torch.cuda.is_available():
-    DEVICE = "cuda"
-elif os.environ.get("TRITON_INTERPRET") == "1":
+if os.environ.get("TRITON_INTERPRET") == "1":
     DEVICE = "cpu"
+elif torch.cuda.is_available():
+    DEVICE = "cuda"
 else:
     DEVICE = None
 
 HEADS, DIM = 2, 256
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+FUSED_COUNT_TESTS = (
+    "TestQSANVFP4Gathers.test_fused_counts_match_separate_pass_and_gather",
+    "TestQSANVFP4Gathers.test_fused_counts_cover_full_non_power_of_two_topk",
+    "TestQSANVFP4Gathers.test_mtp_shared_tail_survives_nvfp4_pack",
+)
+
+
+class TestQSAFusedCountsCPU(CustomTestCase):
+    def test_fused_counts_in_triton_interpreter(self):
+        env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="0")
+        code = (
+            "import runpy, sys, torch; "
+            "torch.cuda.is_available = lambda: False; "
+            "sys.argv = sys.argv[1:]; "
+            "runpy.run_path(sys.argv[0], run_name='__main__')"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code, os.path.abspath(__file__), *FUSED_COUNT_TESTS],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Ran 3 tests", result.stderr)
+        self.assertNotIn("skipped=", result.stderr)
 
 
 def quantize_nvfp4(x, g):
