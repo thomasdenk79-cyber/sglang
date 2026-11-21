@@ -290,9 +290,12 @@ Triton-interpreter process without GPU or NVML checks, alongside the existing
 CPU visibility and fail-closed regression checks. The mixed GPU-probing test
 file's CPU registration is disabled, including its existing CPU recipe tests:
 their quantization imports can initialize CUDA through FlashInfer. The focused
-CUDA kernel suite registers those gather cases and the
-MTP integration case on `1-gpu-small`; class setup fails in CI when CUDA is
+CUDA suite registers all six recipe tests, the gather cases and the MTP
+integration case on `1-gpu-small`; class setup fails in CI when CUDA is
 unavailable or the interpreter is enabled, including named test selection.
+A CPU-only regression checks recipe discovery and runs the six real test
+methods, bypassing the unrelated quantization package initializer; it does not
+validate the GPU CI import environment.
 SM120 compilation, CUDA graph replay and deterministic GPU
 numerics remain untested. In the approved window, compare off/on on the same
 source and configuration, first verify graph replay and numerical parity, then

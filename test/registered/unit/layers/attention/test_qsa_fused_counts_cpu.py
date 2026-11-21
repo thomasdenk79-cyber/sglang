@@ -67,6 +67,46 @@ sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
 
+_RECIPE_SELECTION_RUNNER = """
+import builtins, importlib.util, sys, types, unittest
+from pathlib import Path
+
+def no_cuda(*args, **kwargs):
+    raise BaseException("CUDA initialization in recipe selection test")
+
+original_import = builtins.__import__
+def guarded_import(name, *args, **kwargs):
+    if name == "pynvml":
+        raise ImportError("NVML disabled in recipe selection test")
+    return original_import(name, *args, **kwargs)
+
+builtins.__import__ = guarded_import
+import torch, sglang
+torch.cuda.is_available = lambda: False
+torch.cuda.device_count = lambda: 0
+torch.cuda._lazy_init = no_cuda
+
+# Quantization's unrelated package initializer imports FlashInfer, which probes
+# CUDA at import time. Load the real recipe modules without that initializer.
+package = types.ModuleType("sglang.srt.layers.quantization")
+package.__path__ = [str(Path(sglang.__path__[0]) / "srt/layers/quantization")]
+sys.modules[package.__name__] = package
+
+spec = importlib.util.spec_from_file_location("_qsa_cuda_suite", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module._require_cuda = lambda: None
+cases = module._load_cases()
+loader = unittest.defaultTestLoader
+original = set(loader.getTestCaseNames(cases.TestQSANVFP4Recipe))
+selected = set(loader.getTestCaseNames(module.TestQSANVFP4RecipeCUDA))
+assert len(original) == 6 and selected == original, (original, selected)
+result = unittest.TextTestRunner(verbosity=2).run(
+    loader.loadTestsFromTestCase(module.TestQSANVFP4RecipeCUDA)
+)
+assert result.testsRun == 6 and result.wasSuccessful() and not result.skipped
+"""
+
 
 # CustomTestCase performs a CI NVML idle check even for CPU-only tests.
 class TestQSAFusedCountsCPU(unittest.TestCase):
@@ -113,38 +153,41 @@ class TestQSAFusedCountsCPU(unittest.TestCase):
                 self.assertNotIn("skipped=", result.stderr)
 
     def test_named_cuda_ci_selection_fails_closed(self):
-        selector = (
-            "TestQSAFusedGatherCountsCUDA."
-            "test_fused_counts_match_separate_pass_and_gather"
+        selectors = (
+            "TestQSAFusedGatherCountsCUDA.test_fused_counts_match_separate_pass_and_gather",
+            "TestQSANVFP4RecipeCUDA.test_buffers_have_linear_scales_and_no_workspace",
         )
-        for visible in ("", "-1", "GPU-synthetic"):
-            for interpret, message in (
-                ("0", "require an available GPU"),
-                ("1", "cannot use the Triton interpreter"),
-            ):
-                with self.subTest(visible=visible, interpret=interpret):
-                    result = subprocess.run(
-                        [
-                            sys.executable,
-                            "-c",
-                            _CUDA_GUARD_RUNNER,
-                            str(_CUDA_TEST),
-                            selector,
-                        ],
-                        env=dict(
-                            os.environ,
-                            CUDA_VISIBLE_DEVICES=visible,
-                            SGLANG_IS_IN_CI="true",
-                            TRITON_INTERPRET=interpret,
-                        ),
-                        capture_output=True,
-                        text=True,
-                        timeout=60,
-                    )
-                    self.assertNotEqual(
-                        result.returncode, 0, result.stdout + result.stderr
-                    )
-                    self.assertIn(message, result.stderr)
+        for selector in selectors:
+            for visible in ("", "-1", "GPU-synthetic"):
+                for interpret, message in (
+                    ("0", "require an available GPU"),
+                    ("1", "cannot use the Triton interpreter"),
+                ):
+                    with self.subTest(
+                        selector=selector, visible=visible, interpret=interpret
+                    ):
+                        result = subprocess.run(
+                            [
+                                sys.executable,
+                                "-c",
+                                _CUDA_GUARD_RUNNER,
+                                str(_CUDA_TEST),
+                                selector,
+                            ],
+                            env=dict(
+                                os.environ,
+                                CUDA_VISIBLE_DEVICES=visible,
+                                SGLANG_IS_IN_CI="true",
+                                TRITON_INTERPRET=interpret,
+                            ),
+                            capture_output=True,
+                            text=True,
+                            timeout=60,
+                        )
+                        self.assertNotEqual(
+                            result.returncode, 0, result.stdout + result.stderr
+                        )
+                        self.assertIn(message, result.stderr)
 
     def test_named_cuda_local_selection_skips(self):
         result = subprocess.run(
@@ -162,6 +205,29 @@ class TestQSAFusedCountsCPU(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("skipped=1", result.stderr)
+
+    def test_registered_cuda_recipe_selection_executes_all_cases(self):
+        from sglang.test.ci.ci_register import collect_tests
+
+        registrations = collect_tests([str(_CUDA_TEST)])
+        self.assertTrue(
+            any(
+                item.backend.name == "CUDA"
+                and item.effective_suite == "base-b-kernel-unit-test-1-gpu-small"
+                and item.disabled is None
+                for item in registrations
+            )
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", _RECIPE_SELECTION_RUNNER, str(_CUDA_TEST)],
+            env=dict(os.environ, TRITON_INTERPRET="0"),
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Ran 6 tests", result.stderr)
+        self.assertNotIn("skipped=", result.stderr)
 
 
 if __name__ == "__main__":
