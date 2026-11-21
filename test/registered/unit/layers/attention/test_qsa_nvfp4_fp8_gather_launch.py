@@ -67,7 +67,8 @@ class TestScratchModeAndGate(CustomTestCase):
         mode = envs.SGLANG_QSA_NVFP4_SCRATCH
         with mode.override("fp8"):
             self.assertIs(
-                _module()._nvfp4_scratch_dtype_from_mode(mode.get()), torch.float8_e4m3fn
+                _module()._nvfp4_scratch_dtype_from_mode(mode.get()),
+                torch.float8_e4m3fn,
             )
             mode.clear()
             self.assertIs(

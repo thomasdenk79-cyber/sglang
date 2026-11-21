@@ -225,7 +225,34 @@ establish runtime kernel attribution, including fallbacks. Admit jobs only
 through the operator's exclusive GPU window and preserve the live service until
 then.
 
-### 4.5 Speculative alternatives: evidence and gates
+### 4.5 Offline QSA and MXFP8 candidates (2026-11-21)
+
+`integration/offline-candidates-20261121` builds on
+`integration/hyperburst-20261121` at `fe914780fb` and integrates the QSA and
+MXFP8 branches in separate merge commits. The candidate is not deployed.
+
+| Candidate | Control | Default | Scope |
+|---|---|---|---|
+| QSA NVFP4 gather scratch | `SGLANG_QSA_NVFP4_SCRATCH=fp8` | `bf16` | QSA attention scratch; FP8 adds rounding |
+| Dense MXFP8 skinny GEMV | `SGLANG_MXFP8_SKINNY_GEMV=1` | off | Eligible SM120 dense MXFP8 linears; W8A16 |
+
+The QSA source branch defaults to FP8; this integration deliberately keeps
+BF16 as default. QSA merge `a245ddd411` combines source `6bdcfa37ab` with
+the default change. The MXFP8 source is `484b87168e`; its decode-width cap is
+`SGLANG_MXFP8_SKINNY_GEMV_MAX_M` (default 16). Malformed MXFP8 settings fail.
+The MXFP8 and GDN fused-norm switches have independent gates. For an A/B
+comparison, change one setting at a time, pin the complete artifact and
+configuration, and record actual dispatch, fallbacks, correctness, quality,
+prefill, and decode. Neither candidate has a local GPU result.
+
+P16 CPU and Triton interpreter: QSA suites 35 passed and 7 subtests passed.
+MXFP8, fused-norm and environment suites passed 136 tests and 3111 subtests
+in the normal CPU lane; the remaining entry test requires the interpreter
+and passed there. Four switch-combination cases and two malformed-setting
+cases also passed. CPU checks do not prove GPU numerics, graph behavior,
+dispatch coverage or speed.
+
+### 4.6 Speculative alternatives: evidence and gates
 
 - **DFlash2 is a separate candidate, not DFly2.** Inco publishes a
   [Flash-Next-specific DFlash2 draft](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2)
