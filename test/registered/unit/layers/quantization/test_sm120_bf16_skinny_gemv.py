@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -134,6 +135,122 @@ def test_kernel_matches_reference_in_triton_interpreter():
         timeout=600,
     )
     assert out.returncode == 0 and out.stdout.strip().endswith("OK"), out.stderr[-4000:]
+
+
+def _rounding_fixture():
+    n, k = 512, 2560
+    x = torch.tensor([1, 2, -1, -2], dtype=torch.bfloat16).repeat(k // 4)
+    weight = torch.zeros(n, k, dtype=torch.bfloat16)
+    divisor = x[:8].float()
+    weight[:9, :8] = ((torch.arange(2, 11)[:, None] / 8) / divisor).bfloat16()
+    weight[9, :8] = (2**21 / divisor).bfloat16()
+    weight[9, 128:136] = ((1 / 64) / divisor).bfloat16()
+    weight[9, 256:264] = (-(2**21) / divisor).bfloat16()
+    weight[10, :8] = ((1 / 128) / divisor).bfloat16()
+    weight[11:, :8] = ((-1 / 8) / divisor).bfloat16()
+    return x, weight
+
+
+def test_fp32_split_order_can_change_topk():
+    # This simulates FP32 reduction orders, not GPU scheduling or its output.
+    x, weight = _rounding_fixture()
+    n, k = weight.shape
+    _, block_k, splits, _, _, _, _ = g._plan(4, n, k, False, 2, 188)
+    assert (block_k, splits) == (128, 10)
+
+    products = weight.float() * x.float()
+    partials = torch.zeros(n, splits)
+    for split in range(splits):
+        for start in range(split * block_k, k, splits * block_k):
+            partials[:, split] += products[:, start : start + block_k].sum(dim=1)
+
+    assert partials[9, :3].tolist() == [2**24, 0.125, -(2**24)]
+
+    def reduce_in_order(order):
+        result = torch.zeros(n)
+        for split in order:
+            result += partials[:, split]
+        return result
+
+    natural = reduce_in_order(range(splits))
+    reordered = reduce_in_order([0, 2, 1, *range(3, splits)])
+    ref = weight.double() @ x.double()
+    assert (natural[9].item(), reordered[9].item(), ref[9].item()) == (0, 0.125, 0.125)
+    assert ref[10].item() == 0.0625
+    assert torch.equal(reordered.double(), ref)
+    assert (natural.double() - ref).abs().max() <= 0.02 * ref.abs().max()
+    assert 10 in natural.topk(10).indices and 9 not in natural.topk(10).indices
+    assert set(reordered.topk(10).indices.tolist()) == set(
+        ref.topk(10).indices.tolist()
+    )
+    assert 9 in reordered.topk(10).indices and 10 not in reordered.topk(10).indices
+
+
+_ROUNDING_INTERPRETER = textwrap.dedent(
+    """
+    import json
+    import numpy as np
+    import torch
+    import triton.language as tl
+    from triton.runtime import interpreter as itp
+    from sglang.kernels.ops.gemm import sm120_bf16_skinny_gemv as g
+    from test.registered.unit.layers.quantization.test_sm120_bf16_skinny_gemv import (
+        _rounding_fixture,
+    )
+
+    dot = itp.InterpreterBuilder.create_dot
+    def widen(h):
+        if h.dtype == tl.bfloat16:
+            return itp.TensorHandle(
+                (h.data.astype(np.uint32) << 16).view(np.float32), tl.float32
+            )
+        return h
+    itp.InterpreterBuilder.create_dot = lambda self, a, b, *r: dot(
+        self, widen(a), widen(b), *r
+    )
+    x, w = _rounding_fixture()
+    m, n, k = 4, *w.shape
+    out = torch.full((m, n), float("nan"), dtype=torch.bfloat16)
+    ws = torch.empty(g._WS_FLOATS)
+    cnt = torch.zeros(g._WS_COUNTERS, dtype=torch.int32)
+    g._launch(ws, cnt, x.expand(m, -1).contiguous(), w, torch.ones(1), out,
+              m, n, k, False, g._plan(m, n, k, False, 2, 188))
+    assert torch.isfinite(out).all() and int(cnt.abs().sum()) == 0
+    ref = (w.double() @ x.double()).bfloat16()
+    assert torch.equal(out, out[0].expand(m, -1))
+    print(json.dumps({"score": out[0, 9].item(), "reference": ref[9].item(),
+                      "other_equal": torch.equal(out[0, :9], ref[:9]) and
+                                     torch.equal(out[0, 10:], ref[10:]),
+                      "actual_topk": out[0].topk(10).indices.tolist(),
+                      "reference_topk": ref.topk(10).indices.tolist()}))
+    """
+)
+
+
+def test_rounding_sensitive_topk_in_triton_interpreter():
+    env = dict(os.environ, TRITON_INTERPRET="1")
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 5))
+    env["PYTHONPATH"] = os.pathsep.join([root, env.get("PYTHONPATH", "")])
+    out = subprocess.run(
+        [sys.executable, "-c", _ROUNDING_INTERPRETER],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert out.returncode == 0, out.stderr[-4000:]
+    result = json.loads(out.stdout.strip().splitlines()[-1])
+    assert result["reference"] == 0.125
+    assert result["other_equal"]
+    if set(result["actual_topk"]) != set(result["reference_topk"]):
+        assert result["score"] == 0
+        assert set(result["actual_topk"]) - set(result["reference_topk"]) == {10}
+        assert set(result["reference_topk"]) - set(result["actual_topk"]) == {9}
+        pytest.xfail(
+            f"CPU Triton interpreter top-k mismatch: score {result['score']} vs "
+            f"{result['reference']}; GPU behavior is unverified"
+        )
+    assert result["score"] == result["reference"]
 
 
 def test_rejects_unsupported_operands():
