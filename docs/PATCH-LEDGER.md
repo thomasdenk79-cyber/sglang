@@ -16,13 +16,18 @@ performance and dispatch frequency are unmeasured.
 The path requires SM120, the existing draft NVFP4 CUTLASS layer/layout and its
 shape and parallelism guards, contiguous BF16 input and matching contiguous
 top-k tensors. Batch-invariant, deterministic, single- or two-batch overlap
-modes, unsupported batches, and first use during CUDA graph capture fall back
-to CUTLASS. Scratch is
-allocated on eager first use per route count for up to five tokens. W4A16
-arithmetic differs from W4A4 CUTLASS; CPU interpreter parity does not establish
-SM120 numerics, cross-CTA ordering, graph replay, draft acceptance or quality.
-The per-layer workspace is not reentrant across concurrent streams.
-No GPU test, performance claim or deployment authorization is implied.
+modes and unsupported batches fall back to CUTLASS. Both the single-token and
+batched GEMV paths now always fall back during CUDA graph capture, even after
+eager warmup. Each eager call allocates its own scratch and zeroed counters on
+the current stream; a CUDA device mismatch falls back. Allocator stream lifetime
+governs asynchronous reuse. Direct `draft_moe_gemv` callers must manage exclusive
+scratch and graph lifetime themselves. Graphs captured with older code must not
+be reused. Graph-based serving thus
+does not execute this candidate, and per-call allocation may offset its benefit.
+W4A16 differs numerically from W4A4 CUTLASS. CPU tests do not establish SM120
+cross-stream allocator behavior, cross-CTA ordering, numerics, acceptance or
+quality. Independent re-review and GPU validation remain required; no performance
+claim or deployment authorization is implied.
 
 ## 1. Scope and sources of truth
 

@@ -46,11 +46,10 @@ through to the existing path unchanged. sm_120 only.
 -0.34 ms per 14-call draft decode step. The draft runs one such call per
 verify step, so the A/B target here is the draft phase, not the target decode.
 
-**VRAM**: ~0 overall, ~113 KB per draft MoE layer that opts in. The scratch is
+**VRAM**: ~113 KB per one-token call. The scratch is
 ``[R, I]`` bf16 (10 x 640 = 12.8 KB) + ``[H * splits2]`` fp32 (2560 x 10 =
-102.4 KB) + ``[H / block_n2]`` int32 (160 x 4 B = 0.6 KB) = ~113 KB, allocated
-once on the first one-token call of that layer and never freed; the weights are
-the ones the CUTLASS path already holds. One draft layer, so negligible.
+102.4 KB) + ``[H / block_n2]`` int32 (160 x 4 B = 0.6 KB), allocated per call.
+CUDA graph capture uses CUTLASS instead.
 
 **Numerics**: activations stay BF16 (this is a W4A16 path), while CUTLASS
 quantizes x and act to FP4, so draft tokens can and do change -- the accepted
@@ -140,11 +139,11 @@ DEFAULT_CONFIG = DraftMoeGemvConfig(
 
 
 class DraftMoeWorkspace(msgspec.Struct, frozen=True):
-    # [R, I] bf16 activations, written by k1 and read by k2.
+    # [B * R, I] bf16 activations, written by k1 and read by k2.
     act: torch.Tensor
-    # [H * splits2] fp32 split partials of k2.
+    # [B * H * splits2] fp32 split partials of k2.
     partials: torch.Tensor
-    # [H / block_n2] int32, zero between launches: the last arriver resets its slot.
+    # [B * H / block_n2] int32, zero before launch.
     counters: torch.Tensor
 
 
@@ -357,7 +356,7 @@ def draft_moe_gemv(
     workspace: DraftMoeWorkspace,
     cfg: DraftMoeGemvConfig = DEFAULT_CONFIG,
 ) -> torch.Tensor:
-    """MoE: hidden_states [B, H] bf16, topk_* [B, R] -> [B, H] bf16."""
+    """MoE: [B, H] bf16 and [B, R] routes; caller owns exclusive scratch."""
     inter = w13_weight.shape[1] // 2
     hidden = w13_weight.shape[2] * 2
     routes = topk_ids.shape[1]
@@ -427,6 +426,8 @@ def _is_one_token_call(dispatch_output: StandardDispatchOutput) -> bool:
         and x.is_contiguous()
         and dispatch_output.hidden_states_scale is None
         and topk_ids.dim() == 2
+        and topk_ids.shape[0] == 1
+        and topk_ids.shape[1] > 0
         and topk_weights.dim() == 2
         # k2 walks ids flat and multiplies by w[r] with the same r, so a
         # narrower weights row would read past its storage.
@@ -467,8 +468,12 @@ def _is_batched_call(dispatch_output: StandardDispatchOutput) -> bool:
     )
 
 
+def _is_current_device(device: torch.device) -> bool:
+    return device.type != "cuda" or device.index == torch.cuda.current_device()
+
+
 class DraftMoeGemvRunner:
-    """Draft MoE GEMV runner with per-layer scratch."""
+    """Draft MoE GEMV runner."""
 
     def __init__(
         self,
@@ -480,10 +485,7 @@ class DraftMoeGemvRunner:
         self._cfg = cfg
         self._enable_single = enable_single
         self._enable_batched = enable_batched
-        self._workspace: DraftMoeWorkspace | None = None
-        self._batch_workspaces: dict[int, DraftMoeWorkspace] = {}
         self._warned_capture = False
-        self._warned_routes = False
         self._warned_width = False
 
     def maybe_apply(
@@ -517,13 +519,26 @@ class DraftMoeGemvRunner:
                 )
                 self._warned_width = True
             return None
-        workspace = (
-            self._get_workspace(layer=layer, dispatch_output=dispatch_output)
-            if single
-            else self._get_batch_workspace(layer=layer, dispatch_output=dispatch_output)
-        )
-        if workspace is None:
+        # Capture state and allocation must refer to the activation's device.
+        if not _is_current_device(dispatch_output.hidden_states.device):
             return None
+        # A graph must not replay pointers to scratch owned by an eager call.
+        if torch.cuda.is_current_stream_capturing():
+            if not self._warned_capture:
+                logger.warning(
+                    "draft MoE GEMV: CUDA graph capture uses CUTLASS for layer %d",
+                    layer.layer_id,
+                )
+                self._warned_capture = True
+            return None
+        tokens = dispatch_output.hidden_states.shape[0]
+        workspace = make_workspace(
+            num_routes=tokens * dispatch_output.topk_output.topk_ids.shape[1],
+            hidden_size=tokens * layer.w13_weight.shape[2] * 2,
+            intermediate_size=layer.w13_weight.shape[1] // 2,
+            device=dispatch_output.hidden_states.device,
+            cfg=self._cfg,
+        )
         topk_output = dispatch_output.topk_output
         out = draft_moe_gemv(
             hidden_states=dispatch_output.hidden_states,
@@ -539,64 +554,6 @@ class DraftMoeGemvRunner:
             cfg=self._cfg,
         )
         return StandardCombineInput(hidden_states=out)
-
-    def _get_workspace(
-        self, *, layer: FusedMoE, dispatch_output: StandardDispatchOutput
-    ) -> DraftMoeWorkspace | None:
-        routes = dispatch_output.topk_output.topk_ids.shape[1]
-        if self._workspace is not None:
-            # k1 writes act[r] per route and k2 reads it; the scratch is sized
-            # by the first call, so a later call with more routes would write
-            # past act into the adjacent scratch. Hand it to CUTLASS instead.
-            if routes > self._workspace.act.shape[0]:
-                if not self._warned_routes:
-                    logger.warning(
-                        "draft MoE GEMV: a call with %d routes exceeds the "
-                        "%d-row scratch of layer %d; such calls keep CUTLASS",
-                        routes,
-                        self._workspace.act.shape[0],
-                        layer.layer_id,
-                    )
-                    self._warned_routes = True
-                return None
-            return self._workspace
-        # Allocating inside a capture would put the counters in the graph's pool;
-        # the draft graph runners warm up eagerly first, so this is only a guard.
-        if torch.cuda.is_current_stream_capturing():
-            if not self._warned_capture:
-                logger.warning(
-                    "draft MoE GEMV: first one-token call is inside a CUDA graph "
-                    "capture; layer %d keeps CUTLASS for this graph",
-                    layer.layer_id,
-                )
-                self._warned_capture = True
-            return None
-        self._workspace = make_workspace(
-            num_routes=routes,
-            hidden_size=layer.w13_weight.shape[2] * 2,
-            intermediate_size=layer.w13_weight.shape[1] // 2,
-            device=dispatch_output.hidden_states.device,
-            cfg=self._cfg,
-        )
-        return self._workspace
-
-    def _get_batch_workspace(
-        self, *, layer: FusedMoE, dispatch_output: StandardDispatchOutput
-    ) -> DraftMoeWorkspace | None:
-        routes = dispatch_output.topk_output.topk_ids.shape[1]
-        workspace = self._batch_workspaces.get(routes)
-        if workspace is None:
-            if torch.cuda.is_current_stream_capturing():
-                return None
-            workspace = make_workspace(
-                num_routes=_MAX_BATCH_TOKENS * routes,
-                hidden_size=_MAX_BATCH_TOKENS * layer.w13_weight.shape[2] * 2,
-                intermediate_size=layer.w13_weight.shape[1] // 2,
-                device=dispatch_output.hidden_states.device,
-                cfg=self._cfg,
-            )
-            self._batch_workspaces[routes] = workspace
-        return workspace
 
 
 def _layer_unsupported_reason(experts: FusedMoE) -> str | None:

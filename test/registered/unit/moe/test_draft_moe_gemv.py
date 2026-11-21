@@ -12,8 +12,11 @@ import os
 import subprocess
 import sys
 import textwrap
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 
+import pytest
 import torch
 from sglang.srt.layers.moe import draft_moe_gemv as dmg
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
@@ -371,9 +374,6 @@ def test_enable_draft_gemv_requires_sm120(monkeypatch, caplog):
 
 def test_maybe_apply_falls_back():
     runner = dmg.DraftMoeGemvRunner()
-    runner._workspace = dmg.make_workspace(
-        num_routes=10, hidden_size=H, intermediate_size=I, device=torch.device("cpu")
-    )
     # Not a StandardDispatchOutput.
     assert runner.maybe_apply(layer=None, dispatch_output=("x", None)) is None
     # Batch size != 1.
@@ -390,6 +390,104 @@ def test_maybe_apply_falls_back():
     # Non-contiguous activations.
     t = torch.zeros(H, 2, dtype=torch.bfloat16).t()
     assert runner.maybe_apply(layer=None, dispatch_output=_dispatch(x=t)) is None
+
+
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_inflight_calls_do_not_share_workspace(monkeypatch, tokens):
+    """Concurrent calls to one runner must not alias scratch buffers."""
+    runner = dmg.DraftMoeGemvRunner(enable_single=True, enable_batched=True)
+    layer = SimpleNamespace(
+        **_meta_layer_tensors(),
+        w13_weight_scale_2=torch.ones(8, 2, device="meta"),
+        w2_weight_scale_2=torch.ones(8, device="meta"),
+        layer_id=1,
+    )
+    dispatch = _dispatch(x=torch.zeros(tokens, H, dtype=torch.bfloat16))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(dmg, "batch_invariant_or_deterministic", lambda: False)
+    monkeypatch.setattr(
+        dmg,
+        "get_exec",
+        lambda: SimpleNamespace(
+            overlap=SimpleNamespace(
+                enable_two_batch_overlap=False, enable_single_batch_overlap=False
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        dmg, "draft_moe_gemv", lambda **kw: torch.zeros_like(kw["hidden_states"])
+    )
+    assert runner.maybe_apply(layer=layer, dispatch_output=dispatch) is not None
+
+    barrier = Barrier(2, timeout=30)
+    workspaces = []
+
+    def run_gemv(**kw):
+        workspaces.append(kw["workspace"])
+        barrier.wait()
+        return torch.zeros_like(kw["hidden_states"])
+
+    monkeypatch.setattr(dmg, "draft_moe_gemv", run_gemv)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda _: runner.maybe_apply(layer=layer, dispatch_output=dispatch),
+                range(2),
+            )
+        )
+    assert all(result is not None for result in results)
+    for field in ("act", "partials", "counters"):
+        ptrs = [getattr(ws, field).data_ptr() for ws in workspaces]
+        assert ptrs[0] != ptrs[1], f"{field} storage is shared"
+    assert all(torch.count_nonzero(ws.counters) == 0 for ws in workspaces)
+
+
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_capture_falls_back_after_eager_warmup(monkeypatch, tokens):
+    """Graph capture must not retain an eager workspace for replay."""
+    runner = dmg.DraftMoeGemvRunner(enable_single=True, enable_batched=True)
+    layer = SimpleNamespace(
+        **_meta_layer_tensors(),
+        w13_weight_scale_2=torch.ones(8, 2, device="meta"),
+        w2_weight_scale_2=torch.ones(8, device="meta"),
+        layer_id=1,
+    )
+    dispatch = _dispatch(x=torch.zeros(tokens, H, dtype=torch.bfloat16))
+    monkeypatch.setattr(dmg, "batch_invariant_or_deterministic", lambda: False)
+    monkeypatch.setattr(
+        dmg,
+        "get_exec",
+        lambda: SimpleNamespace(
+            overlap=SimpleNamespace(
+                enable_two_batch_overlap=False, enable_single_batch_overlap=False
+            )
+        ),
+    )
+    launched = []
+    monkeypatch.setattr(
+        dmg,
+        "draft_moe_gemv",
+        lambda **kw: launched.append(kw) or torch.zeros_like(kw["hidden_states"]),
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    assert runner.maybe_apply(layer=layer, dispatch_output=dispatch) is not None
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert runner.maybe_apply(layer=layer, dispatch_output=dispatch) is None
+    assert len(launched) == 1
+    monkeypatch.setattr(dmg, "_is_current_device", lambda device: False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_current_stream_capturing",
+        lambda: pytest.fail("capture state belongs to another device"),
+    )
+    assert runner.maybe_apply(layer=layer, dispatch_output=dispatch) is None
+    assert len(launched) == 1
+
+
+def test_capture_guard_uses_activation_device(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    assert dmg._is_current_device(torch.device("cuda:1"))
+    assert not dmg._is_current_device(torch.device("cuda:0"))
 
 
 def test_batched_dispatch_guards_and_workspace(monkeypatch):
@@ -419,15 +517,14 @@ def test_batched_dispatch_guards_and_workspace(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     d4 = _dispatch(x=torch.zeros(4, H, dtype=torch.bfloat16))
     assert runner.maybe_apply(layer=layer, dispatch_output=d4) is None
-    assert not runner._batch_workspaces
+    assert not launched
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     assert runner.maybe_apply(layer=layer, dispatch_output=d4) is not None
     ws = launched[-1]["workspace"]
-    assert ws.act.shape == (5 * 10, I)
-    assert ws.counters.shape == (5 * H // dmg.DEFAULT_CONFIG.block_n2,)
+    assert ws.act.shape == (4 * 10, I)
+    assert ws.counters.shape == (4 * H // dmg.DEFAULT_CONFIG.block_n2,)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    assert runner.maybe_apply(layer=layer, dispatch_output=d4) is not None
-    assert launched[-1]["workspace"] is ws
+    assert runner.maybe_apply(layer=layer, dispatch_output=d4) is None
     wider = _dispatch(
         x=torch.zeros(5, H, dtype=torch.bfloat16),
         ids=torch.zeros(5, 12, dtype=torch.int64),
@@ -461,7 +558,7 @@ def test_batched_dispatch_guards_and_workspace(monkeypatch):
         assert runner.maybe_apply(layer=layer, dispatch_output=dispatch) is None
     monkeypatch.setattr(dmg, "batch_invariant_or_deterministic", lambda: True)
     assert runner.maybe_apply(layer=layer, dispatch_output=d4) is None
-    assert len(launched) == 3
+    assert len(launched) == 2
 
 
 def test_batched_dispatch_rejects_overlap_modes(monkeypatch):
@@ -567,7 +664,6 @@ def test_activation_width_mismatch_falls_back(monkeypatch):
         "an activation narrower than the layer hidden size must keep CUTLASS"
     )
     assert not called, "the refused call must not reach the kernels"
-    assert runner._workspace is None, "the refused call must not size the scratch"
     # Positive control: the matching width still takes the fast path.
     assert runner.maybe_apply(layer=layer, dispatch_output=_dispatch()) is not None
     assert called.get("yes") is True
@@ -604,7 +700,7 @@ def test_maybe_apply_refuses_a_1d_activation(monkeypatch):
     refused(_dispatch(x=torch.zeros(1, dtype=torch.bfloat16)), "1-D activation")
     # A batch of one token in three ranks is still not [1, H].
     refused(_dispatch(x=torch.zeros(1, 1, H, dtype=torch.bfloat16)), "3-D activation")
-    # A flat route row: _get_workspace reads topk_ids.shape[1].
+    # A flat route row has no route dimension.
     refused(
         _dispatch(ids=torch.zeros(10, dtype=torch.int64), wts=torch.ones(10)),
         "1-D topk_ids",
@@ -615,8 +711,15 @@ def test_maybe_apply_refuses_a_1d_activation(monkeypatch):
         _dispatch(ids=torch.zeros(1, 10, dtype=torch.int64), wts=torch.ones(1, 4)),
         "topk_weights narrower than topk_ids",
     )
+    refused(
+        _dispatch(ids=torch.zeros(0, 10, dtype=torch.int64), wts=torch.ones(0, 10)),
+        "topk rows do not match token count",
+    )
+    refused(
+        _dispatch(ids=torch.zeros(1, 0, dtype=torch.int64), wts=torch.ones(1, 0)),
+        "empty routes",
+    )
     assert not called, "a refused call must not reach the kernels"
-    assert runner._workspace is None, "a refused call must not size the scratch"
     # Positive control: the ordinary one-token call still takes the fast path.
     assert runner.maybe_apply(layer=layer, dispatch_output=_dispatch()) is not None
     assert called.get("yes") is True
@@ -651,32 +754,30 @@ def test_runner_workspace_and_plumbing(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     assert runner.maybe_apply(layer=layer, dispatch_output=disp) is None
-    assert runner._workspace is None, "capture must not allocate layer scratch"
+    assert not seen
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     ci = runner.maybe_apply(layer=layer, dispatch_output=disp)
     assert ci.hidden_states is sentry
-    ws_first = runner._workspace
+    ws_first = seen["workspace"]
     assert ws_first.act.shape == (10, I) and ws_first.counters.shape == (H // 16,)
     assert runner.maybe_apply(layer=layer, dispatch_output=disp) is not None
-    assert runner._workspace is ws_first, "scratch must be reused, not reallocated"
+    assert seen["workspace"] is not ws_first
     assert seen["cfg"] is dmg.DEFAULT_CONFIG
 
 
-def test_more_routes_than_the_scratch_fall_back(monkeypatch):
-    """The scratch is sized by the first call; a wider call must not overrun.
-
-    k1 writes act[r] and k2 reads it with r < topk_ids.shape[1]. A later call
-    with more routes than act has rows would write past the buffer into the
-    adjacent partials, so it goes to CUTLASS instead.
-    """
+def test_route_changes_resize_scratch(monkeypatch):
+    """Different route widths must not reuse undersized scratch."""
     runner = dmg.DraftMoeGemvRunner()
     sentry = torch.zeros(1, H, dtype=torch.bfloat16)
     seen = []
     monkeypatch.setattr(
         dmg,
         "draft_moe_gemv",
-        lambda **kw: seen.append(kw["topk_ids"].shape[1]) or sentry,
+        lambda **kw: (
+            seen.append((kw["topk_ids"].shape[1], kw["workspace"].act.shape[0]))
+            or sentry
+        ),
     )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     layer = SimpleNamespace(
@@ -697,18 +798,16 @@ def test_more_routes_than_the_scratch_fall_back(monkeypatch):
 
     d10 = _dispatch(ids=torch.zeros(1, 10, dtype=torch.int64))
     assert runner.maybe_apply(layer=layer, dispatch_output=d10) is not None
-    assert seen == [10]
+    assert seen == [(10, 10)]
 
     d12 = _dispatch(ids=torch.zeros(1, 12, dtype=torch.int64))
-    assert runner.maybe_apply(layer=layer, dispatch_output=d12) is None, (
-        "a call wider than the act scratch must fall back, not overrun it"
-    )
-    assert seen == [10], "the falling-back call must not reach the kernels"
+    assert runner.maybe_apply(layer=layer, dispatch_output=d12) is not None
+    assert seen == [(10, 10), (12, 12)]
 
     # Narrower calls still take the GEMV.
     d8 = _dispatch(ids=torch.zeros(1, 8, dtype=torch.int64))
     assert runner.maybe_apply(layer=layer, dispatch_output=d8) is not None
-    assert seen == [10, 8]
+    assert seen == [(10, 10), (12, 12), (8, 8)]
 
 
 def test_grad_requiring_input_falls_back(monkeypatch):
