@@ -1,8 +1,11 @@
+import importlib.util
 import os
 import subprocess
 import sys
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -207,17 +210,27 @@ class TestQSAFusedCountsCPU(unittest.TestCase):
         self.assertIn("skipped=1", result.stderr)
 
     def test_registered_cuda_recipe_selection_executes_all_cases(self):
-        from sglang.test.ci.ci_register import collect_tests
+        from sglang.test.ci.ci_register import HWBackend, collect_tests
 
         registrations = collect_tests([str(_CUDA_TEST)])
-        self.assertTrue(
-            any(
-                item.backend.name == "CUDA"
-                and item.effective_suite == "base-b-kernel-unit-test-1-gpu-small"
-                and item.disabled is None
-                for item in registrations
-            )
+        runner_path = _DIR.parents[3] / "run_suite.py"
+        spec = importlib.util.spec_from_file_location("_qsa_test_runner", runner_path)
+        runner = importlib.util.module_from_spec(spec)
+        ci_utils = types.ModuleType("sglang.test.ci.ci_utils")
+        ci_utils.run_unittest_files = lambda *args, **kwargs: None
+        with mock.patch.dict(sys.modules, {"sglang.test.ci.ci_utils": ci_utils}):
+            spec.loader.exec_module(runner)
+        runner.validate_all_suites(registrations)
+        selected, skipped = runner.filter_tests(
+            registrations, HWBackend.CUDA, ["base-b-test-1-gpu-small"]
         )
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0].filename, str(_CUDA_TEST))
+        self.assertEqual(skipped, [])
+        unrelated, _ = runner.filter_tests(
+            registrations, HWBackend.CUDA, ["base-a-test-1-gpu-small"]
+        )
+        self.assertEqual(unrelated, [])
         result = subprocess.run(
             [sys.executable, "-c", _RECIPE_SELECTION_RUNNER, str(_CUDA_TEST)],
             env=dict(os.environ, TRITON_INTERPRET="0"),
