@@ -215,12 +215,13 @@ requires an appropriate checkpoint or a separately validated conversion and
 has not been measured. The GEMV is limited to one-token MoE calls, so it
 does not necessarily affect a concurrent multi-token draft batch.
 
-`docs/experiments/draft-w4a4.env` and `draft-w4a16.env` are validated queue
-syntax templates, not approved jobs: they cover C1/C4 once and use separate
-scratch cache roots. Before any run, pin image digest, source, model and
-launcher; define repeated C1 and C3-C5 tests, correctness and quality gates;
-and establish runtime kernel attribution, including fallbacks. The current
-queue parser cannot express C3 or C5. Admit jobs only through the operator's
+`docs/experiments/draft-w4a4.env` and `draft-w4a16.env` are queue templates,
+not approved jobs: they request decode and a C1/C3-C5 concurrency sweep once,
+with separate scratch cache roots. The isolated queue branch
+`integration/gpuq-c3c5-20261121` at `fa7f83ec31` is needed for C3/C5; the
+live parser rejects them. Before any run, pin image digest, source, model and
+launcher; define repetitions, correctness and quality gates; and establish runtime kernel
+attribution, including fallbacks. Admit jobs only through the operator's
 exclusive GPU window and preserve the live service until then.
 
 ### 4.5 Speculative alternatives: evidence and gates
