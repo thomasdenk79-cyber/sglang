@@ -465,8 +465,22 @@ def torch_qsa_mqa_prefill_relative(
 ) -> torch.Tensor:
     """Reference for the request-relative layout: ``out[r, j]`` is row r's
     score for key ``row_starts[r] + j`` for ``j < row_ends[r] - row_starts[r]``,
-    and -inf elsewhere."""
+    and -inf elsewhere. ``width`` has the kernel helper's floor of one column."""
+    rows, keys = q.shape[0], k.shape[0]
+    width = max(int(width), 1)
+    # The absolute reference validates the operands (shape, head dimension,
+    # empty ranges), so an empty key set is checked exactly like a full one.
     full = torch_qsa_mqa_prefill(q, k, row_starts, row_ends, score_scale)
+    if not keys:
+        # No column to gather here: every width column is outside every row's
+        # window, matching the TileLang layout helper's shape and dtype. Gathering
+        # instead would index column 0 of a [rows, 0] score matrix. (The indexer
+        # short-circuits empty compressed keys, so this only guards direct callers
+        # of the reference.) Guard and its contract ported from Pennyroyal #162
+        # (jpezzulli/sglang-rtxpro6000, merged 2026-11-06, dfd469c3a7).
+        return torch.full(
+            (rows, width), -float("inf"), dtype=torch.float32, device=q.device
+        )
     columns = row_starts.to(q.device).long().reshape(-1, 1) + torch.arange(
         width, device=q.device
     )

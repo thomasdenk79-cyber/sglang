@@ -370,6 +370,45 @@ def test_relative_prefill_scores_equal_absolute(dtype, lengths, rows_per_block):
     assert torch.isneginf(reference[~window]).all()
 
 
+def test_relative_prefill_reference_handles_empty_key_set():
+    """The torch reference of the relative layout keeps the kernel helper's contract
+    on an empty key set — all -inf over the requested width, fp32 on the query device
+    — instead of gathering column 0 out of a [rows, 0] score matrix, and it validates
+    its operands exactly like the absolute reference does. Contract and guard ported
+    from Pennyroyal #162 (jpezzulli/sglang-rtxpro6000, merged 2026-11-06,
+    dfd469c3a7); upstream #45791 left the empty key set to crash in the reference."""
+    from sglang.srt.layers.attention.qsa.mqa import (
+        torch_qsa_mqa_prefill,
+        torch_qsa_mqa_prefill_relative,
+    )
+
+    q = torch.zeros(3, NUM_Q_HEADS, HEAD_DIM)
+    no_keys = torch.zeros(0, 1, HEAD_DIM)
+    starts = torch.zeros(3, dtype=torch.int32)
+    ends = torch.zeros(3, dtype=torch.int32)
+
+    actual = torch_qsa_mqa_prefill_relative(q, no_keys, starts, ends, 4)
+    assert actual.shape == (3, 4) and actual.dtype == torch.float32
+    assert torch.isneginf(actual).all()
+    # The width floor matches the kernel helper, and no rows keeps the ragged shape
+    # the callers size their output from.
+    assert torch_qsa_mqa_prefill_relative(q, no_keys, starts, ends, 0).shape == (3, 1)
+    empty_rows = torch_qsa_mqa_prefill_relative(q[:0], no_keys, starts[:0], ends[:0], 4)
+    assert empty_rows.shape == (0, 4) and empty_rows.dtype == torch.float32
+    # The absolute reference has no column to mask over here at all, which is
+    # precisely why the relative layout must not gather from it.
+    assert torch_qsa_mqa_prefill(q, no_keys, starts, ends).shape == (3, 0)
+
+    # An empty key set is no licence to skip the absolute reference's operand checks:
+    # a mismatched head dimension still fails, keys or no keys.
+    with pytest.raises(ValueError, match="head dimensions must match"):
+        torch_qsa_mqa_prefill_relative(
+            q, torch.zeros(0, 1, q.shape[-1] // 2), starts, ends, 4
+        )
+    with pytest.raises(ValueError, match="QSA MQA requires k"):
+        torch_qsa_mqa_prefill_relative(q, no_keys.repeat(1, 2, 1), starts, ends, 4)
+
+
 @pytest.mark.parametrize(
     "lengths, rows_per_block", [([700, 3000, 1500], 37), ([2600] * 8, 32)]
 )
