@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InsertResult,
     MatchPrefixParams,
 )
+from sglang.srt.mem_cache.buffer_mode.ownership_ledger import OwnershipLedger
 from sglang.srt.mem_cache.buffer_mode.stream import (
     BufferStreamPlan,
     StreamStats,
@@ -57,6 +58,7 @@ from sglang.srt.mem_cache.buffer_mode.stream import (
     stream_inflight,
 )
 from sglang.srt.mem_cache.capacity import owner_rows_ready
+from sglang.srt.mem_cache.scheduler_wait import observe_wait_since
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -384,6 +386,14 @@ class BufferModePipeline:
         self.ongoing_buffer_load_back: dict[int, _OngoingBufferLoadBack] = {}
         # Device-side ownership checks of in-flight load-backs, by ack id.
         self._ownership_checks: dict[int, _OwnershipCheck] = {}
+        # Deferred ownership fence: verdicts that were submitted but not yet
+        # read, and the load-back frames pinned by them. Only the deferred mode
+        # (SGLANG_OPT_HICACHE_DEFER_OWNERSHIP_VERIFY) puts anything here; the
+        # blocking mode decides inside try_finish_load_back and never parks.
+        self._ownership_ledger = OwnershipLedger(
+            max_pending=envs.SGLANG_OPT_HICACHE_OWNERSHIP_LEDGER_MAX.get()
+        )
+        self._parked_load_backs: dict[int, _OngoingBufferLoadBack] = {}
         # FIFO intents (one per pool of a node) awaiting a D2H slot, and the
         # pools in flight per node (admission to storage ack).
         self.pending_write_queue: deque[_UnifiedBackupIntent] = deque()
@@ -514,6 +524,10 @@ class BufferModePipeline:
             or self._oversize_splits
             or self.staged_prefetches
             or self.ongoing_buffer_load_back
+            # A parked load-back still owns its host bounce: the deferred
+            # ownership fence has to be drained before the pipeline is idle.
+            or self._parked_load_backs
+            or self._ownership_ledger.pending_count
             or self.pending_write_queue
             or self.inflight_backup_node_ids
             or self.ongoing_write_through
@@ -2369,13 +2383,112 @@ class BufferModePipeline:
             mismatch, copied, violation
         )
 
-    def _verify_ownership(self, load_back_id: int) -> None:
-        check = self._ownership_checks.pop(load_back_id, None)
+    def _verify_ownership(self, load_back_id: int) -> bool:
+        """Decide the ownership fence of one completed load-back.
+
+        Returns True when the verdict is known, False when it is still in
+        flight and the caller must park the load-back until the pump in
+        :meth:`drain_ownership_verdicts` closes it.
+
+        The blocking form (default) waits for the H2D of the verdict byte on
+        the *current* stream, so it drains everything already queued on the
+        compute stream plus a second host round-trip for ``item()``. The
+        deferred form (``SGLANG_OPT_HICACHE_DEFER_OWNERSHIP_VERIFY=1``) only
+        polls: ``query()`` is a cheap driver call and the read happens once the
+        copy has landed, which is when the host page is guaranteed resident.
+        The comparison itself is unchanged and still runs at submission time,
+        so the fence keeps its strength; only the *decision* moves off the
+        critical path. The load-back's buffers are freed at retirement, never
+        before the verdict, so nothing can be read or reused early.
+        """
+        check = self._ownership_checks.get(load_back_id)
         if check is None:
-            return
-        check.copied.synchronize()
+            return True
+        if not envs.SGLANG_OPT_HICACHE_DEFER_OWNERSHIP_VERIFY.get():
+            self._ownership_checks.pop(load_back_id, None)
+            started = time.perf_counter()
+            check.copied.synchronize()
+            if check.mismatch.item():
+                raise RuntimeError(check.violation)
+            observe_wait_since("ownership_verify", started)
+            return True
+        if not check.copied.query():
+            # Still in flight: hand the verdict to the ledger, which keeps the
+            # tensor and the event alive until the copy lands.
+            if not self._ownership_ledger.is_pending(load_back_id):
+                self._ownership_ledger.add(
+                    load_back_id,
+                    check.copied,
+                    check.mismatch,
+                    check.violation,
+                )
+            return False
+        self._ownership_checks.pop(load_back_id, None)
         if check.mismatch.item():
             raise RuntimeError(check.violation)
+        return True
+
+    def drain_ownership_verdicts(self) -> int:
+        """Close parked verdicts whose copy has landed; safe to call every step.
+
+        Non-blocking by construction: only ``query()`` and, for a landed copy,
+        one ``.item()`` read of a pinned byte. A load-back is retired -- its
+        host bounce freed and its prefetch finished -- in the same step the
+        verdict becomes readable, so the deferral costs at most one step of
+        latency and never a lost completion.
+        """
+        ledger = self._ownership_ledger
+        if ledger.pending_count == 0:
+            return 0
+        started = time.perf_counter()
+        closed, report = ledger.drain_ready()
+        retired = 0
+        for entry in closed:
+            if entry.verdict():
+                # The fence is the whole point: fail loudly, the tree is
+                # already consistent with the device rows at this point.
+                ledger.violations_total += 1
+                raise RuntimeError(entry.violation)
+            if self._retire_parked_load_back(entry.load_back_id):
+                retired += 1
+        if report.still_pending:
+            ledger.enforce_bound()
+        observe_wait_since("ownership_drain", started)
+        return retired
+
+    def _park_load_back(self, load_back_id: int, f: _OngoingBufferLoadBack) -> None:
+        """Keep an ack'd load-back whose ownership verdict has not landed.
+
+        The frame owns the host bounce, so parking it here is what keeps the
+        buffer pinned: it is freed only when the verdict closes.
+        """
+        self._parked_load_backs[load_back_id] = f
+
+    def _retire_parked_load_back(self, load_back_id: int) -> bool:
+        f = self._parked_load_backs.pop(load_back_id, None)
+        if f is None:
+            return False
+        self._finish_load_back_frame(load_back_id, f)
+        return True
+
+    def _finish_load_back_frame(
+        self, load_back_id: int, f: _OngoingBufferLoadBack
+    ) -> None:
+        """Release the buffers of a finished load-back and account for it."""
+        cache = self._cache
+        cc = cache.cache_controller
+        self._free_completed_load_back_buffers(f)
+        cc.prefetch_tokens_occupied -= f.occupied_tokens
+        logger.info(
+            "HiCache prefetch fill committed req=%s filled=%d occupied=%d locked=%d",
+            f.request.rid,
+            f.num_tokens,
+            cc.prefetch_tokens_occupied,
+            self.anchor_locked_tokens_,
+        )
+        cache._finish_storage_prefetch(
+            f.request, fulfilled_tokens=f.num_tokens, reason=None
+        )
 
     def _ensure_full_capacity(self, load_tokens: int) -> bool:
         # Evict-before-alloc (mirrors _load_back_transfers): the budget gate
@@ -2540,28 +2653,33 @@ class BufferModePipeline:
         """Fill ack: free the host bounce and return True when the ack id is
         a buffer-mode load-back. The span was published at admission; the
         ack never touches the tree (existence beliefs were fed from the
-        storage-fetched pages at staging commit)."""
+        storage-fetched pages at staging commit).
+
+        With the deferred ownership fence, a load-back whose verdict byte has
+        not landed yet is parked instead of freed here and retired by
+        :meth:`drain_ownership_verdicts`; True is still returned because the
+        ack itself is consumed either way.
+        """
         f = self.ongoing_buffer_load_back.pop(ack_id, None)
         if f is None:
             return False
-        self._verify_ownership(ack_id)
-        cache = self._cache
-        cc = cache.cache_controller
-
-        self._free_completed_load_back_buffers(f)
-
-        cc.prefetch_tokens_occupied -= f.occupied_tokens
-        logger.info(
-            "HiCache prefetch fill committed req=%s filled=%d occupied=%d locked=%d",
-            f.request.rid,
-            f.num_tokens,
-            cc.prefetch_tokens_occupied,
-            self.anchor_locked_tokens_,
-        )
-        cache._finish_storage_prefetch(
-            f.request, fulfilled_tokens=f.num_tokens, reason=None
-        )
+        if not self._verify_ownership(ack_id):
+            self._park_load_back(ack_id, f)
+            self._log_parked_load_back(ack_id)
+            return True
+        self._finish_load_back_frame(ack_id, f)
         return True
+
+    def _log_parked_load_back(self, load_back_id: int) -> None:
+        """One cheap trace per parked load-back (the counter is the signal)."""
+        self._parked_total = getattr(self, "_parked_total", 0) + 1
+        if self._parked_total % 64 == 1:
+            logger.debug(
+                "HiCache ownership verdict parked id=%d parked_total=%d ledger=%d",
+                load_back_id,
+                self._parked_total,
+                self._ownership_ledger.pending_count,
+            )
 
     def _free_completed_load_back_buffers(self, f: _OngoingBufferLoadBack) -> None:
         cc = self._cache.cache_controller

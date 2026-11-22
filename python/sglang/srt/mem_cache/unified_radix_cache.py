@@ -87,6 +87,7 @@ from sglang.srt.mem_cache.kv.plan import (
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.scheduler_wait import observe_wait_since
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     BackupKV,
@@ -449,9 +450,13 @@ class UnifiedRadixCache(BasePrefixCache):
         self.work_rounds.append([])
         # wait() returns when the receiver has posted its recv; waiting on anything
         # younger than the window would tie this rank's round to the next rank's.
+        started = time.perf_counter()
         while len(self.work_rounds) > self.pp_sync_window:
             for work in self.work_rounds.popleft():
                 work.wait()
+        # Only PP>1 can leave rounds outside the window; with one stage the deque
+        # never grows past the window, so the measurement is free and shows zero.
+        observe_wait_since("pp_detach_drain", started)
 
     def _all_reduce(self, data: torch.Tensor, tp_reduce_op: torch.distributed.ReduceOp):
         """
@@ -4457,7 +4462,12 @@ class UnifiedRadixCache(BasePrefixCache):
 
         if write_back:
             # Blocking: submit what is still queued, then wait for every ack.
+            # This is the one drain that is allowed to park the scheduler
+            # thread, and the only HiCache wait the operator can see without a
+            # profiler: write_back demote must not expose a host page before the
+            # D2H landed, so it waits for every ack it submitted.
             cc.start_writing()
+            started = time.perf_counter()
             while self.ongoing_write_through:
                 for ack in cc.ack_write_queue:
                     ack.finish_event.synchronize()
@@ -4467,6 +4477,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     self._log_write_ack_metrics(ack)
                 cc.ack_write_queue.clear()
                 assert len(self.ongoing_write_through) == 0
+            observe_wait_since("write_back_drain", started)
             return
 
         if finish_count is None:
@@ -4540,7 +4551,13 @@ class UnifiedRadixCache(BasePrefixCache):
             self.components[ComponentType.MAMBA].reap_parked_slots()
         while finish_count > 0:
             ack = cc.ack_load_queue.pop(0)
+            # ``finish_count`` came from a ready-count poll, so this event has
+            # normally landed already and the wait is free. A non-zero sample
+            # here means the poll and the queue disagree -- the measurement is
+            # the alarm, not the copy.
+            started = time.perf_counter()
             ack.finish_event.synchronize()
+            observe_wait_since("load_ack", started)
             for ack_id in ack.node_ids:
                 if (
                     self.buffer_pipeline is not None
@@ -4707,6 +4724,12 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.enable_storage:
             self._raise_if_storage_workers_died()
         self._bound_async_work()
+        # Deferred ownership fence: close any verdict whose copy has landed so
+        # the parked load-back releases its host bounce in the step it becomes
+        # readable. Non-blocking by construction, and no collective, so every
+        # rank can run it independently.
+        if self.buffer_pipeline is not None:
+            self.buffer_pipeline.drain_ownership_verdicts()
         # Backups queued outside process_batch_result: the chunked-prefill stash
         # in get_next_batch_to_run, abort_request, and the PD prefill release.
         self.flush_pending_backups()

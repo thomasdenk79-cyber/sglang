@@ -948,6 +948,13 @@ class Envs:
     # Write-back eviction demotes without a host wait for its copies: the streams that
     # next touch the freed pages or their host copies wait on them instead.
     SGLANG_OPT_HICACHE_WRITE_BACK_ORDERED_DEMOTE = EnvBool(False)
+    # Buffer-mode load-back ownership fence: hold the verification in a bounded
+    # ledger and read it once the comparison landed, instead of draining the
+    # compute stream on the scheduler thread at every load-back ack.
+    SGLANG_OPT_HICACHE_DEFER_OWNERSHIP_VERIFY = EnvBool(False)
+    # Upper bound of ownership checks held before the oldest are forced (the
+    # scheduler then waits, but only for that many copies).
+    SGLANG_OPT_HICACHE_OWNERSHIP_LEDGER_MAX = EnvInt(512)
     # Rank finished sub-agent sessions first for host eviction (needs parent_session_id
     # on requests and --hicache-write-policy write_back).
     SGLANG_OPT_HICACHE_SUBAGENT_HOST_EVICT_FIRST = EnvBool(False)

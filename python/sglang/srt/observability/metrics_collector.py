@@ -2674,6 +2674,36 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             buckets=bucket_backup_duration,
         )
 
+        # The operator question this answers is not "how long did a copy take"
+        # (that is hicache_backup_duration_seconds / load_back_duration_seconds)
+        # but "how long did the SCHEDULER THREAD sit still". A copy can be slow
+        # without the scheduler waiting, and a short copy can still be waited on
+        # in the wrong place; only this series separates the two.
+        bucket_scheduler_wait = [
+            0.0001,
+            0.0005,
+            0.001,
+            0.005,
+            0.01,
+            0.05,
+            0.1,
+            0.25,
+            0.5,
+            1.0,
+            5.0,
+            30.0,
+        ]
+        self.scheduler_hicache_wait_seconds = Histogram(
+            name="sglang:scheduler_hicache_wait_seconds",
+            documentation="Time the scheduler thread spent blocked in a HiCache "
+            "wait, by site (kind). A non-zero rate for kind=ownership_verify or "
+            "kind=load_ack means the scheduler is waiting on a host transfer it "
+            "should only poll; kind=write_back_drain is the one allowed blocking "
+            "drain. Zero-rate series with a rising count is healthy.",
+            labelnames=list(labels.keys()) + ["kind"],
+            buckets=bucket_scheduler_wait,
+        )
+
         self.backup_num_bytes = Counter(
             name="sglang:hicache_backup_bytes_total",
             documentation="Bytes backed up from GPU to local host DRAM (L2), "
@@ -2742,6 +2772,12 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
 
     def observe_backup_duration(self, duration_seconds: float) -> None:
         self.backup_duration_seconds.labels(**self.labels).observe(duration_seconds)
+
+    def observe_scheduler_hicache_wait(self, kind: str, seconds: float) -> None:
+        """Sink for :mod:`sglang.srt.mem_cache.scheduler_wait`."""
+        self.scheduler_hicache_wait_seconds.labels(**self.labels, kind=kind).observe(
+            max(0.0, seconds)
+        )
 
     def increment_dropped_tokens(self, num_tokens: int, reason: str, pool: str) -> None:
         self.hicache_dropped_tokens.labels(**self.labels, reason=reason, pool=pool).inc(

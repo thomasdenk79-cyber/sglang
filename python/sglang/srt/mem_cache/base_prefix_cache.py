@@ -509,6 +509,13 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
             RadixCacheMetricsCollector,
         )
         self.metrics_collector = radix_cache_cls(labels=labels)
+        # Route the scheduler-thread wait sites (see
+        # sglang:scheduler_hicache_wait_seconds) into this collector. One cache
+        # per scheduler process, so the single-slot sink cannot be stolen by a
+        # second owner.
+        from sglang.srt.mem_cache.scheduler_wait import register_reporter
+
+        register_reporter(self.metrics_collector.observe_scheduler_hicache_wait)
 
     def update_eviction_metrics(self, num_evicted: int, start_time: float):
         if self.metrics_collector is not None and num_evicted > 0:
