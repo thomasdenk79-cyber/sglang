@@ -963,11 +963,15 @@ class SchedulerBatchResultProcessor:
         cap_lens = result.cap_lens.tolist() if result.cap_lens is not None else None
         result.num_cap_tokens = sum(cap_lens) if cap_lens else 0
 
-        # Feed the adaptive controller now that accept_lens is on CPU,
+        # Feed the adaptive controller now that accept_lens are on CPU,
         # instead of doing a synchronous GPU→CPU copy in the worker hot path.
         # BaseSpecWorker provides a no-op default for non-adaptive workers.
+        # The producing forward's step count rides on the result: under
+        # overlap this feedback is one forward behind the live configuration.
         self.model_worker.on_verify_complete_cpu(
-            result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
+            result.num_correct_drafts_per_req_cpu,
+            batch_size=len(batch.reqs),
+            producing_steps=getattr(result, "producing_num_steps", None),
         )
 
         # Advance the grammar FSM over this batch's committed tokens (idempotent):

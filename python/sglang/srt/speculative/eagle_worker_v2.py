@@ -2004,11 +2004,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
     def on_verify_complete_cpu(
-        self, num_correct_drafts_per_req: list[int], batch_size: int = 0
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int = 0,
+        producing_steps: int | None = None,
     ) -> None:
         if self.adaptive_controller is not None:
             self.adaptive_controller.on_verify_complete(
-                num_correct_drafts_per_req, batch_size=batch_size
+                num_correct_drafts_per_req,
+                batch_size=batch_size,
+                producing_steps=producing_steps,
             )
 
     def activate_step_by_batch(self, batch_size: int) -> None:
@@ -2227,7 +2232,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING: the compact top-k branch, when
         # every request allows it, in the post-verify graphs and the eager verify
         max_top_k = compact_verify_max_top_k(batch)
-        return run_eagle_verify(
+        result = run_eagle_verify(
             batch,
             speculative_runtime_hooks=self._speculative_runtime_hooks,
             pp_proxy_tensors=pp_proxy_tensors,
@@ -2247,3 +2252,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
             simulated_acc_len_rng=self._simulated_acc_len_rng,
             sparse_bonus_argmax=max_top_k is not None,
         )
+        # Attribute the acceptance to THIS forward's step count while it is
+        # still the live one. The scheduler consumes the counts later, after
+        # the adaptive controller may have applied a different state.
+        # Plain int read of a Python attribute: no GPU->CPU sync.
+        result.producing_num_steps = self.speculative_num_steps
+        return result

@@ -116,6 +116,11 @@ class GenerationBatchResult:
     # Padded row width in flattened speculative output. Existing algorithms
     # default to speculative_num_draft_tokens; linear UNO emits F + 1 columns.
     speculative_output_stride: Optional[int] = None
+    # ``speculative_num_steps`` of the forward that produced this result. The
+    # overlap scheduler hands adaptive acceptance feedback to the worker one
+    # forward late, so the producing step rides on the result (a plain int
+    # captured at launch) instead of being re-read from the live worker.
+    producing_num_steps: Optional[int] = None
     # Valid output tokens that are not accepted draft proposals. Existing
     # algorithms have one bonus token; UNO also emits its clean root.
     num_non_draft_tokens_per_req: int = 1

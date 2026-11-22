@@ -174,24 +174,65 @@ class AdaptiveStepSlot:
 
         # Initialize EMA at current steps - 1 (neutral starting point)
         self.ema_accept_len = float(self.current_steps - 1)
+        # Acceptance history per *producing* step count. Feedback has to be
+        # booked against the forward that drafted, not against the live slot:
+        # under the overlap scheduler the counts delivered now belong to the
+        # previous forward, whose step count may already be gone. Without this
+        # record the last drafting window is dropped when the slot moved to
+        # nospec, and a nospec window (which can only report zeros) lands in
+        # the drafting EMA.
+        # Ported idea: https://github.com/jpezzulli/sglang-rtxpro6000/pull/55
+        # (CLOSED, never merged -> handled as an idea, not as a patch).
+        self._ema_by_producing_step: dict[int, float] = {}
         self._batch_count = 0
 
-    def update(self, num_correct_drafts_per_req: list[int]) -> bool:
+    def ema_for_step(self, steps: int) -> float | None:
+        """Measured acceptance EMA for *steps*, or None if never observed."""
+        return self._ema_by_producing_step.get(steps)
+
+    def update(
+        self,
+        num_correct_drafts_per_req: list[int],
+        producing_steps: int | None = None,
+    ) -> bool:
         """Update EMA with observed accept lengths. Returns True if params changed.
 
         Args:
             num_correct_drafts_per_req: Per-request accepted draft token counts from last verify.
+            producing_steps: ``speculative_num_steps`` of the forward that
+                produced *num_correct_drafts_per_req*. Callers that carry a
+                result over from an earlier forward (overlap) must pass it;
+                without it the live step is assumed, which mis-books every
+                transition. A zero-step (nospec) forward drafts nothing, so its
+                all-zero counts carry no draft acceptance and stay out of the
+                EMA; round counting still happens, because that is what the
+                nospec probe-out runs on.
         """
         if not num_correct_drafts_per_req:
             return False
 
-        if self.current_steps > 0:
+        steps = self.current_steps if producing_steps is None else int(producing_steps)
+        if steps > 0:
             batch_avg = sum(num_correct_drafts_per_req) / len(
                 num_correct_drafts_per_req
             )
-            self.ema_accept_len = (
-                1 - self.ema_alpha
-            ) * self.ema_accept_len + self.ema_alpha * batch_avg
+            if steps == self.current_steps:
+                self.ema_accept_len = (
+                    1 - self.ema_alpha
+                ) * self.ema_accept_len + self.ema_alpha * batch_avg
+                self._ema_by_producing_step[steps] = self.ema_accept_len
+            else:
+                # Foreign sample: it measures another step, so it must not
+                # move the live decision. Record it against its own step;
+                # the probe-out branch picks it up when that step goes live.
+                # An unmeasured step starts from the same neutral point the
+                # constructor uses (steps - 1), never from the live EMA --
+                # seeding from the live EMA would smuggle the other step's
+                # acceptance into this step's history.
+                previous = self._ema_by_producing_step.get(steps, float(steps - 1))
+                self._ema_by_producing_step[steps] = (
+                    1 - self.ema_alpha
+                ) * previous + self.ema_alpha * batch_avg
 
         self._batch_count += 1
         if self._batch_count <= self.warmup_batches:
@@ -212,7 +253,14 @@ class AdaptiveStepSlot:
         if old_steps == 0:
             current_idx = min(current_idx + 1, len(self.candidate_steps) - 1)
             target = self.candidate_steps[current_idx]
-            if target > 0 and self.ema_accept_len < 0:
+            measured = self.ema_for_step(target)
+            if target > 0 and measured is not None:
+                # That step has been measured by its own forward -- typically
+                # the drafting round still in flight when the slot dropped to
+                # nospec. Judge it by that measurement, not by the value the
+                # nospec interval left behind.
+                self.ema_accept_len = measured
+            elif target > 0 and self.ema_accept_len < 0:
                 # A slot initialized at steps=0 has no draft acceptance history;
                 # start the first positive-step probe from that step's neutral EMA.
                 self.ema_accept_len = float(target - 1)
@@ -306,14 +354,20 @@ class AdaptiveSpeculativeParams:
         return self._route(batch_size).current_steps
 
     def on_verify_complete(
-        self, num_correct_drafts_per_req: list[int], batch_size: int
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int,
+        producing_steps: int | None = None,
     ) -> int | None:
         """Feed verify results to the matching BS slot's EMA.
+
+        *producing_steps* names the ``speculative_num_steps`` of the forward
+        that produced the counts; see ``AdaptiveStepSlot.update``.
 
         Returns the new step if a switch is warranted, else ``None``.
         """
         params = self._route(batch_size)
-        if params.update(num_correct_drafts_per_req):
+        if params.update(num_correct_drafts_per_req, producing_steps=producing_steps):
             return params.current_steps
         return None
 

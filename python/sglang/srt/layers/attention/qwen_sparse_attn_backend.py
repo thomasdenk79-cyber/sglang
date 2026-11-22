@@ -746,14 +746,28 @@ class QwenSparseAttnBackend(AttentionBackend):
         else:
             sequence_lengths = forward_batch.seq_lens.to(torch.int32)
             batch_size = sequence_lengths.numel()
-            if forward_batch.seq_lens_cpu is not None:
-                max_length = int(forward_batch.seq_lens_cpu[:batch_size].max())
+            # #43: the draft wrapper prepares the verify-invariant window once;
+            # only the width moves with the step, so this is a view of one gather.
+            plan = getattr(forward_batch, "qsa_draft_step_plan", None)
+            if (
+                plan is not None
+                and plan.pool is self.req_to_token
+                and plan.batch_size == batch_size
+            ):
+                max_length = plan.max_length + int(
+                    getattr(forward_batch, "qsa_draft_step_offset", 0) or 0
+                )
+                row_req_pool_indices = forward_batch.req_pool_indices[:batch_size]
+                token_slot_table = plan.wide_table[:, :max_length]
             else:
-                max_length = int(sequence_lengths.max())
-            row_req_pool_indices = forward_batch.req_pool_indices[:batch_size]
-            token_slot_table = self.req_to_token[
-                row_req_pool_indices.long(), :max_length
-            ].to(torch.int32)
+                if forward_batch.seq_lens_cpu is not None:
+                    max_length = int(forward_batch.seq_lens_cpu[:batch_size].max())
+                else:
+                    max_length = int(sequence_lengths.max())
+                row_req_pool_indices = forward_batch.req_pool_indices[:batch_size]
+                token_slot_table = self.req_to_token[
+                    row_req_pool_indices.long(), :max_length
+                ].to(torch.int32)
             positions = forward_batch.positions
             num_position_tokens = (
                 positions.shape[-1] if positions.ndim == 2 else positions.numel()
@@ -2354,6 +2368,29 @@ def _require_plain_qsa_kv(pool, path: str) -> None:
         )
 
 
+class _DraftStepPlan(msgspec.Struct, frozen=True):
+    """Verify-invariant part of the per-step QSA draft metadata.
+
+    Ported idea:
+    https://github.com/jpezzulli/sglang-rtxpro6000/pull/43 (CLOSED, so treated as
+    an idea rather than a patch). ``_metadata_from_forward_batch`` derives the
+    host-bound max of the sequence lengths and the ``req_to_token`` window from the
+    *verify* batch; the only thing that moves per draft step is the window, and it
+    moves by exactly ``step + 1``. Preparing these once per verify turns
+    ``speculative_num_steps - 1`` host reductions plus pool gathers into one -- and
+    in the ``seq_lens_cpu is None`` shape each of those reductions was a
+    device->host synchronisation.
+
+    ``max_length`` is the verify-batch max *before* the step offset; the step that
+    consumes the plan adds its own offset, so every step still gets its own window.
+    """
+
+    pool: object  # the req_to_token the window was gathered from
+    batch_size: int
+    max_length: int
+    wide_table: torch.Tensor  # int32, (batch_size, max_length + n_steps)
+
+
 class QwenSparseMultiStepDraftBackend:
     """Per-step QSA metadata for consecutive Qwen4-Exp MTP draft decoding."""
 
@@ -2406,8 +2443,14 @@ class QwenSparseMultiStepDraftBackend:
             .reshape(steps, -1)[step]
         )
 
-    def _make_step_forward_batch(self, forward_batch, step: int, num_padding: int = 0):
+    def _make_step_forward_batch(
+        self, forward_batch, step: int, num_padding: int = 0, plan=None
+    ):
         step_forward_batch = copy(forward_batch)
+        # The plan is only for the plain eager draft steps the wrapper builds
+        # itself (no capture padding); everything else keeps per-step derivation.
+        step_forward_batch.qsa_draft_step_plan = plan
+        step_forward_batch.qsa_draft_step_offset = step + 1
         step_forward_batch.forward_mode = ForwardMode.DECODE
         step_forward_batch.seq_lens = (forward_batch.seq_lens + step + 1).to(
             torch.int32
@@ -2440,10 +2483,51 @@ class QwenSparseMultiStepDraftBackend:
         for backend in self.attn_backends:
             backend.set_mtp_shared_sparse_indices(state)
 
+    def _draft_step_plan(self, forward_batch):
+        """Prepare what every draft step shares, once per verify (#43).
+
+        Returns ``None`` -- i.e. keeps today's per-step derivation -- whenever the
+        shape is not the plain decode-window case the wrapper itself creates: no
+        steps, an idle/zero-row batch, padded capture rows, or step backends that
+        do not read the same ``req_to_token``.
+        """
+        backends = self.attn_backends
+        if not backends:
+            return None
+        if forward_batch.forward_mode.is_idle() or forward_batch.seq_lens.numel() == 0:
+            return None
+        if getattr(forward_batch, "num_padding", 0):
+            # Padding rewrites the tail rows of the step lengths, so the host max
+            # is no longer a property of the verify batch alone.
+            return None
+        first = backends[0]
+        pool = first.req_to_token
+        if any(backend.req_to_token is not pool for backend in backends):
+            return None
+
+        batch_size = int(forward_batch.seq_lens.numel())
+        if forward_batch.seq_lens_cpu is not None:
+            max_length = int(forward_batch.seq_lens_cpu[:batch_size].max())
+        else:
+            # One read for the whole wave instead of one per step: on the GPU this
+            # is the only device->host sync the draft steps need.
+            max_length = int(forward_batch.seq_lens.max())
+        if max_length <= 0:
+            return None
+        rows = forward_batch.req_pool_indices[:batch_size]
+        return _DraftStepPlan(
+            pool=pool,
+            batch_size=batch_size,
+            max_length=max_length,
+            # Widest window any step asks for: the last step adds len(backends).
+            wide_table=pool[rows.long(), : max_length + len(backends)].to(torch.int32),
+        )
+
     def init_forward_metadata(self, forward_batch):
+        plan = self._draft_step_plan(forward_batch)
         for step, backend in enumerate(self.attn_backends):
             backend.init_forward_metadata(
-                self._make_step_forward_batch(forward_batch, step)
+                self._make_step_forward_batch(forward_batch, step, plan=plan)
             )
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):

@@ -60,7 +60,10 @@ class AdaptiveSpecPolicy(Protocol):
     def get_steps_for_batch(self, batch_size: int) -> int: ...
 
     def on_verify_complete(
-        self, num_correct_drafts_per_req: list[int], batch_size: int
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int,
+        producing_steps: int | None = None,
     ) -> int | None: ...
 
     def cuda_graph_bs_for_step(self, step: int) -> list[int] | None: ...
@@ -125,11 +128,28 @@ class AdaptiveController:
             self._activate(target)
 
     def on_verify_complete(
-        self, num_correct_drafts_per_req: list[int], batch_size: int
+        self,
+        num_correct_drafts_per_req: list[int],
+        batch_size: int,
+        producing_steps: int | None = None,
     ) -> None:
-        """Feed verify results; switch runtime state if the policy requests it."""
-        new_step = self.params.on_verify_complete(
-            num_correct_drafts_per_req, batch_size
+        """Feed verify results; switch runtime state if the policy requests it.
+
+        *producing_steps* is the ``speculative_num_steps`` of the forward that
+        produced ``num_correct_drafts_per_req``. Under the overlap scheduler
+        those counts arrive one forward late, so the live
+        ``worker.speculative_num_steps`` may already describe the *next*
+        configuration; trusting it would credit a nospec round (all-zero
+        counts) to a drafting EMA and drop the drafting forward's observation.
+        """
+        new_step = (
+            self.params.on_verify_complete(num_correct_drafts_per_req, batch_size)
+            if producing_steps is None
+            # Only pass attribution when it is known: policies written against
+            # the pre-attribution signature keep working.
+            else self.params.on_verify_complete(
+                num_correct_drafts_per_req, batch_size, producing_steps=producing_steps
+            )
         )
         if new_step is not None:
             self._activate(new_step)
