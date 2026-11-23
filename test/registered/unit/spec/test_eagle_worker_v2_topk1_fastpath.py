@@ -227,7 +227,7 @@ class TestEagleDraftStepFold(CustomTestCase):
             ),
         )
 
-        def postprocess(logits, positions, draft_tokens, column):
+        def postprocess(logits, positions, draft_tokens, column, chain_probs=None):
             positions.add_(1)
             return torch.ones(bs, 1), torch.zeros(bs, 1, dtype=torch.long)
 

@@ -119,6 +119,10 @@ class AdaptiveController:
         # Start on the initial step.
         self._activate(self.worker.speculative_num_steps)
 
+    def observe_confidence(self, confidences: list[float], batch_size: int) -> None:
+        """Draft confidence for the chain that is about to be drafted."""
+        self.params.observe_confidence(confidences, batch_size)
+
     def activate_step_by_batch(self, batch_size: int) -> None:
         target = self.params.get_steps_for_batch(batch_size)
         if target != self.worker.speculative_num_steps:

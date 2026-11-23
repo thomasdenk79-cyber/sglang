@@ -2110,6 +2110,16 @@ class Envs:
     # The default syncs only the startup memory probes: ranks compute every per-step
     # decision alike. If TP ranks still diverge or hang, set "all" and report a repro.
     SGLANG_SPEC_TP_SYNC = EnvStr(_k31_gb_best("all,-dflash-accept-greedy", "init"))
+    # C1: adaptive speculative step choice driven by the draft's own top-1
+    # probability instead of (only) the historical acceptance EMA.
+    #   "ema"        -- shipped behaviour, no confidence machinery at all
+    #   "confidence" -- confidence-gated policy (see adaptive_confidence.py)
+    # Any value other than "ema" turns on the draft confidence side channel.
+    SGLANG_ADAPTIVE_POLICY = EnvStr("ema")
+    # Dump one line per decode step -- (steps, bs, chain top-1 probs, accepted
+    # drafts) -- to this path.  Also turns the confidence side channel on.
+    # Offline-analysis only; never set in production.
+    SGLANG_ADAPTIVE_TRACE = EnvStr("")
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
