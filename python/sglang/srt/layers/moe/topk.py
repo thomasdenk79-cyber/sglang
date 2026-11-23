@@ -1291,13 +1291,29 @@ def fused_topk(
                 moe_fused_gate as _jit_moe_fused_gate,
             )
 
-            topk_weights, topk_ids = _jit_moe_fused_gate(
-                gating_output,
-                None,
-                topk,
-                scoring_func="softmax",
-                renormalize=renormalize,
-            )
+            # Packed-key softmax router (kernels/ops/moe/moe_router_softmax_fast.py,
+            # ported from aiueo52/sglang-rtxpro6000): the Triton router's weights
+            # and ids bit for bit on bf16 logits, one int32 warp max per pick.
+            # CUDA-only and default off (SGLANG_ROUTER_FAST_TOPK); every failed
+            # guard in covered() keeps the Triton router unchanged.
+            _rfast = None
+            if _is_cuda and envs.SGLANG_ROUTER_FAST_TOPK.get():
+                from sglang.kernels.ops.moe import moe_router_softmax_fast as _rfast
+
+                if not _rfast.covered(gating_output, None, topk):
+                    _rfast = None
+            if _rfast is not None:
+                topk_weights, topk_ids = _rfast.route_softmax_fast(
+                    gating_output, None, topk, renormalize=renormalize
+                )
+            else:
+                topk_weights, topk_ids = _jit_moe_fused_gate(
+                    gating_output,
+                    None,
+                    topk,
+                    scoring_func="softmax",
+                    renormalize=renormalize,
+                )
         else:
             topk_softmax(
                 topk_weights,
