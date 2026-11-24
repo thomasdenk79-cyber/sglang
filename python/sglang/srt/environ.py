@@ -341,6 +341,12 @@ class Envs:
     SGLANG_QSA_PAGED_PREFILL = EnvBool(False)
     # Exact "1" opts into key-split MQA prefill; all other values keep legacy.
     SGLANG_QSA_MQA_KSPLIT = EnvStr("0")
+    # NVFP4 QSA KV: dtype of the scratch the dequantizing gathers write. bf16
+    # (default) keeps the true values. fp8 stores value / (6 * global_scale),
+    # which always fits E4M3 (E2M1_MAX * block_scale / 6 <= 448), halves the
+    # scratch, and lets SGLANG_OPT_TRITON_DECODE_ATTN run its split-K decode on
+    # it; consumers fold the descale back like an FP8 pool's k/v scale.
+    SGLANG_QSA_NVFP4_SCRATCH = EnvStr("bf16")
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_WEIGHT_READAHEAD = EnvBool(False)
     SGLANG_WEIGHT_READAHEAD_THREADS = EnvInt(8)
