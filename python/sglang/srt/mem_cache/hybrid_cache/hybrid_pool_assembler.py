@@ -105,6 +105,20 @@ def build_kv_host_pool(
     mtp_draft_device_pools: tuple[Any, ...] = (),
     pool_label: str = "kv",
 ):
+    from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+        QSANVFP4KVCacheMethod,
+    )
+
+    for pool in (kv_pool, *mtp_draft_device_pools):
+        pool = getattr(pool, "full_kv_pool", pool)
+        if isinstance(getattr(pool, "quant_method", None), QSANVFP4KVCacheMethod):
+            # The host mirror sizes rows from the logical head_dim and has no
+            # copy of the token-linear block scales; a host copy would drop or
+            # truncate the packed NVFP4 pages (cf. a22a95b12b).
+            raise ValueError(
+                f"{pool_label}: HiCache does not support QSA NVFP4 KV; use "
+                "--kv-cache-dtype fp8_e4m3 with --enable-hierarchical-cache."
+            )
     kv_host_pool_cls = (
         MLATokenToKVPoolHost if use_mla else get_mha_host_pool_cls(kv_pool)
     )
