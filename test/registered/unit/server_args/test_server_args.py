@@ -2446,6 +2446,61 @@ class TestTwoBatchOverlapBackend(CustomTestCase):
         args._check_two_batch_overlap()
 
 
+class TestQSANVFP4KVCompatibility(CustomTestCase):
+    """Port of the QSA NVFP4 KV server-args contract (7ca3bcb15e)."""
+
+    def _args(self, **overrides):
+        kwargs = dict(
+            model_path="dummy",
+            kv_cache_dtype="nvfp4",
+            attention_backend="flashinfer",
+        )
+        kwargs.update(overrides)
+        return ServerArgs(**kwargs)
+
+    def _check(self, args, qsa=True):
+        with patch.object(
+            ServerArgs, "_is_qwen_qsa_model", return_value=qsa
+        ), patch.object(server_args_module, "is_cuda", return_value=True), patch.object(
+            server_args_module, "is_sm120_supported", return_value=True
+        ), patch.object(
+            server_args_module, "is_sm100_supported", return_value=False
+        ), patch.object(
+            ServerArgs, "use_mla_backend", return_value=False
+        ):
+            args._handle_kv4_compatibility()
+
+    def test_qsa_nvfp4_keeps_flashinfer_backend(self):
+        args = self._args()
+        self._check(args)
+        self.assertEqual(args.attention_backend, "flashinfer")
+
+    def test_non_qsa_nvfp4_still_rejects_flashinfer(self):
+        with self.assertRaisesRegex(AssertionError, "KV4 MHA expects"):
+            self._check(self._args(), qsa=False)
+
+    def test_qsa_rejects_fp4_mx_block16(self):
+        with self.assertRaisesRegex(ValueError, "not supported for Qwen QSA"):
+            self._check(self._args(kv_cache_dtype="fp4_mx_block16"))
+
+    def test_qsa_fp8_kv_is_untouched(self):
+        # The FP4 check returns before any QSA logic for FP8 KV.
+        with patch.object(ServerArgs, "_is_qwen_qsa_model") as is_qsa:
+            self._args(kv_cache_dtype="fp8_e4m3")._handle_kv4_compatibility()
+        is_qsa.assert_not_called()
+
+    def test_qsa_nvfp4_fails_closed_for_scale_dropping_paths(self):
+        for overrides, flag in (
+            ({"enable_lmcache": True}, "enable-lmcache"),
+            ({"disaggregation_mode": "decode"}, "disaggregation-mode"),
+            ({"attn_cp_size": 2, "tp_size": 2}, "attn-cp-size"),
+            ({"enable_hierarchical_cache": True}, "enable-hierarchical-cache"),
+        ):
+            with self.subTest(flag=flag):
+                with self.assertRaisesRegex(ValueError, flag):
+                    self._check(self._args(**overrides))
+
+
 class TestDcpKvEventContract(CustomTestCase):
     """DCP widens the radix-tree page to page_size * dcp_size, which the
     advertised KV-event block size must reflect."""
