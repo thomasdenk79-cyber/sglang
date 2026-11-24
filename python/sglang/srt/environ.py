@@ -334,6 +334,12 @@ class Envs:
     # req_to_token instead of gathering every request's full K/V (~2 GiB at 1M
     # tokens); bitwise identical output.
     SGLANG_QSA_PAGED_PREFILL = EnvBool(False)
+    # NVFP4 QSA KV: dtype of the scratch the dequantizing gathers write. bf16
+    # (default) keeps the true values. fp8 stores value / (6 * global_scale),
+    # which always fits E4M3 (E2M1_MAX * block_scale / 6 <= 448), halves the
+    # scratch, and lets SGLANG_OPT_TRITON_DECODE_ATTN run its split-K decode on
+    # it; consumers fold the descale back like an FP8 pool's k/v scale.
+    SGLANG_QSA_NVFP4_SCRATCH = EnvStr("bf16")
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)
