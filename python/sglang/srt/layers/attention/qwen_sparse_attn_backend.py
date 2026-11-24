@@ -33,6 +33,10 @@ from sglang.srt.layers.attention.qsa.decode_attn import (
     qsa_decode_attention_supported,
 )
 from sglang.srt.layers.attention.qsa.kernel import qsa_sparse_attention
+from sglang.srt.layers.attention.qsa.nvfp4_kv import (
+    pack_qsa_prefill_kv_nvfp4,
+    qwen_sparse_kv_extraction_compact_nvfp4_triton,
+)
 from sglang.srt.layers.attention.qsa.metadata import (
     QSAIndexerMetadata,
     build_group_ring_slots,
@@ -46,6 +50,9 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     qwen_sparse_valid_counts_triton,
     sparse_gqa_fwd_interface_triton,
     sparse_gqa_fwd_interface_triton_ck,
+)
+from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    QSANVFP4KVCacheMethod,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.utils.common import print_warning_once
@@ -1581,6 +1588,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             return self._pad_extend_output(output, num_output_rows)
         if not q.is_cuda:
+            _require_plain_qsa_kv(self.token_to_kv_pool, "CPU attention")
             metadata = self._resolve_metadata(forward_batch)
             slots = self._logical_to_physical(topk_indices, metadata)
             pool = self.token_to_kv_pool
@@ -1618,9 +1626,43 @@ class QwenSparseAttnBackend(AttentionBackend):
         # The validated chunk-prefill kernel consumes tightly packed full-context
         # K/V. Current-chunk K/V has already been committed to the cache above.
         pool = self.token_to_kv_pool
+        req_to_token = self.req_to_token_pool.req_to_token
+        nvfp4 = _qsa_nvfp4_view(pool, layer)
+        if nvfp4 is not None:
+            # NVFP4 rows are dequantized into a packed full-context K/V; the
+            # in-place SGLANG_QSA_PAGED_PREFILL kernel reads plain rows only.
+            k_raw, v_raw, k_sf, v_sf, k_g, v_g = nvfp4
+            sequence_lens_tensor = torch.tensor(
+                sequence_lens, dtype=torch.int32, device=q.device
+            )
+            cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
+            packed_k, packed_v = pack_qsa_prefill_kv_nvfp4(
+                k=k_raw,
+                v=v_raw,
+                k_sf=k_sf,
+                v_sf=v_sf,
+                k_g=k_g,
+                v_g=v_g,
+                req_to_token=req_to_token,
+                req_indices=forward_batch.req_pool_indices,
+                seq_lens=sequence_lens_tensor,
+                cu_k=cu_seqlens_k,
+                total_k=sum(sequence_lens),
+                output_dtype=q.dtype,
+            )
+            output = sparse_gqa_fwd_interface_triton_ck(
+                q.contiguous(),
+                packed_k,
+                packed_v,
+                topk_indices,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                sequence_lens_tensor,
+                layer.scaling,
+            )
+            return self._pad_extend_output(output, num_output_rows)
         k_buffer = pool.get_key_buffer(layer.layer_id)
         v_buffer = pool.get_value_buffer(layer.layer_id)
-        req_to_token = self.req_to_token_pool.req_to_token
         if self._qsa_paged_prefill and k_buffer.dim() == 3 and v_buffer.dim() == 3:
             # SGLANG_QSA_PAGED_PREFILL: the kernel resolves each request's
             # logical top-k positions through its req_to_token row and reads
@@ -1728,6 +1770,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         metadata,
         topk_indices: torch.Tensor,
         trtllm_decode,
+        nvfp4=None,
     ) -> torch.Tensor:
         """Selected KV packs into page-aligned row strides so a static
         arange block table can drive the trtllm-gen paged decode kernel;
@@ -1752,32 +1795,52 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch, pages_per_row, page, device
         )
         capacity_rows = self._cuda_graph_max_tokens if metadata.is_cuda_graph else batch
+        num_kv_heads = k_buffer.shape[1]
+        # NVFP4 rows are dequantized into the query dtype: block scale x global
+        # scale can exceed the FP8 range.
+        head_dim = k_buffer.shape[2] * 2 if nvfp4 is not None else k_buffer.shape[2]
+        packed_dtype = q.dtype if nvfp4 is not None else k_buffer.dtype
         packed_k, packed_v = self._get_fa2_scratch(
             max(capacity_rows, batch) * stride,
-            k_buffer.shape[1],
-            k_buffer.shape[2],
-            k_buffer.dtype,
+            num_kv_heads,
+            head_dim,
+            packed_dtype,
             k_buffer.device,
         )
-        qwen_sparse_kv_extraction_compact_triton(
-            k_buffer,
-            v_buffer,
-            self.req_to_token_pool.req_to_token,
-            (
-                metadata.row_req_pool_indices
-                if metadata.row_req_pool_indices is not None
-                else forward_batch.req_pool_indices
-            ),
-            topk_indices,
-            sequence_lens,
-            cu_strided,
-            packed_k,
-            packed_v,
-            batch,
-            topk,
+        row_requests = (
+            metadata.row_req_pool_indices
+            if metadata.row_req_pool_indices is not None
+            else forward_batch.req_pool_indices
         )
-        num_kv_heads = k_buffer.shape[1]
-        head_dim = k_buffer.shape[2]
+        if nvfp4 is not None:
+            qwen_sparse_kv_extraction_compact_nvfp4_triton(
+                k_buffer,
+                v_buffer,
+                *nvfp4,
+                self.req_to_token_pool.req_to_token,
+                row_requests,
+                topk_indices,
+                sequence_lens,
+                cu_strided,
+                packed_k,
+                packed_v,
+                batch,
+                topk,
+            )
+        else:
+            qwen_sparse_kv_extraction_compact_triton(
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                row_requests,
+                topk_indices,
+                sequence_lens,
+                cu_strided,
+                packed_k,
+                packed_v,
+                batch,
+                topk,
+            )
         kc = (
             packed_k[: batch * stride]
             .view(-1, page, num_kv_heads, head_dim)
@@ -1876,9 +1939,21 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices: torch.Tensor,
     ) -> torch.Tensor:
         pool = self.token_to_kv_pool
-        k_buffer = pool.get_key_buffer(layer.layer_id)
-        v_buffer = pool.get_value_buffer(layer.layer_id)
+        nvfp4 = _qsa_nvfp4_view(pool, layer)
+        if nvfp4 is not None:
+            k_buffer, v_buffer = nvfp4[0], nvfp4[1]
+            nvfp4_scales = nvfp4[2:]
+            # Logical (dequantized) geometry of the packed-FP4 rows.
+            kv_heads, kv_head_dim = k_buffer.shape[1], k_buffer.shape[2] * 2
+            scratch_dtype = q.dtype
+        else:
+            k_buffer = pool.get_key_buffer(layer.layer_id)
+            v_buffer = pool.get_value_buffer(layer.layer_id)
+            nvfp4_scales = None
+            kv_heads, kv_head_dim = k_buffer.shape[1], k_buffer.shape[2]
+            scratch_dtype = k_buffer.dtype
         if not q.is_cuda:
+            _require_plain_qsa_kv(pool, "CPU attention")
             metadata = self._resolve_metadata(forward_batch)
             slots = self._logical_to_physical(topk_indices, metadata)
             output = qsa_sparse_attention(q, k_buffer, v_buffer, slots, layer.scaling)
@@ -1886,7 +1961,9 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         metadata = self._resolve_metadata(forward_batch)
         topk_indices = topk_indices.to(torch.int32).contiguous()
-        if self._triton_decode_attn:
+        # The split-K Triton decode reads plain FP8/BF16 rows only; NVFP4 falls
+        # through to the dequantizing TRT-LLM / FA2 paths below.
+        if self._triton_decode_attn and nvfp4_scales is None:
             if qsa_decode_attention_supported(
                 q=q, k_buffer=k_buffer, v_buffer=v_buffer, topk_indices=topk_indices
             ):
@@ -1914,6 +1991,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 metadata,
                 topk_indices,
                 trtllm_decode,
+                nvfp4=nvfp4_scales,
             )
 
         flash_attn_varlen_func = _resolve_flash_attn_varlen_func()
@@ -1944,28 +2022,45 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         packed_k, packed_v = self._get_fa2_scratch(
             scratch_capacity,
-            k_buffer.shape[1],
-            k_buffer.shape[2],
-            k_buffer.dtype,
+            kv_heads,
+            kv_head_dim,
+            scratch_dtype,
             k_buffer.device,
         )
-        qwen_sparse_kv_extraction_compact_triton(
-            k_buffer,
-            v_buffer,
-            self.req_to_token_pool.req_to_token,
-            (
-                metadata.row_req_pool_indices
-                if metadata.row_req_pool_indices is not None
-                else forward_batch.req_pool_indices
-            ),
-            topk_indices,
-            sequence_lens,
-            cu_seqlens_k,
-            packed_k,
-            packed_v,
-            batch,
-            topk,
+        row_requests = (
+            metadata.row_req_pool_indices
+            if metadata.row_req_pool_indices is not None
+            else forward_batch.req_pool_indices
         )
+        if nvfp4_scales is not None:
+            qwen_sparse_kv_extraction_compact_nvfp4_triton(
+                k_buffer,
+                v_buffer,
+                *nvfp4_scales,
+                self.req_to_token_pool.req_to_token,
+                row_requests,
+                topk_indices,
+                sequence_lens,
+                cu_seqlens_k,
+                packed_k,
+                packed_v,
+                batch,
+                topk,
+            )
+        else:
+            qwen_sparse_kv_extraction_compact_triton(
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                row_requests,
+                topk_indices,
+                sequence_lens,
+                cu_seqlens_k,
+                packed_k,
+                packed_v,
+                batch,
+                topk,
+            )
         output = flash_attn_varlen_func(
             q=q,
             k=packed_k,
@@ -1978,6 +2073,42 @@ class QwenSparseAttnBackend(AttentionBackend):
             causal=True,
         )
         return output.reshape(q.shape[0], -1)
+
+
+def _qsa_nvfp4_quant_method(pool):
+    getter = getattr(pool, "get_kv_cache_quant_method", None)
+    quant_method = getter() if callable(getter) else None
+    return quant_method if isinstance(quant_method, QSANVFP4KVCacheMethod) else None
+
+
+def _qsa_nvfp4_view(pool, layer):
+    """Raw NVFP4 view ``(k, v, k_sf, v_sf, k_global, v_global)`` of ``layer``'s
+    KV, or None for a plain FP8/BF16 pool.
+
+    Looked up per call: frozen-KV MTP swaps the backend's pool. The global scales
+    are device slices (indexed by model layer id), so CUDA graph capture reads
+    them in place instead of baking host floats into the graph."""
+    quant_method = _qsa_nvfp4_quant_method(pool)
+    if quant_method is None:
+        return None
+    k, v, k_sf, v_sf = pool.get_raw_kv_buffer(layer.layer_id)
+    lid = layer.layer_id
+    return (
+        k,
+        v,
+        k_sf,
+        v_sf,
+        quant_method.k_scales_gpu[lid : lid + 1],
+        quant_method.v_scales_gpu[lid : lid + 1],
+    )
+
+
+def _require_plain_qsa_kv(pool, path: str) -> None:
+    if _qsa_nvfp4_quant_method(pool) is not None:
+        raise NotImplementedError(
+            f"QSA {path} does not support NVFP4 KV; use --kv-cache-dtype "
+            "fp8_e4m3 for it."
+        )
 
 
 class QwenSparseMultiStepDraftBackend:
