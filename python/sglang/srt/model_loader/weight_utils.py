@@ -714,6 +714,34 @@ def download_safetensors_index_file_from_hf(
 # Passing both of these to the weight loader functionality breaks.
 # So, we use the index_file to
 # look up which safetensors files should be used.
+def filter_safetensors_files_by_weight_name(
+    hf_weights_files: List[str],
+    hf_folder: str,
+    index_file: str,
+    name_filter: Callable[[str], bool],
+) -> List[str]:
+    """Keep the shards holding at least one weight ``name_filter`` accepts.
+
+    Files the index does not mention are kept, and without an index nothing
+    is dropped, so the result is always a superset of the needed shards.
+    """
+    index_file_name = os.path.join(hf_folder, index_file)
+    if not os.path.isfile(index_file_name):
+        return hf_weights_files
+    with open(index_file_name) as f:
+        weight_map = json.load(f)["weight_map"]
+    indexed: set = set()
+    needed: set = set()
+    for weight_name, shard in weight_map.items():
+        path = os.path.join(hf_folder, shard)
+        indexed.add(path)
+        if name_filter(weight_name):
+            needed.add(path)
+    return [
+        f for f in hf_weights_files if f in needed or f not in indexed
+    ]
+
+
 def filter_duplicate_safetensors_files(
     hf_weights_files: List[str], hf_folder: str, index_file: str
 ) -> List[str]:

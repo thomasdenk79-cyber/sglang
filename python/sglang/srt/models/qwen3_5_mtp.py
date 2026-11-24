@@ -270,6 +270,11 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             input_ids, hidden_states, self.lm_head, forward_batch
         )
 
+    @staticmethod
+    def checkpoint_weight_name_filter(name: str) -> bool:
+        """Mirrors the "mtp" skip in load_weights (shard-filter hint)."""
+        return "mtp" in name
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ):

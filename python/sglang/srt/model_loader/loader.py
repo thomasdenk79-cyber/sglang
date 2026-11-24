@@ -27,6 +27,7 @@ from contextlib import contextmanager, suppress
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Generator,
     Iterable,
@@ -110,6 +111,7 @@ from sglang.srt.model_loader.weight_utils import (
     download_weights_from_hf,
     fastsafetensors_weights_iterator,
     filter_duplicate_safetensors_files,
+    filter_safetensors_files_by_weight_name,
     filter_files_not_needed_for_inference,
     get_gguf_extra_tensor_names,
     get_quant_config,
@@ -357,6 +359,9 @@ class DefaultModelLoader(BaseModelLoader):
         model_config: Optional[ModelConfig] = None
         """The model configuration (for checking architecture, etc)."""
 
+        weight_name_filter: Optional[Callable[[str], bool]] = None
+        """Checkpoint names the model consumes (SGLANG_STARTUP_WEIGHT_SHARD_FILTER)."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -365,6 +370,9 @@ class DefaultModelLoader(BaseModelLoader):
                 prefix="",
                 fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", True),
                 model_config=model_config,
+                weight_name_filter=getattr(
+                    model, "checkpoint_weight_name_filter", None
+                ),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -558,6 +566,9 @@ class DefaultModelLoader(BaseModelLoader):
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
                 )
+            hf_weights_files = self._maybe_filter_shards_by_name(
+                source, hf_folder, hf_weights_files, use_safetensors
+            )
         else:
             hf_folder = resolved_source.hf_folder
             hf_weights_files = list(resolved_source.weight_files)
@@ -662,6 +673,32 @@ class DefaultModelLoader(BaseModelLoader):
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 
+    @staticmethod
+    def _maybe_filter_shards_by_name(
+        source: "DefaultModelLoader.Source",
+        hf_folder: str,
+        weight_files: List[str],
+        use_safetensors: bool,
+    ) -> List[str]:
+        if (
+            not envs.SGLANG_STARTUP_WEIGHT_SHARD_FILTER.get()
+            or not use_safetensors
+            or source.weight_name_filter is None
+        ):
+            return weight_files
+        kept = filter_safetensors_files_by_weight_name(
+            list(weight_files),
+            hf_folder,
+            SAFE_WEIGHTS_INDEX_NAME,
+            source.weight_name_filter,
+        )
+        logger.info(
+            "SGLANG_STARTUP_WEIGHT_SHARD_FILTER: reading %d of %d shards",
+            len(kept),
+            len(weight_files),
+        )
+        return kept
+
     @classmethod
     def _filter_mtp_weights(
         cls, weights_iterator, prefix: str, draft_model_idx: int
@@ -725,6 +762,9 @@ class DefaultModelLoader(BaseModelLoader):
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
                 )
+            weight_files = self._maybe_filter_shards_by_name(
+                source, hf_folder, weight_files, use_safetensors
+            )
             resolved_sources.append(
                 DefaultModelLoader.ResolvedSource(
                     source=source,

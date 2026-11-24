@@ -1010,6 +1010,10 @@ class Envs:
     # dummy forwards in replay mode (no profiling). Shapes the cache does not
     # cover fall back to the default tactic until the next tuning run.
     SGLANG_STARTUP_AUTOTUNE_REPLAY = EnvBool(False)
+    # Startup: read only the safetensors shards that hold weights the model's
+    # checkpoint_weight_name_filter accepts (e.g. an MTP draft needs 3 of 206
+    # shards). Requires model.safetensors.index.json; off reads every shard.
+    SGLANG_STARTUP_WEIGHT_SHARD_FILTER = EnvBool(False)
     # Also autotune one EXTEND-shaped dummy at max_prefill_tokens during
     # warmup. Opt-in: the extra forward needs transient activation headroom
     # that small-VRAM or tightly-packed configs may not have.
