@@ -487,6 +487,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         self._draft_ctx_vocab = None
         ctxv_rows = int(os.environ.get("SGLANG_RND_DRAFT_CTX_VOCAB", "0"))
+        lru_mode = os.environ.get("SGLANG_DONOR_DRAFT_LRU", "0") == "1"
+        if lru_mode and (ctxv_rows != 256 or not _MTP_LMHEAD_NVFP4):
+            raise ValueError("donor LRU requires the donor's 256-row FP8 tail and packed draft head")
         if ctxv_rows < 0:
             raise ValueError("SGLANG_RND_DRAFT_CTX_VOCAB must be nonnegative")
         if ctxv_rows and (
@@ -544,7 +547,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     # Gather the hot rows and keep them FP8 in the same layout so the
                     # draft head runs through the target's Fp8LinearMethod (W8A16 GEMV).
                     weight_scale = target_lm_head.weight_scale.reshape(-1).float()
-                    if ctxv_rows:
+                    if lru_mode:
+                        from sglang.srt.speculative.draft_lru_vocab import DonorLRUVocab
+
+                        self._draft_ctx_vocab = DonorLRUVocab(
+                            head, weight_scale, self.hot_token_id,
+                            self.target_worker.model_runner.model_config.model_path,
+                            metrics=os.environ.get("SGLANG_DONOR_DRAFT_LRU_METRICS", "0") == "1",
+                        )
+                    elif ctxv_rows:
                         from sglang.srt.speculative.draft_context_vocab import (
                             DraftContextVocab,
                         )
@@ -594,7 +605,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         self.hot_token_id.numel()
                     )
             if _MTP_LMHEAD_NVFP4 and self.hot_token_id is not None:
-                self._install_nvfp4_draft_head()
+                if not lru_mode:
+                    self._install_nvfp4_draft_head()
                 if self._draft_ctx_vocab is not None:
                     # Pack only the immutable hot prefix. The FIFO keeps the
                     # target FP8 bytes/scales, even if NVFP4 packing fell back.
@@ -604,10 +616,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     self.draft_runner.model.logits_processor.vocab_size = (
                         self.hot_token_id.numel()
                     )
-                    logger.info(
-                        "Draft mixed lm_head: %d static rows + %d FP8 FIFO rows",
-                        len(self._draft_ctx_vocab.hot_ids), ctxv_rows,
-                    )
+                    if not lru_mode:
+                        logger.info(
+                            "Draft mixed lm_head: %d static rows + %d FP8 FIFO rows",
+                            len(self._draft_ctx_vocab.hot_ids), ctxv_rows,
+                        )
             self._install_recur_head(target_lm_head)
             # Stage B runs *after* the draft head has been sliced, deliberately: the
             # draft slice is taken from the target's FP8 head, exactly as in production,
@@ -678,6 +691,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 ids = ctxv.attach_head(recurrent_head, ids)
             processor = RecurrentHeadLogitsProcessor(model.logits_processor, recurrent_head)
         except Exception as exc:
+            if os.environ.get("SGLANG_DONOR_DRAFT_LRU", "0") == "1":
+                raise RuntimeError("could not install donor recurrent LRU head") from exc
             logger.warning(
                 "FLASH_NEXT_RECUR_HEAD (SGLANG_RND_MTP_RECUR_HEAD)=%s unavailable: %s; keeping the original MTP head and token map",
                 path, exc,
@@ -689,7 +704,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         logger.info(
             "MTP recurrent head: %d rows in %s%s for DECODE only; first/extend head unchanged",
             ids.numel(), "NVFP4" if _MTP_LMHEAD_NVFP4 else "FP8",
-            " + shared FP8 FIFO" if ctxv is not None else "",
+            (
+                " + FP8 tail, fully replaceable LRU"
+                if os.environ.get("SGLANG_DONOR_DRAFT_LRU", "0") == "1"
+                else " + shared FP8 FIFO" if ctxv is not None else ""
+            ),
         )
 
     def _install_nvfp4_draft_head(self):
