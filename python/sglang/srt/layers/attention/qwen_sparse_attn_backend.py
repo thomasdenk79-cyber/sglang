@@ -488,6 +488,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._nvfp4_sparse_tables: Dict[Tuple[int, int], Tuple[torch.Tensor, ...]] = {}
         if nvfp4_pool:
             self._log_nvfp4_kv_plan()
+        # SGLANG_QSA_NVFP4_DECODE=cake: FlashInfer Cake decode on the pool in place.
+        self._nvfp4_cake = envs.SGLANG_QSA_NVFP4_DECODE.get().strip().lower() == "cake"
+        self._cake_scales: Dict[int, Tuple[float, float]] = {}
+        self._cake_buffers: Optional[Tuple[torch.Tensor, ...]] = None
         self._graph_extend_lens = None
         self._graph_extend_lens_pin = None
 
@@ -2114,6 +2118,88 @@ class QwenSparseAttnBackend(AttentionBackend):
         output = output * v_d
         return output.reshape(q.shape[0], -1)
 
+    def _forward_nvfp4_cake_decode(
+        self,
+        q,
+        layer,
+        forward_batch,
+        metadata,
+        topk_indices,
+        k_buffer,
+        v_buffer,
+        nvfp4_scales,
+    ):
+        """FlashInfer Cake decode over the NVFP4 pool in place (decode, MTP
+        verify and draft rows alike: one query token per row). None = not
+        expressible; the caller falls back to the gather paths."""
+        from sglang.srt.layers.attention.qsa import cake_decode
+
+        def skip(reason):
+            print_warning_once(f"SGLANG_QSA_NVFP4_DECODE=cake skipped: {reason}")
+            return None
+
+        if cake_decode.load_cake() is None:
+            return skip(f"package not loadable ({cake_decode.load_error()})")
+        reason = cake_decode.unsupported_reason(q, k_buffer, layer.scaling)
+        if reason is not None:
+            return skip(reason)
+        rows, topk = topk_indices.shape
+        if rows == 0:
+            return None
+        capturing = torch.cuda.is_current_stream_capturing()
+        lid = layer.layer_id
+        scales = self._cake_scales.get(lid)
+        if scales is None:
+            if capturing:
+                return skip(f"layer {lid} global scales not read before capture")
+            # Load-time constants; read once eagerly, then baked into launches.
+            k_g, v_g = nvfp4_scales[2], nvfp4_scales[3]
+            scales = (float(k_g.item()), float(v_g.item()))
+            self._cake_scales[lid] = scales
+        kv_heads, q_heads = k_buffer.shape[1], q.shape[1]
+        capacity = max(self._cuda_graph_max_tokens, rows)
+        bufs = self._cake_buffers
+        if bufs is None or bufs[0].shape[0] < capacity or bufs[0].shape[1] < topk + 1:
+            if capturing:
+                raise RuntimeError("QSA Cake decode buffers not allocated before capture")
+            ws = torch.zeros(
+                cake_decode.workspace_bytes(capacity, q_heads, kv_heads, topk),
+                dtype=torch.uint8,
+                device=q.device,
+            )
+            sel = torch.empty(capacity, topk + 1, dtype=torch.int32, device=q.device)
+            gate = torch.full(
+                (capacity, q_heads, q.shape[2]),
+                cake_decode.GATE_OPEN,
+                dtype=torch.bfloat16,
+                device=q.device,
+            )
+            bufs = self._cake_buffers = (sel, gate, ws)
+        sel_buf, gate, ws = bufs
+        row_req = (
+            metadata.row_req_pool_indices
+            if metadata.row_req_pool_indices is not None
+            else forward_batch.req_pool_indices
+        )[:rows].to(torch.int32)
+        selection = cake_decode.prepare_selection(
+            topk_indices, metadata.sequence_lengths, sel_buf[:, : topk + 1]
+        )
+        output = cake_decode.cake_nvfp4_decode(
+            q.contiguous(),
+            k_buffer,
+            v_buffer,
+            nvfp4_scales[0],
+            nvfp4_scales[1],
+            scales[0],
+            scales[1],
+            self.req_to_token_pool.req_to_token,
+            row_req.contiguous(),
+            selection,
+            gate,
+            workspace=ws,
+        )
+        return output.reshape(rows, -1)
+
     def _forward_triton_decode(
         self,
         *,
@@ -2231,6 +2317,13 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "SGLANG_OPT_TRITON_DECODE_ATTN: unsupported QSA attention shape, "
                 "falling back to the packed path"
             )
+        if nvfp4_scales is not None and self._nvfp4_cake:
+            output = self._forward_nvfp4_cake_decode(
+                q, layer, forward_batch, metadata, topk_indices,
+                k_buffer, v_buffer, nvfp4_scales,
+            )
+            if output is not None:
+                return output
         if nvfp4_scales is not None and self._nvfp4_sparse_decode_cuda:
             output = self._forward_nvfp4_sparse_decode(
                 q,

@@ -159,6 +159,31 @@ class TestQSACakeNVFP4Decode(unittest.TestCase):
         err = (out.float() - ref).abs().max().item()
         self.assertLessEqual(err, 2**-6 * max(ref.abs().max().item(), 1.0))
 
+    def test_backend_method(self):
+        """The backend's flag-gated entry on a stand-in backend object."""
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+            QwenSparseAttnBackend,
+        )
+
+        q, row_req, seq_lens, idx = self.make_batch(2, 2048)
+        fake = SimpleNamespace(
+            _cake_scales={},
+            _cake_buffers=None,
+            _cuda_graph_max_tokens=8,
+            req_to_token_pool=SimpleNamespace(req_to_token=self.req_to_token),
+        )
+        metadata = SimpleNamespace(row_req_pool_indices=row_req.long(), sequence_lengths=seq_lens)
+        g = lambda s: torch.tensor([s], device="cuda")
+        out = QwenSparseAttnBackend._forward_nvfp4_cake_decode(
+            fake, q, SimpleNamespace(layer_id=0, scaling=1 / 16), None, metadata, idx,
+            self.k_raw, self.v_raw, (self.k_sf, self.v_sf, g(self.k_g), g(self.v_g)),
+        )
+        ref = reference(q, self.k, self.v, self.req_to_token, row_req, idx, seq_lens)
+        err = (out.view_as(ref).float() - ref).abs().max().item()
+        self.assertLessEqual(err, 2**-6 * max(ref.abs().max().item(), 1.0))
+
 
 if __name__ == "__main__":
     unittest.main()

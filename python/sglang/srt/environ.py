@@ -340,6 +340,11 @@ class Envs:
     # scratch, and lets SGLANG_OPT_TRITON_DECODE_ATTN run its split-K decode on
     # it; consumers fold the descale back like an FP8 pool's k/v scale.
     SGLANG_QSA_NVFP4_SCRATCH = EnvStr("bf16")
+    # NVFP4 QSA decode kernel. "" (default) keeps the gather paths; "cake" runs
+    # FlashInfer v0.7.4's Cake SM120 kernel on the pool in place (no scratch).
+    # Needs SGLANG_QSA_CAKE_PATH (scripts/cake_qsa/build_cake_qsa_sm120.py);
+    # unsupported shapes and load failures fall back with a warning.
+    SGLANG_QSA_NVFP4_DECODE = EnvStr("")
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)
