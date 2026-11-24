@@ -63,7 +63,7 @@ CMD=("${PYTHON:-python3}" -P -B "$REPO/server.py" serve \
   --load-format safetensors \
   --served-model-name flash-next \
   --host 127.0.0.1 --port "$PORT" --tp 1 \
-  --dtype bfloat16 --quantization modelopt_fp4 --kv-cache-dtype fp8_e4m3 \
+  --dtype bfloat16 --quantization modelopt_fp4 --kv-cache-dtype "${LAB_KV_DTYPE:-fp8_e4m3}" ${LAB_DRAFT_KV_DTYPE:+--speculative-draft-kv-cache-dtype "$LAB_DRAFT_KV_DTYPE"} \
   --mem-fraction-static "$MEM_FRACTION" \
   --context-length "$CONTEXT_LENGTH" \
   --page-size 64 --max-running-requests 4 --sleep-on-idle \
