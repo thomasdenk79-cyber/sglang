@@ -116,6 +116,8 @@ from sglang.srt.model_loader.weight_utils import (
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
     fastsafetensors_weights_iterator,
+    filter_duplicate_safetensors_files,
+    filter_safetensors_files_by_weight_name,
     filter_files_not_needed_for_inference,
     get_gguf_extra_tensor_names,
     get_quant_config,
@@ -517,6 +519,9 @@ class DefaultModelLoader(BaseModelLoader):
         mtp_weight_name_filter: Optional[Callable[[str], bool]] = None
         """Opt-in predicate for names after the loader's MTP remap and prefix."""
 
+        weight_name_filter: Optional[Callable[[str], bool]] = None
+        """Checkpoint names the model consumes (SGLANG_STARTUP_WEIGHT_SHARD_FILTER)."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -527,6 +532,9 @@ class DefaultModelLoader(BaseModelLoader):
                 model_config=model_config,
                 mtp_weight_name_filter=getattr(
                     model, "accepts_mtp_checkpoint_weight", None
+                ),
+                weight_name_filter=getattr(
+                    model, "checkpoint_weight_name_filter", None
                 ),
             )
 
@@ -757,6 +765,9 @@ class DefaultModelLoader(BaseModelLoader):
         use_safetensors = resolved_source.use_safetensors
         if read_stats is not None and resolved_source.keys_by_file is not None:
             read_stats.used_index_plan = True
+        hf_weights_files = self._maybe_filter_shards_by_name(
+            source, hf_folder, hf_weights_files, use_safetensors
+        )
 
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
@@ -870,6 +881,32 @@ class DefaultModelLoader(BaseModelLoader):
             self.counter_before_loading_weights = time.perf_counter()
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
+
+    @staticmethod
+    def _maybe_filter_shards_by_name(
+        source: "DefaultModelLoader.Source",
+        hf_folder: str,
+        weight_files: List[str],
+        use_safetensors: bool,
+    ) -> List[str]:
+        if (
+            not envs.SGLANG_STARTUP_WEIGHT_SHARD_FILTER.get()
+            or not use_safetensors
+            or source.weight_name_filter is None
+        ):
+            return weight_files
+        kept = filter_safetensors_files_by_weight_name(
+            list(weight_files),
+            hf_folder,
+            SAFE_WEIGHTS_INDEX_NAME,
+            source.weight_name_filter,
+        )
+        logger.info(
+            "SGLANG_STARTUP_WEIGHT_SHARD_FILTER: reading %d of %d shards",
+            len(kept),
+            len(weight_files),
+        )
+        return kept
 
     @classmethod
     def _mtp_weight_name(
@@ -1002,7 +1039,21 @@ class DefaultModelLoader(BaseModelLoader):
             )
         )
 
-        return tuple(self._resolve_source(source) for source in sources)
+        resolved_sources = tuple(self._resolve_source(source) for source in sources)
+        return tuple(
+            dataclasses.replace(
+                source,
+                weight_files=tuple(
+                    self._maybe_filter_shards_by_name(
+                        source.source,
+                        source.hf_folder,
+                        list(source.weight_files),
+                        source.use_safetensors,
+                    )
+                ),
+            )
+            for source in resolved_sources
+        )
 
     @staticmethod
     def start_checkpoint_prefetch(
