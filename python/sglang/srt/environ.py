@@ -1014,6 +1014,9 @@ class Envs:
     # checkpoint_weight_name_filter accepts (e.g. an MTP draft needs 3 of 206
     # shards). Requires model.safetensors.index.json; off reads every shard.
     SGLANG_STARTUP_WEIGHT_SHARD_FILTER = EnvBool(False)
+    # Startup: persist the Qwen4-Exp MTP fc_embed_table (SGLANG_MTP_EMBED_TABLE)
+    # under SGLANG_CACHE_DIR and reuse it when every input tensor matches.
+    SGLANG_STARTUP_MTP_EMBED_TABLE_CACHE = EnvBool(False)
     # Also autotune one EXTEND-shaped dummy at max_prefill_tokens during
     # warmup. Opt-in: the extra forward needs transient activation headroom
     # that small-VRAM or tightly-packed configs may not have.

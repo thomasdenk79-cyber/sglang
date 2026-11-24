@@ -55,6 +55,42 @@ _EMBED_TABLE_RESERVE_GB = float(
 )
 
 
+def _embed_table_cache_path(
+    weights: Iterable[torch.Tensor], rows: int, hidden: int, dtype: torch.dtype
+) -> Optional[str]:
+    """SGLANG_STARTUP_MTP_EMBED_TABLE_CACHE: on-disk path for a built table.
+
+    Keyed by the bytes of every input tensor plus the kernel route and the
+    software/GPU stack, so any change rebuilds. The post-load sample check
+    still proves table == live path before the table is used.
+    """
+    if not envs.SGLANG_STARTUP_MTP_EMBED_TABLE_CACHE.get():
+        return None
+    import hashlib
+
+    h = hashlib.blake2b(digest_size=16)
+    for part in (
+        str(rows),
+        str(hidden),
+        str(dtype),
+        "gemv" if _MTP_FC_GEMV else "mm",
+        torch.__version__,
+        str(torch.version.cuda),
+        torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
+    ):
+        h.update(part.encode())
+    for w in weights:
+        h.update(str(tuple(w.shape)).encode())
+        flat = w.detach().contiguous().view(-1).view(torch.uint8)
+        # Chunked so the host copy stays small next to pinned PLE memory.
+        for lo in range(0, flat.numel(), 64 << 20):
+            h.update(flat[lo : lo + (64 << 20)].cpu().numpy().tobytes())
+    cache_dir = os.path.join(
+        os.path.expanduser(envs.SGLANG_CACHE_DIR.get()), "mtp_embed_table"
+    )
+    return os.path.join(cache_dir, f"fc_embed_table.{h.hexdigest()}.pt")
+
+
 def _draft_vocab_weights_are_shared() -> bool:
     """Whether this draft will be handed the target's embedding / lm_head.
 
@@ -391,6 +427,21 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 )
                 return
 
+        cache_path = _embed_table_cache_path(
+            (
+                weight[:rows],
+                self.pre_fc_norm_embedding.weight,
+                self.fc_embedding.weight,
+            ),
+            rows,
+            hidden,
+            dtype,
+        )
+        if cache_path is not None and self._load_cached_fc_embed_table(
+            cache_path, embed_tokens, rows, hidden, dtype, device
+        ):
+            return
+
         start_time = time.perf_counter()
         try:
             table = torch.empty((rows, hidden), dtype=dtype, device=device)
@@ -429,6 +480,14 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 torch.cuda.empty_cache()
             return
         self.fc_embed_table = table
+        if cache_path is not None:
+            try:
+                os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                tmp = f"{cache_path}.{os.getpid()}.tmp"
+                torch.save(table.cpu(), tmp)
+                os.replace(tmp, cache_path)
+            except OSError as e:
+                logger.warning("MTP embed table: cache write failed: %s", e)
         logger.info(
             "MTP embed table: %d x %d %s (%.2f GB) built in %.1fs via %s; "
             "sampled rows bit-exact %s, max|diff| %s; %.2f GB device memory free",
@@ -446,6 +505,39 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 else float("nan")
             ),
         )
+
+    @torch.no_grad()
+    def _load_cached_fc_embed_table(
+        self, cache_path, embed_tokens, rows, hidden, dtype, device
+    ) -> bool:
+        if not os.path.isfile(cache_path):
+            return False
+        start_time = time.perf_counter()
+        try:
+            table = torch.load(cache_path, map_location=device, weights_only=True)
+        except Exception as e:  # corrupt or partial file: rebuild
+            logger.warning("MTP embed table: cache read failed (%s); rebuilding", e)
+            return False
+        if tuple(table.shape) != (rows, hidden) or table.dtype != dtype:
+            del table
+            return False
+        checked, exact, _ = self._check_fc_embed_table(table, embed_tokens)
+        if checked and exact != checked:
+            logger.warning("MTP embed table: cached table fails the check; rebuilding")
+            del table
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            return False
+        self.fc_embed_table = table
+        logger.info(
+            "MTP embed table: loaded from cache in %.1fs (%s); sampled rows "
+            "bit-exact %d/%d",
+            time.perf_counter() - start_time,
+            os.path.basename(cache_path),
+            exact,
+            checked,
+        )
+        return True
 
     @torch.no_grad()
     def _check_fc_embed_table(
