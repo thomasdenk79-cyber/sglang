@@ -244,6 +244,26 @@ def _drop_diverged_autotune_cache(
     cache_path.unlink(missing_ok=True)
 
 
+def should_replay_autotune_cache(
+    *,
+    reuse_cache: bool,
+    loaded: object,
+    sync_group: Optional[torch.distributed.ProcessGroup],
+) -> bool:
+    """Skip profiling when a valid tactic cache was loaded (opt-in).
+
+    ``loaded`` is ``load_configs``'s result: ``False`` when the file's metadata
+    does not match this environment. Single-rank only: ranks must agree on
+    whether they profile, and tuning is what keeps their tactics in sync.
+    """
+    return (
+        envs.SGLANG_STARTUP_AUTOTUNE_REPLAY.get()
+        and reuse_cache
+        and loaded is True
+        and sync_group is None
+    )
+
+
 @contextlib.contextmanager
 def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool):
     # The gate below decides on the same inputs load_configs does.
@@ -268,6 +288,29 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
             autotune_cache,
         )
 
+    replay = False
+    reuse_cache = envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
+    if (
+        envs.SGLANG_STARTUP_AUTOTUNE_REPLAY.get()
+        and reuse_cache
+        and sync_group is None
+        and autotune_cache.is_file()
+    ):
+        from flashinfer.autotuner import AutoTuner
+
+        # Probe only: autotune(cache=...) below clears and reloads the file.
+        loaded = AutoTuner.get().load_configs(str(autotune_cache))
+        replay = should_replay_autotune_cache(
+            reuse_cache=reuse_cache, loaded=loaded, sync_group=sync_group
+        )
+    if replay:
+        log_info_on_rank0(
+            logger,
+            "FlashInfer autotune: replaying cached tactics without profiling "
+            "(SGLANG_STARTUP_AUTOTUNE_REPLAY=1); uncovered shapes use the "
+            "default tactic.",
+        )
+
     # Run warmup on the non-default stream to avoid NCCL 2.29+ cudaMemcpyBatchAsync
     # calls on default stream (unsupported by CUDA) when --enable-symm-mem is used.
     mr.forward_stream.wait_stream(torch.cuda.current_stream())
@@ -275,8 +318,9 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
         from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
 
         skip_ops = get_flashinfer_autotune_skip_ops(mr)
+        # autotune(False, cache=...) loads the file and never writes it back.
         with _autotune_process_group(sync_group), autotune(
-            True,
+            not replay,
             cache=str(autotune_cache),
             skip_ops=skip_ops,
         ), autotune_dummy_run_mode(run_lm_head=run_lm_head):
