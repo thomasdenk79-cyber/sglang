@@ -6672,6 +6672,10 @@ class ServerArgs:
         if cfg.kv_cache_dtype not in ("nvfp4", "fp4_mx_block16"):
             return
 
+        if self._is_qwen_qsa_model():
+            self._check_qsa_kv4_compatibility(cfg)
+            return
+
         use_mla_backend = self.use_mla_backend()
         prefill_backend, decode_backend = self._resolved_attention_backends()
         attention_backend = resolved_view(self).attention_backend
@@ -6738,6 +6742,56 @@ class ServerArgs:
                         )
         else:
             raise RuntimeError("KV4 is not tested on non-CUDA platforms.")
+
+    def _is_qwen_qsa_model(self) -> bool:
+        """Whether the served model is a Qwen compressed-QSA model, whose sparse
+        backend owns every full-attention KV read."""
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+        try:
+            hf_config = self.get_model_config().hf_config
+        except Exception:
+            return False
+        return is_qwen_qsa(hf_config)
+
+    def _check_qsa_kv4_compatibility(self, cfg) -> None:
+        """FP4 KV on a Qwen QSA pool: NVFP4 only, on the paths that preserve its
+        block scales; every other combination fails closed (port of 7ca3bcb15e).
+
+        The QSA backend replaces the configured full-attention backend and
+        dequantizes NVFP4 rows in its own gathers, so the generic KV4 backend
+        allow-list does not apply."""
+        if cfg.kv_cache_dtype != "nvfp4":
+            raise ValueError(
+                f"--kv-cache-dtype={cfg.kv_cache_dtype} is not supported for Qwen "
+                "QSA models; use --kv-cache-dtype=nvfp4 or fp8_e4m3."
+            )
+        if is_cuda() and not (is_sm100_supported() or is_sm120_supported()):
+            raise RuntimeError(
+                "--kv-cache-dtype=nvfp4 requires Blackwell SM100 or SM120."
+            )
+        unsupported = [
+            flag
+            for flag, enabled in (
+                ("--disaggregation-mode", cfg.disaggregation_mode != "null"),
+                ("--enable-lmcache", cfg.enable_lmcache),
+                ("--attn-cp-size > 1", (cfg.attn_cp_size or 1) > 1),
+                ("--enable-hierarchical-cache", cfg.enable_hierarchical_cache),
+            )
+            if enabled
+        ]
+        if unsupported:
+            raise ValueError(
+                "NVFP4 KV on Qwen QSA models does not support "
+                f"{', '.join(unsupported)}: those paths do not carry the NVFP4 "
+                "block scales of the QSA pool. Disable them or use "
+                "--kv-cache-dtype=fp8_e4m3."
+            )
+        if envs.SGLANG_OPT_TRITON_DECODE_ATTN.get():
+            logger.warning(
+                "SGLANG_OPT_TRITON_DECODE_ATTN reads FP8/BF16 KV only; with NVFP4 "
+                "KV the QSA backend uses its dequantizing TRT-LLM/FA2 decode path."
+            )
 
     def _handle_page_size(self):
         # Moved to the resolution pipeline (arg_groups/overrides.py:
