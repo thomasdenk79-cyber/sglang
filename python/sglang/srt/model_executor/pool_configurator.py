@@ -340,7 +340,12 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     (n * k * effective_num_layers * 2 * kv_size) // scale_block_size
                 )
                 # FP4 prefill uses one shared FP8 dequant workspace across layers.
-                cell_size += n * k * 2 * kv_size
+                # QSA NVFP4 pools have none: the QSA gathers dequantize rows
+                # (QSANVFP4KVCacheMethod, port of 7ca3bcb15e).
+                from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+                if not is_qwen_qsa(model_config.hf_config):
+                    cell_size += n * k * 2 * kv_size
             elif self.kv_cache_dtype_str == "mxfp8":
                 scale_block_size = 32
                 cell_size += (
