@@ -82,6 +82,26 @@ For 27B, confirm:
 - 24 Mamba slots, five retained states/path, and 1,118,784 KV tokens;
 - target prefill, target verify, and draft verify graph capture.
 
+## Faster starts (opt-in)
+
+`serve-local.sh` (and `serve-fast.sh`, which execs it) reads these; all are
+off by default and leave the served model unchanged.
+
+| Variable | Effect | Est. saving |
+|---|---|---|
+| `LAB_FAST_DRAFT_SHARDS=1` | `SGLANG_STARTUP_WEIGHT_SHARD_FILTER`: MTP draft reads 3/206 shards | ~50 s |
+| `LAB_FAST_EMBED_TABLE_CACHE=1` | `SGLANG_STARTUP_MTP_EMBED_TABLE_CACHE`: reuse fc_embed_table (1.2 GB on disk) | ~13 s warm |
+| `LAB_FAST_AUTOTUNE_REPLAY=1` | `SGLANG_STARTUP_AUTOTUNE_REPLAY`: replay a matching tactic cache | ~6-8 s warm |
+| `LAB_FAST_SKIP_WARMUP=1` | `--skip-server-warmup`; first request pays the warmup | ~10 s to ready |
+| `LAB_FAST_DROP_CACHE=1` | `--weight-loader-drop-cache-after-load`; less page-cache pressure | small |
+| `LAB_FAST_LOAD_THREADS=N` | multithread safetensors loader with N threads (default 8) | measure |
+| `LAB_FAST_READAHEAD_GB=N` | background read of the first N GiB of shards during imports | ≤ ~30 s |
+
+Not applicable here: `--startup-weight-load-mode overlap` (rejects
+speculative decoding), `--weight-loader-prefetch-checkpoints` (meant for
+network storage, disables multithread load, and the 126 GB checkpoint does
+not fit in page cache), `--load-format fastsafetensors` (not installed).
+
 ## Smoke through the normal API
 
 ```bash

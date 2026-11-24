@@ -36,6 +36,19 @@ if [ "$CONTEXT_LENGTH" -gt 262144 ]; then
   EXTRA_ARGS+=(--json-model-override-args '{"text_config":{"rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"rope_type":"yarn","rope_theta":10000000,"partial_rotary_factor":0.25,"factor":2.0,"original_max_position_embeddings":262144}}}')
 fi
 
+# Opt-in startup speedups (all off by default; each is runtime-neutral).
+[ "${LAB_FAST_AUTOTUNE_REPLAY:-0}" = 1 ] && export SGLANG_STARTUP_AUTOTUNE_REPLAY=1
+[ "${LAB_FAST_DRAFT_SHARDS:-0}" = 1 ] && export SGLANG_STARTUP_WEIGHT_SHARD_FILTER=1
+[ "${LAB_FAST_EMBED_TABLE_CACHE:-0}" = 1 ] && export SGLANG_STARTUP_MTP_EMBED_TABLE_CACHE=1
+[ "${LAB_FAST_DROP_CACHE:-0}" = 1 ] && EXTRA_ARGS+=(--weight-loader-drop-cache-after-load)
+[ "${LAB_FAST_SKIP_WARMUP:-0}" = 1 ] && EXTRA_ARGS+=(--skip-server-warmup)
+if [ -n "${LAB_FAST_LOAD_THREADS:-}" ]; then
+  [[ "$LAB_FAST_LOAD_THREADS" =~ ^[1-9][0-9]?$ ]] || { echo "[serve-local] LAB_FAST_LOAD_THREADS must be 1..99" >&2; exit 2; }
+  EXTRA_ARGS+=(--model-loader-extra-config "{\"enable_multithread_load\":true,\"num_threads\":$LAB_FAST_LOAD_THREADS}")
+fi
+READAHEAD_GB="${LAB_FAST_READAHEAD_GB:-0}"
+[[ "$READAHEAD_GB" =~ ^[0-9]+$ ]] || { echo "[serve-local] LAB_FAST_READAHEAD_GB must be a nonnegative integer" >&2; exit 2; }
+
 if [ "${FLASH_NEXT_ADMIN_API_KEY+x}" = x ]; then
   [ -n "$FLASH_NEXT_ADMIN_API_KEY" ] || { echo "[serve-local] FLASH_NEXT_ADMIN_API_KEY must not be empty" >&2; exit 2; }
   ADMIN_API_KEY="$FLASH_NEXT_ADMIN_API_KEY"
@@ -131,6 +144,23 @@ for index, arg in enumerate(argv):
             redact_next = True
 print(json.dumps({"argv": argv, "env": env}, sort_keys=True))
 ' "${CMD[@]}"
+fi
+if [ "$READAHEAD_GB" != 0 ]; then
+  # Warm the page cache with the first shards (loader order) while Python
+  # imports and builds the model (~35 s). Capped below MemAvailable - 8 GiB so
+  # it never pushes pinned PLE/HiCache allocations into reclaim or swap.
+  avail_gb=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo)
+  cap_gb=$(( avail_gb > 8 ? avail_gb - 8 : 0 ))
+  [ "$READAHEAD_GB" -gt "$cap_gb" ] && READAHEAD_GB="$cap_gb"
+  echo "[serve-local] readahead: up to ${READAHEAD_GB} GiB of $TARGET_MODEL shards" >&2
+  if [ "$READAHEAD_GB" -gt 0 ]; then
+    setsid nohup nice -n 10 bash -c '
+      budget=$(( $1 * 1073741824 ))
+      for f in $(ls "$2"/*.safetensors | LC_ALL=C sort); do
+        [ "$budget" -gt 0 ] || break
+        cat "$f" > /dev/null; budget=$(( budget - $(stat -c %s "$f") ))
+      done' _ "$READAHEAD_GB" "$TARGET_MODEL" > /dev/null 2>&1 < /dev/null &
+  fi
 fi
 cd "$REPO"
 exec "${CMD[@]}"
