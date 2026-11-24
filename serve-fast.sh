@@ -32,6 +32,15 @@ else
 fi
 export -n TOKEN_MAP
 export PORT="${PORT:-8001}"
+# LAB_STACK=next: opt-in runtime venv from tools/build_venv_next.sh (newer torch/sglang-kernel).
+if [ "${LAB_STACK:-}" = next ]; then
+  LAB_VENV_NEXT="${LAB_VENV_NEXT:-/tmp/opencode/venv-next}"
+  if [ ! -x "$LAB_VENV_NEXT/bin/python" ]; then
+    echo "[serve-fast] LAB_STACK=next but $LAB_VENV_NEXT missing; run tools/build_venv_next.sh" >&2
+    exit 2
+  fi
+  export PYTHON="$LAB_VENV_NEXT/bin/python"
+fi
 PYTHON="${PYTHON:-python3}"
 if [ "$PRINT_ONLY" = 0 ]; then
   [ -d "$TARGET_MODEL" ] || { echo "[serve-fast] TARGET_MODEL must be a model directory" >&2; exit 2; }
