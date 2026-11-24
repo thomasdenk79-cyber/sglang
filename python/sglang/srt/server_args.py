@@ -6787,10 +6787,14 @@ class ServerArgs:
                 "block scales of the QSA pool. Disable them or use "
                 "--kv-cache-dtype=fp8_e4m3."
             )
-        if envs.SGLANG_OPT_TRITON_DECODE_ATTN.get():
+        if (
+            envs.SGLANG_OPT_TRITON_DECODE_ATTN.get()
+            and envs.SGLANG_QSA_NVFP4_SCRATCH.get() != "fp8"
+        ):
             logger.warning(
                 "SGLANG_OPT_TRITON_DECODE_ATTN reads FP8/BF16 KV only; with NVFP4 "
-                "KV the QSA backend uses its dequantizing TRT-LLM/FA2 decode path."
+                "KV and SGLANG_QSA_NVFP4_SCRATCH=bf16 the QSA backend uses its "
+                "dequantizing TRT-LLM/FA2 decode path."
             )
 
     def _handle_page_size(self):
