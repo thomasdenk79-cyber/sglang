@@ -305,23 +305,25 @@ def _run_flashinfer_cutlass(
 
     oea_kwargs = oea_prologue.call_kwargs(num_rows=x.shape[0])
     if _DONOR_SM120_SWIGLU and quant_info.quant_type == "fp4":
-        if (
-            runner_config.is_gated
-            and runner_config.activation == "silu"
-            and quant_info.moe_ep_size == quant_info.moe_tp_size == 1
-            and quant_info.expert_tier is None
-            and x_sf is None
-            and not enable_alltoall
-            and not oea_kwargs
-            and not policy_active
-            and not envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
-            and not envs.FLASHINFER_NVFP4_4OVER6.get()
-            and os.environ.get("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
-            and os.environ.get("TRTLLM_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
-            and get_device_sm() == 120
-        ):
+        gates = {
+            "gated_silu": runner_config.is_gated and runner_config.activation == "silu",
+            "tp_ep_1": quant_info.moe_ep_size == quant_info.moe_tp_size == 1,
+            "no_tier": quant_info.expert_tier is None,
+            "no_x_sf": x_sf is None,
+            "no_alltoall": not enable_alltoall,
+            "no_oea": not oea_kwargs,
+            "no_policy": not policy_active,
+            "no_fused_finalize": not envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
+            "no_4over6": not envs.FLASHINFER_NVFP4_4OVER6.get(),
+            "fast_math": os.environ.get("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
+            and os.environ.get("TRTLLM_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0",
+            "sm120": get_device_sm() == 120,
+        }
+        reason = "cutlass:" + ",".join(k for k, ok in gates.items() if not ok)
+        if all(gates.values()):
             from flashinfer.autotuner import AutoTuner
 
+            reason = "cutlass:tuning"
             if not AutoTuner.get().is_tuning_mode:
                 before_launch = None
                 if prune_singleton.TAU > 0.0 and prune_singleton.IN_PROLOGUE:
@@ -341,7 +343,8 @@ def _run_flashinfer_cutlass(
                 if result is not None:
                     _trace_donor_sm120(x.shape[0], "fused")
                     return result
-        _trace_donor_sm120(x.shape[0], "cutlass")
+                reason = "cutlass:shape"
+        _trace_donor_sm120(x.shape[0], reason)
 
     output = flashinfer_cutlass_fused_moe(
         output=output,
