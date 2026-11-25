@@ -42,6 +42,11 @@ fi
 [ "${LAB_FAST_EMBED_TABLE_CACHE:-0}" = 1 ] && export SGLANG_STARTUP_MTP_EMBED_TABLE_CACHE=1
 [ "${LAB_FAST_DROP_CACHE:-0}" = 1 ] && EXTRA_ARGS+=(--weight-loader-drop-cache-after-load)
 [ "${LAB_FAST_SKIP_WARMUP:-0}" = 1 ] && EXTRA_ARGS+=(--skip-server-warmup)
+case "${LAB_FAST_LOAD_FORMAT:-}" in
+  ""|safetensors) ;;
+  fastsafetensors) EXTRA_ARGS+=(--load-format fastsafetensors) ;;
+  *) echo "[serve-local] LAB_FAST_LOAD_FORMAT must be empty, safetensors or fastsafetensors" >&2; exit 2 ;;
+esac
 if [ -n "${LAB_FAST_LOAD_THREADS:-}" ]; then
   [[ "$LAB_FAST_LOAD_THREADS" =~ ^[1-9][0-9]?$ ]] || { echo "[serve-local] LAB_FAST_LOAD_THREADS must be 1..99" >&2; exit 2; }
   EXTRA_ARGS+=(--model-loader-extra-config "{\"enable_multithread_load\":true,\"num_threads\":$LAB_FAST_LOAD_THREADS}")
