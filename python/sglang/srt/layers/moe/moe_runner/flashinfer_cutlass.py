@@ -10,6 +10,7 @@ Quantization methods prepare a small quant_info payload and route through
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -31,10 +32,35 @@ from sglang.srt.layers.moe.moe_runner.base import (
 from sglang.srt.layers.moe.prune_singleton import maybe_prune_singleton_routes
 from sglang.srt.layers.moe import oea_prologue
 from sglang.srt.speculative.vt_policy import vt_tau
-from sglang.srt.utils import is_flashinfer_available
+from sglang.srt.utils import get_device_sm, is_flashinfer_available
 from sglang.srt.utils.common import next_power_of_2
 
 _VT_ENABLED = vt_tau() > 0
+_DONOR_SM120_SWIGLU = os.environ.get("SGLANG_DONOR_SM120_SWIGLU") == "1"
+_DONOR_SM120_TRACE = os.environ.get("SGLANG_DONOR_SM120_TRACE") == "1"
+_DONOR_SM120_TRACED: set[tuple[int, bool, str]] = set()
+logger = logging.getLogger(__name__)
+
+
+def _trace_donor_sm120(rows: int, route: str) -> None:
+    if not _DONOR_SM120_TRACE or len(_DONOR_SM120_TRACED) >= 96:
+        return
+    key = (rows, torch.cuda.is_current_stream_capturing(), route)
+    if key not in _DONOR_SM120_TRACED:
+        _DONOR_SM120_TRACED.add(key)
+        logger.info("Donor SM120 SwiGLU route=%s rows=%d capture=%s", route, *key[:2])
+
+
+def _try_donor_sm120(*args, **kwargs) -> Optional[torch.Tensor]:
+    global _DONOR_SM120_SWIGLU
+    try:
+        from sglang.kernels.ops.gemm.sm120_nvfp4_moe import try_nvfp4_moe_swiglu
+
+        return try_nvfp4_moe_swiglu(*args, **kwargs)
+    except Exception as e:
+        _DONOR_SM120_SWIGLU = False
+        logger.warning("Donor SM120 SwiGLU unavailable, falling back to CUTLASS: %r", e)
+        return None
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
@@ -276,6 +302,36 @@ def _run_flashinfer_cutlass(
                         "profile_ids": profile_ids,
                     }
 
+    oea_kwargs = oea_prologue.call_kwargs(num_rows=x.shape[0])
+    if _DONOR_SM120_SWIGLU and quant_info.quant_type == "fp4":
+        if (
+            runner_config.is_gated
+            and runner_config.activation == "silu"
+            and quant_info.moe_ep_size == quant_info.moe_tp_size == 1
+            and quant_info.expert_tier is None
+            and x_sf is None
+            and not enable_alltoall
+            and vt_lens is None
+            and not oea_kwargs
+            and not policy_active
+            and not envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
+            and not envs.FLASHINFER_NVFP4_4OVER6.get()
+            and os.environ.get("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
+            and os.environ.get("TRTLLM_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
+            and get_device_sm() == 120
+        ):
+            from flashinfer.autotuner import AutoTuner
+
+            if not AutoTuner.get().is_tuning_mode:
+                result = _try_donor_sm120(
+                    x, w13_weight, w2_weight, quant_scales, topk_ids, topk_weights,
+                    output_dtype=output_dtype, out=output,
+                )
+                if result is not None:
+                    _trace_donor_sm120(x.shape[0], "fused")
+                    return result
+        _trace_donor_sm120(x.shape[0], "cutlass")
+
     output = flashinfer_cutlass_fused_moe(
         output=output,
         input=x,
@@ -295,7 +351,7 @@ def _run_flashinfer_cutlass(
         enable_alltoall=enable_alltoall,
         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
         **({"vt_lens": vt_lens} if vt_lens is not None else {}),
-        **oea_prologue.call_kwargs(num_rows=x.shape[0]),
+        **oea_kwargs,
         **policy_kwargs,
     )[0]
 
