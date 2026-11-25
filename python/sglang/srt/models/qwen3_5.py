@@ -800,12 +800,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and self.in_proj_ba.weight.dtype == torch.bfloat16
             and getattr(self.in_proj_ba, "bias", None) is None
             and self.in_proj_ba.weight.shape[0] == 2 * self.num_v_heads
-            # q/k/v/z: the W8A16 Triton GEMV behind Fp8LinearMethod.
+            # q/k/v/z: the W8A16 Triton GEMV behind Fp8LinearMethod, or the
+            # NVFP4 dense GEMV when SGLANG_LINEAR_ATTN_NVFP4 packed qkvz.
             and getattr(self.in_proj_qkvz.quant_method, "apply_into_split", None)
             is not None
             and getattr(self.in_proj_qkvz, "bias", None) is None
-            and self.in_proj_qkvz.weight.shape[-1]
-            == 2 * self.key_dim + 2 * self.value_dim
+            and (
+                self.in_proj_qkvz.weight.shape[-1]
+                == 2 * self.key_dim + 2 * self.value_dim
+                or (
+                    getattr(self.in_proj_qkvz, "nvfp4_wq", None) is not None
+                    and self.in_proj_qkvz.nvfp4_wq.shape[0]
+                    == 2 * self.key_dim + 2 * self.value_dim
+                )
+            )
         )
         self._direct_layout_ok_cached = ok
         return ok
