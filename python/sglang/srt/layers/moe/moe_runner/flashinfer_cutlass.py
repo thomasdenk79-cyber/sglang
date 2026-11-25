@@ -29,6 +29,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
     register_fused_func,
 )
+from sglang.srt.layers.moe import prune_singleton
 from sglang.srt.layers.moe.prune_singleton import maybe_prune_singleton_routes
 from sglang.srt.layers.moe import oea_prologue
 from sglang.srt.speculative.vt_policy import vt_tau
@@ -311,7 +312,6 @@ def _run_flashinfer_cutlass(
             and quant_info.expert_tier is None
             and x_sf is None
             and not enable_alltoall
-            and vt_lens is None
             and not oea_kwargs
             and not policy_active
             and not envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
@@ -323,9 +323,20 @@ def _run_flashinfer_cutlass(
             from flashinfer.autotuner import AutoTuner
 
             if not AutoTuner.get().is_tuning_mode:
+                before_launch = None
+                if prune_singleton.TAU > 0.0 and prune_singleton.IN_PROLOGUE:
+                    # The fused kernel has no routing prologue; apply the same
+                    # singleton mask (VT tail already masked to -1) beforehand.
+                    def before_launch():
+                        prune_singleton.prune_singleton_routes_(
+                            topk_ids, topk_weights, prune_singleton.TAU,
+                            prune_singleton.MIN_RANK, prune_singleton.MIN_ROWS,
+                            prune_singleton.MAX_ROWS, vt_lens,
+                        )
+
                 result = _try_donor_sm120(
                     x, w13_weight, w2_weight, quant_scales, topk_ids, topk_weights,
-                    output_dtype=output_dtype, out=output,
+                    output_dtype=output_dtype, out=output, before_launch=before_launch,
                 )
                 if result is not None:
                     _trace_donor_sm120(x.shape[0], "fused")

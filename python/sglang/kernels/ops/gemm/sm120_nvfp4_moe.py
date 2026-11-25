@@ -93,7 +93,7 @@ def nvfp4_moe_swiglu(
 
 
 def try_nvfp4_moe_swiglu(
-    x, w13, w2, scales, ids, routing, *, output_dtype, out=None
+    x, w13, w2, scales, ids, routing, *, output_dtype, out=None, before_launch=None
 ) -> Optional[torch.Tensor]:
     if not (
         x.ndim == 2
@@ -111,6 +111,8 @@ def try_nvfp4_moe_swiglu(
         and (out is None or out.is_contiguous())
     ):
         return None
+    if before_launch is not None:
+        before_launch()
     return nvfp4_moe_swiglu(
         x, w13, scales[1], w2, scales[4], scales[2], scales[5],
         scales[0], scales[3], ids, routing, out=out,
