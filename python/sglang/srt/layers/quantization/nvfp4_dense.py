@@ -250,6 +250,46 @@ class NVFP4DenseLinearMethod:
             x, layer.nvfp4_wq, layer.nvfp4_bs, layer.nvfp4_gscale, out=out
         )
 
+    def apply_into_split(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        out: torch.Tensor,
+        out2: torch.Tensor,
+        split_n: int,
+        bias: Optional[torch.Tensor] = None,
+    ) -> bool:
+        """Two-destination variant of `apply_into`, mirroring Fp8LinearMethod.
+
+        Columns [0, split_n) land in `out`, columns [split_n, N) in `out2`.
+        The NVFP4 GEMV has a native SPLIT_N epilogue, so this avoids the
+        separate split/reshape/cat kernel the generic fallback needs. Returns
+        False when the GEMV path is unavailable (the caller must fall back).
+        """
+        if bias is not None or not self._ok(layer, x):
+            return False
+        N = layer.nvfp4_wq.shape[0]
+        M = x.shape[0]
+        if (
+            not (0 < split_n < N)
+            or tuple(out.shape) != (M, split_n)
+            or tuple(out2.shape) != (M, N - split_n)
+            or out.dtype not in (torch.bfloat16, torch.float32)
+            or out2.dtype not in (torch.bfloat16, torch.float32)
+            or out.device != x.device
+            or out2.device != x.device
+            or out.stride(1) != 1
+            or out2.stride(1) != 1
+        ):
+            return False
+        from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import w4a16_nvfp4_gemv
+
+        w4a16_nvfp4_gemv(
+            x, layer.nvfp4_wq, layer.nvfp4_bs, layer.nvfp4_gscale,
+            out=out, out2=out2, split_n=split_n,
+        )
+        return True
+
     def _wide_m(self, layer, x: torch.Tensor) -> torch.Tensor:
         """The M > NVFP4_GEMV_MAX_M path the decode GEMV cannot serve.
 
