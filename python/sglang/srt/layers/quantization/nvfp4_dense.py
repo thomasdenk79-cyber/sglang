@@ -72,10 +72,15 @@ FP8_PREFILL_ENV = "SGLANG_NVFP4_DENSE_PREFILL_FP8"
 #: default; enable only after the KV-capacity trade-off is measured.
 FP8_CACHE_ENV = "SGLANG_NVFP4_DENSE_PREFILL_FP8_CACHE"
 
-#: P0.2c: native NVFP4 GEMM for large-M prefill via FlashInfer `mm_fp4`.
-#: Keeps the weight in FP4 end-to-end (no dequant, no FP8 copy) and uses the
-#: same call pattern as `modelopt_quant.py:2147-2175`. Off by default.
-NATIVE_FP4_ENV = "SGLANG_NVFP4_DENSE_PREFILL_NATIVE_FP4"
+#: Phase B: native NVFP4/W4A4 block-scaled GEMM for large-M prefill via
+#: FlashInfer `mm_fp4`. Keeps the weight in FP4 end-to-end (no dequant, no FP8
+#: copy) and follows `modelopt_quant.py:2147-2175`. Off by default.
+NATIVE_FP4_ENV = "SGLANG_NVFP4_DENSE_PREFILL_NATIVE"
+
+#: Explicit FlashInfer backend for the native path, so benchmarks are
+#: reproducible instead of depending on `auto` heuristics. `auto` prefers
+#: `b12x` on SM120 / CUDA 13 and falls back to CUTLASS for ragged K.
+NATIVE_BACKEND_ENV = "SGLANG_NVFP4_DENSE_PREFILL_NATIVE_BACKEND"
 
 #: This fork targets CUDA sm_120, where `sglang` uses e4m3fn (finite max 448), not
 #: the ROCm e4m3fnuz (max 224). Keeping the dtype/max local (rather than importing
@@ -121,12 +126,13 @@ def _fp8_gemm_helper():
 def _native_fp4_helpers():
     """FlashInfer's native-NVFP4 primitives, or None. Lazy and fail-closed.
 
-    We deliberately call ``mm_fp4`` directly rather than sglang's ``fp4_gemm``
-    wrapper: the wrapper selects its backend via the global FP4 config, which
-    resolves to ``cute-dsl`` on a 12.x GPU (SM100-only kernel). ``mm_fp4``
-    ``backend="auto"`` instead picks ``b12x`` on SM120 / CUDA 13 and falls back
-    to CUTLASS for ragged K. Both consume the 128x4 swizzled scale layout that
-    ``fp4_quantize`` / ``block_scale_interleave`` produce.
+    We call ``mm_fp4`` directly rather than sglang's ``fp4_gemm`` wrapper: the
+    wrapper takes its backend from the global FP4 config, which resolves to
+    ``flashinfer_cutlass`` on SM120 (``is_sm100_supported()`` is SM100-only, so
+    ``cute-dsl`` is never selected here). Calling directly keeps the backend
+    explicit and lets Phase A benchmark b12x vs CUTLASS on the same weights.
+    Both consume the 128x4 swizzled scale layout that ``fp4_quantize`` /
+    ``block_scale_interleave`` produce.
     """
     try:
         from flashinfer import block_scale_interleave, fp4_quantize, mm_fp4
@@ -134,6 +140,11 @@ def _native_fp4_helpers():
         logger.debug("NVFP4 dense: native FP4 GEMM unavailable: %s", exc)
         return None
     return fp4_quantize, mm_fp4, block_scale_interleave
+
+
+def _native_fp4_backend() -> str:
+    """Explicit FlashInfer backend for reproducible native FP4 benchmarks."""
+    return os.environ.get(NATIVE_BACKEND_ENV, "auto").strip().lower()
 
 
 def _index_path(model_dir: str) -> Optional[str]:
@@ -451,7 +462,7 @@ class NVFP4DenseLinearMethod:
                     sf.t(),
                     (1.0 / x_inv) * gs,
                     out_dtype=torch.bfloat16,
-                    backend="auto",
+                    backend=_native_fp4_backend(),
                 )
 
         # P0.2 -- large-M prefill. Off by default, so the switches-off build is
