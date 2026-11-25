@@ -1455,6 +1455,16 @@ class Envs:
     # SGLang needs to know FlashInfer NVFP4 4over6 config to compute the global scale factor.
     FLASHINFER_NVFP4_4OVER6 = EnvBool(False)
     FLASHINFER_NVFP4_4OVER6_E4M3_USE_256 = EnvBool(False)
+    # QSA NVFP4 KV (port from sglang-donor-lkg-base @ f9bf31a):
+    # scratch dtype of the dequantizing gathers; bf16 keeps true values, fp8
+    # stores value / (6 * global_scale) and folds the descale into q and out.
+    SGLANG_QSA_NVFP4_SCRATCH = EnvStr("bf16")
+    # "" keeps the gather paths; "cake" uses the standalone FlashInfer Cake
+    # SM120 kernel on the NVFP4 pool in place. Unsupported shapes fall back.
+    SGLANG_QSA_NVFP4_DECODE = EnvStr("")
+    # Directory holding the standalone cake_qsa_nvfp4 package built by
+    # scripts/cake_qsa/build_cake_qsa_sm120.py.
+    SGLANG_QSA_CAKE_PATH = EnvStr(None)
     # Skip-softmax threshold scale factor for TRT-LLM attention (prefill and decode separately).
     # None = standard attention. See https://arxiv.org/abs/2512.12087
     SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR = EnvFloat(None)

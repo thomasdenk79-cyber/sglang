@@ -622,6 +622,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             )
 
             if is_float4_e2m1fn_x2(kv_cache_dtype):
+                from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+                from sglang.srt.layers.attention.qsa.nvfp4_kv_method import (
+                    get_qsa_kv_cache_quant_method,
+                )
                 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
                     get_kv_cache_quant_method,
                     resolve_kv_cache_quant,
@@ -632,7 +636,14 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     raise ValueError(
                         "FP4 storage dtype requires an explicit KV recipe name."
                     )
-                quant_method = get_kv_cache_quant_method(
+                # QSA gathers dequantize the pool itself; the MHA recipe would
+                # allocate an unused dequant workspace and native scale layout.
+                factory = (
+                    get_qsa_kv_cache_quant_method
+                    if is_qwen_qsa(model_config.hf_config)
+                    else get_kv_cache_quant_method
+                )
+                quant_method = factory(
                     quant_name,
                     num_layers=effective_num_layers,
                     device=kvc.device,
@@ -641,6 +652,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 quant_method.configure_attention_backends_from_server_args(
                     kvc.server_args
                 )
+                if (
+                    kvc.layer_info.full_attention_layer_ids
+                    and hasattr(quant_method, "ensure_global_scale_rows")
+                ):
+                    quant_method.ensure_global_scale_rows(
+                        max(kvc.layer_info.full_attention_layer_ids) + 1
+                    )
                 cell_size = quant_method.compute_cell_size(
                     n,
                     model_config.head_dim,

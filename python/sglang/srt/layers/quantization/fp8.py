@@ -1224,6 +1224,14 @@ class Fp8LinearMethod(LinearMethodBase):
         layer.input_scale = None
 
     def process_weights_after_loading(self, layer: Module) -> None:
+        # R01/G-DENSE: opt-in dense NVFP4 packing must see the loaded BF16 weight,
+        # before the FP8 quantisation below replaces it. Semantic port of the hook
+        # from cd706a13185ea2fbc46fb78b65ef9d1dbb289a20 (donor fp8.py), Apache-2.0.
+        from sglang.srt.layers.quantization.nvfp4_dense import maybe_pack_dense_nvfp4
+
+        if maybe_pack_dense_nvfp4(layer):
+            return
+
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
             # Only LinearBase defines this; an MXFP8 ParallelLMHead does not.

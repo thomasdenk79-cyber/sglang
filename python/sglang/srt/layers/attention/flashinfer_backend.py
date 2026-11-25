@@ -36,6 +36,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
     resolve_window_id_space,
     resolve_window_kv_pool,
 )
+from sglang.srt.layers.attention.qsa.nvfp4_kv_method import QSANVFP4KVCacheMethod
 from sglang.srt.layers.cp.base import (
     CPAttentionBackendKind,
     get_cp_strategy,
@@ -44,6 +45,7 @@ from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import get_cuda_graph_max_batch_size
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     KVCacheAttentionAccessKind,
+    UnquantizedKVCacheMethod,
 )
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import (
@@ -389,6 +391,15 @@ class FlashInferAttnBackend(AttentionBackend):
         self.is_dllm_model = self.dllm_config is not None
 
         self.kv_cache_quant_method = self.token_to_kv_pool.get_kv_cache_quant_method()
+        # For Qwen QSA models this FlashInfer backend is built and then replaced
+        # by QwenSparseAttnBackend, which reads NVFP4 KV through its own
+        # dequantizing gathers; this instance never reads the cache. Present a
+        # neutral method so FlashInfer's access checks do not reject the pool.
+        qsa_nvfp4_placeholder = isinstance(
+            self.kv_cache_quant_method, QSANVFP4KVCacheMethod
+        )
+        if qsa_nvfp4_placeholder:
+            self.kv_cache_quant_method = UnquantizedKVCacheMethod()
         self.prefill_kv_access = self.kv_cache_quant_method.resolve_attention_access(
             "prefill", "flashinfer"
         )
@@ -429,6 +440,8 @@ class FlashInferAttnBackend(AttentionBackend):
             )
             else model_runner.kv_cache_dtype
         )
+        if qsa_nvfp4_placeholder:
+            self.flashinfer_kv_cache_dtype = torch.float8_e4m3fn
 
         # Parse constants
         self.decode_use_tensor_cores = should_use_tensor_core(

@@ -8,6 +8,7 @@ small quant_info payload and route through ``MoeRunner``.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -356,6 +357,50 @@ def _run_flashinfer_cutlass(
     w13_weight = quant_info.w13_weight
     w2_weight = quant_info.w2_weight
     quant_scales = quant_info.quant_scales
+
+    # SM120 NVFP4 gated-SwiGLU fast path (G-MOE). This is separate from the
+    # ungated relu2/MTP-MMA hook above and runs before the int64 packing views:
+    # the host wrapper takes byte views itself and checks shapes on bytes.
+    # Both A and B arms must set SGLANG_FLASHINFER_MOE_FUSED_FINALIZE=0. The
+    # U01 _sm120_mtp_mma_supported() gate requires the opposite value, so that
+    # MTP path stays disabled and is deliberately left unchanged here.
+    # Source: d5a4bc5a35 / PR #48262 head e5bca6d6; see PORT_NOTES.md.
+    if (
+        quant_info.quant_type == "fp4"
+        and runner_config.is_gated
+        and runner_config.activation == "silu"
+        and runner_config.moe_ep_size == runner_config.moe_tp_size == 1
+        and x_sf is None
+        and not enable_alltoall
+        # This pin has no OEA prologue or tactic-rows policy overlay. Decline
+        # defensively if a later port attaches either to the quant payload.
+        and not getattr(quant_info, "oea_kwargs", None)
+        and not getattr(quant_info, "policy_active", False)
+        and quant_info.swiglu_alpha is None
+        and quant_info.swiglu_beta is None
+        and quant_info.swiglu_limit is None
+        and not envs.FLASHINFER_NVFP4_4OVER6.get()
+        and os.environ.get("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
+        and os.environ.get("TRTLLM_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
+        and is_sm120()
+        and not envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
+        and not _flashinfer_autotune_active()
+    ):
+        from sglang.kernels.ops.gemm.sm120_nvfp4_moe import try_nvfp4_moe_swiglu
+
+        result = try_nvfp4_moe_swiglu(
+            x,
+            w13_weight,
+            w2_weight,
+            quant_scales,
+            topk_ids,
+            topk_weights,
+            output_dtype=output_dtype,
+            out=output,
+        )
+        if result is not None:
+            return result
+
     if quant_info.quant_type == "fp4":
         w13_weight = w13_weight.view(torch.long)
         w2_weight = w2_weight.view(torch.long)

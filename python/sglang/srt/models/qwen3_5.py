@@ -1008,6 +1008,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         use_fused_contiguous_unpack = (
             self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
         )
+        # R01/G-DENSE: when in_proj_qkvz is packed to NVFP4, weight.shape[-1] is
+        # K/2, not the output width; use nvfp4_wq.shape[0] for the packed-N guard.
+        # Source cd706a13185ea2fbc46fb78b65ef9d1dbb289a20 (64e0fbe), Apache-2.0.
+        # An unexpected packed width disables
+        # the fused split rather than slicing at the wrong column boundary.
+        qkvz_wq = getattr(self.in_proj_qkvz, "nvfp4_wq", None)
+        if qkvz_wq is not None:
+            use_fused_contiguous_unpack = use_fused_contiguous_unpack and (
+                qkvz_wq.shape[0] == 2 * self.key_dim + 2 * self.value_dim
+            )
         if use_fused_proj_conv:
             # GDN owns indexed Conv1D state and the safe unpack/Conv boundary;
             # it replaces these temporary B/A placeholders before recurrence.

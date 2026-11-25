@@ -42,6 +42,10 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+from sglang.srt.layers.attention.qsa.nvfp4_kv_method import (
+    get_qsa_kv_cache_quant_method,
+)
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
@@ -564,7 +568,11 @@ class KVCacheConfigurator:
         quant_name = resolve_kv_cache_quant(self.kv_cache_dtype_str)
         if quant_name is None:
             return None
-        quant_method = get_kv_cache_quant_method(
+        # QSA pools are read only through the QSA backend's dequantizing
+        # gathers, so they use the QSA recipe instead of the MHA one.
+        is_qsa = is_qwen_qsa(self.model_config.hf_config)
+        factory = get_qsa_kv_cache_quant_method if is_qsa else get_kv_cache_quant_method
+        quant_method = factory(
             quant_name,
             num_layers=num_layers,
             device=self.device,
@@ -572,6 +580,10 @@ class KVCacheConfigurator:
         )
         quant_method.configure_attention_backends_from_server_args(self.server_args)
         quant_method.load_scales_from_model(self.model)
+        if hasattr(quant_method, "ensure_global_scale_rows"):
+            # Writes index global scales by model layer id, which can exceed
+            # the count of full-attention layers.
+            quant_method.ensure_global_scale_rows(num_layers)
         return quant_method
 
     def _build_mha_quant_method(self, *, num_layers: int):
