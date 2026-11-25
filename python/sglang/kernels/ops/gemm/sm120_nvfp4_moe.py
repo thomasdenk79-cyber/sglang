@@ -95,6 +95,8 @@ def nvfp4_moe_swiglu(
 def try_nvfp4_moe_swiglu(
     x, w13, w2, scales, ids, routing, *, output_dtype, out=None, before_launch=None
 ) -> Optional[torch.Tensor]:
+    # Callers may hand CUTLASS's int64 packing views; shapes are checked on bytes.
+    w13, w2 = w13.view(torch.uint8), w2.view(torch.uint8)
     if not (
         x.ndim == 2
         and 1 <= x.shape[0] <= SWIGLU_MAX_TOKENS
