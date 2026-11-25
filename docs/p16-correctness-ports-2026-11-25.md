@@ -1,0 +1,15 @@
+# p16 correctness ports (2026-11-25)
+
+Target: isolated `sglang-p16-nvfp4` donor snapshot. Upstream source of truth:
+`/srv/community-repos/sglang-upstream` (git show only). One commit per fix,
+switch-gated off by default where behaviour changes. p16 does CPU checks only;
+t15 (sm_120) owns GPU validation. Not taken: reverted bundle `775db052b6`,
+Beam-only `a8ac86595c`, unmerged draft PRs #51051-#51068.
+
+| Fix | Upstream | p16 status | Switch | GPU validation needed on t15 |
+|---|---|---|---|---|
+| NVFP4 hidden padding | `0f1509829b` | ported (adapted) | `SGLANG_P16_NVFP4_TRTPAD_HIDDEN=1` | GSM8K on hidden 2688 (Nemotron-Nano 30B-A3B NVFP4): padded ~0.925 vs unpadded ~0.405; also check per-token gated/non-gated, CUDA-graph replay and symmetric MoE output buffer. |
+| GDN prefill host stalls | `03d4f49f22` | pending | none (host-sync only) | Prefill with prefix-cache tracking; assert no host sync and no checkpoint-plan drift. Full prewarm not portable (donor lacks `gdn_prefill_graph.py`, `use_cp`, host track metadata). |
+| GDN in-place state pool | `ff68baae6d` | pending | none for portable hunks | Strided/envelope state pools, GDN extend + causal conv; full in-place path not portable (donor lacks `state_pool_io.py`/`PoolStaging`). |
+| GDN MIS reset sync | `077acd49a1` | pending (skip candidate) | n/a | Not applicable: donor `gdn_backend.py` has no MIS path (`_forward_extend_mis`, `build_gdn_mis_metadata` absent). |
+| GDN MIS fused gates | `304a6016b3` | pending (partial) | n/a | MIS fused gating absent in donor; only int64 QKV-split offset hardening is portable; test >2^31 column strides on GPU. |
