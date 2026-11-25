@@ -77,6 +77,11 @@ FP8_CACHE_ENV = "SGLANG_NVFP4_DENSE_PREFILL_FP8_CACHE"
 #: copy) and follows `modelopt_quant.py:2147-2175`. Off by default.
 NATIVE_FP4_ENV = "SGLANG_NVFP4_DENSE_PREFILL_NATIVE"
 
+#: The 2026-11-25 handover pins the earlier spelling. Accept both so the
+#: pinned N01 evidence and the operator directive do not split into two
+#: candidates; the canonical flag stays `..._NATIVE` (off by default).
+NATIVE_FP4_ENV_LEGACY = "SGLANG_NVFP4_DENSE_PREFILL_NATIVE_FP4"
+
 #: Explicit FlashInfer backend for the native path, so benchmarks are
 #: reproducible instead of depending on `auto` heuristics. `auto` prefers
 #: `b12x` on SM120 / CUDA 13 and falls back to CUTLASS for ragged K.
@@ -145,6 +150,11 @@ def _native_fp4_helpers():
 def _native_fp4_backend() -> str:
     """Explicit FlashInfer backend for reproducible native FP4 benchmarks."""
     return os.environ.get(NATIVE_BACKEND_ENV, "auto").strip().lower()
+
+
+def _native_fp4_enabled() -> bool:
+    """Canonical flag, with the handover's earlier spelling as an alias."""
+    return _env_flag(NATIVE_FP4_ENV) or _env_flag(NATIVE_FP4_ENV_LEGACY)
 
 
 def _index_path(model_dir: str) -> Optional[str]:
@@ -441,7 +451,7 @@ class NVFP4DenseLinearMethod:
         # weight global scales into one fp32 product, computed on device so
         # there is no host sync.
         if (
-            _env_flag(NATIVE_FP4_ENV)
+            _native_fp4_enabled()
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and x.stride(1) == 1
@@ -602,7 +612,7 @@ def maybe_pack_dense_nvfp4(layer) -> bool:
     # P0.2b (off by default): keep an FP8 copy made directly from the still
     # available BF16 weight. This avoids both the per-call NVFP4 dequant and
     # one extra quantisation step, at the price of ~N*K VRAM per layer.
-    if _env_flag(NATIVE_FP4_ENV):
+    if _native_fp4_enabled():
         # P0.2c: the *same* packed FP4 weight (`wq`) serves the decode GEMV and
         # the native GEMM. Only the block scales need a GEMM-layout copy:
         # fp4_quantize/mm_fp4 consume a 128x4 swizzle, the GEMV row-major `bs`.
