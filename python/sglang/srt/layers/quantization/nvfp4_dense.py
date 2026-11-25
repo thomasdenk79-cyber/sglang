@@ -399,6 +399,10 @@ class NVFP4DenseLinearMethod:
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and x.stride(1) == 1
+            # Defensive: large-M prefill is not captured today, but a future
+            # capture backend must silently keep the original BF16 path rather
+            # than introducing an unforged GEMM into a captured graph.
+            and not torch.cuda.is_current_stream_capturing()
         )
         gemm = _fp8_gemm_helper() if use_fp8 else None
         x_fp8 = x_scale = None
