@@ -26,6 +26,7 @@ POSITIONAL_FIELD_ORDER = (
     "dtype",
     "quantization",
     "quantization_param_path",
+    "qwen4_exp_dense_fp8",
     "kv_cache_dtype",
     "enable_fp32_lm_head",
     "modelopt_quant",

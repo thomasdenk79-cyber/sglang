@@ -24,6 +24,10 @@ from sglang.srt.arg_groups.choices import (
     LOAD_FORMAT_CHOICES,
     QUANTIZATION_CHOICES,
 )
+from sglang.srt.qwen4_exp_dense_fp8 import (
+    QWEN4_EXP_DENSE_FP8_DEFAULT,
+    normalize_qwen4_exp_dense_fp8_categories,
+)
 from sglang.srt.utils.common import human_readable_int
 
 
@@ -198,6 +202,21 @@ class Model(msgspec.Struct):
                 "cause accuracy issues. "
             ),
             type_parser=nullable_str,
+        ),
+    ] = None
+    qwen4_exp_dense_fp8: A[
+        Optional[str],
+        Arg(
+            help=(
+                "Load selected Qwen4-Exp dense modules from an NVFP4 checkpoint "
+                "as FP8 E4M3 with dynamic FP8 activations. Pass no value for "
+                "shared_expert,attn,linear_attn,hyper_connection, or pass a "
+                "comma-separated category list. indexer is accepted for "
+                "ablation compatibility but always remains BF16."
+            ),
+            type_parser=normalize_qwen4_exp_dense_fp8_categories,
+            nargs="?",
+            const=QWEN4_EXP_DENSE_FP8_DEFAULT,
         ),
     ] = None
     kv_cache_dtype: A[
