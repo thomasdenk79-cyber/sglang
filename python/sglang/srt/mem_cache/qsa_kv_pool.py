@@ -35,6 +35,18 @@ def _index_k_bytes(*, kv_heads: int, head_dim: int, dtype: torch.dtype) -> int:
     return kv_heads * head_dim * dtype.itemsize
 
 
+def get_qsa_pending_ring_size(compress_ratio: int, max_draft_tokens: int) -> int:
+    """Return the per-request pending-ring width for a verify window."""
+
+    ratio = int(compress_ratio)
+    window = max(1, int(max_draft_tokens))
+    if ratio <= 0:
+        raise ValueError(f"QSA compress ratio must be positive, got {ratio}")
+    if window <= 1:
+        return ratio
+    return ratio * ((window + ratio - 1) // ratio + 1)
+
+
 # ``--qsa-indexer-dtype`` choices. The pending key ring stays bf16 regardless.
 QSA_INDEXER_DTYPE_CHOICES = ("auto", "bfloat16", "fp8_e4m3")
 
@@ -110,6 +122,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         qsa_compress_ratio: int,
         qsa_token_topk: int,
         num_request_slots: int,
+        qsa_ring_size: Optional[int] = None,
         enable_memory_saver: bool = False,
         enable_kv_cache_copy: bool = False,
         start_layer: Optional[int] = None,
@@ -162,6 +175,19 @@ class QSATokenToKVPool(HybridLinearKVPool):
         if qsa_token_topk % qsa_compress_ratio != 0:
             raise ValueError("qsa_token_topk must be divisible by qsa_compress_ratio")
         self.qsa_compress_ratio = int(qsa_compress_ratio)
+        if qsa_ring_size is None:
+            qsa_ring_size = self.qsa_compress_ratio
+        qsa_ring_size = int(qsa_ring_size)
+        if (
+            qsa_ring_size < self.qsa_compress_ratio
+            or qsa_ring_size % self.qsa_compress_ratio != 0
+        ):
+            raise ValueError(
+                "qsa_ring_size must be a multiple of qsa_compress_ratio and "
+                f"at least the ratio: ring={qsa_ring_size}, "
+                f"ratio={self.qsa_compress_ratio}"
+            )
+        self.qsa_ring_size = qsa_ring_size
         self.qsa_index_head_dim = int(qsa_index_head_dim)
         self.qsa_index_kv_heads = int(qsa_index_kv_heads)
         self.qsa_token_topk = int(qsa_token_topk)
@@ -191,15 +217,15 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self.qsa_compressed_page_size = page_size // self.qsa_compress_ratio
         self.qsa_compressed_capacity = -(state_size // -self.qsa_compress_ratio)
         # Pre-compression index-K state is a per-request ring, not a per-token cache:
-        # only the pending group's ``ratio`` members must survive a forward,
-        # addressed as ``req_pool_idx * ratio + position % ratio``.
-        # Request slot 0 is never allocated, so rows [0, ratio) are the inert dump.
+        # a verify window plus its oldest completing group must survive a
+        # forward, addressed as ``req_pool_idx * ring + position % ring``.
+        # Request slot 0 is never allocated, so rows [0, ring) are the inert dump.
         if num_request_slots <= 0:
             raise ValueError(
                 f"QSA pending ring needs request slots, got {num_request_slots}"
             )
         self.qsa_num_request_slots = int(num_request_slots)
-        ring_slots = self.qsa_num_request_slots * self.qsa_compress_ratio
+        ring_slots = self.qsa_num_request_slots * self.qsa_ring_size
         # These buffers participate in Mooncake PD transfer just like the base
         # KV and Mamba pools.  Keep their allocation in the same memory-saver
         # and Mooncake custom-pool regions; otherwise MNNVL cannot resolve the
