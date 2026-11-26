@@ -39,6 +39,7 @@ from sglang.srt.configs.model_config import (
     is_kimi_k31,
 )
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
+from sglang.srt.debug_utils import gpu_breadcrumbs
 from sglang.srt.debug_utils.dumper import dumper
 from sglang.srt.distributed import bootstrap
 from sglang.srt.dllm.config import DllmConfig
@@ -1430,6 +1431,11 @@ class ModelRunner:
         if not self.is_draft_worker:
             get_offloader().post_init()
 
+        if self.device == "cuda" and gpu_breadcrumbs.init(self.device) is not None:
+            gpu_breadcrumbs.attach_layer_hooks(
+                self.model, "draft" if self.is_draft_worker else "target"
+            )
+
         self.maybe_precompile_model_kernels_after_loading()
         install_monokernel_forward(
             model=self.model,
@@ -1956,7 +1962,14 @@ class ModelRunner:
                 forward_batch,
             ) as recorder_outputs,
         ):
+            crumb = (
+                f"{'draft' if self.is_draft_worker else 'target'}"
+                f":fwd#{self.forward_pass_id}:{forward_batch.forward_mode.name}"
+                f":bs={forward_batch.batch_size}"
+            )
+            gpu_breadcrumbs.mark("begin " + crumb)
             output = self._forward_raw(forward_batch, pp_proxy_tensors)
+            gpu_breadcrumbs.mark("end " + crumb)
             if self.enable_elastic_ep:
                 output = self._maybe_rebalance_after_rank_fault(
                     output, forward_batch, pp_proxy_tensors
@@ -2149,6 +2162,7 @@ class ModelRunner:
             # Deferred mamba COW/clear on the forward stream, before the extend
             # dispatch below reads the pool.
             self._maybe_execute_deferred_mamba_cow_and_clear(forward_batch)
+            gpu_breadcrumbs.mark("done mamba cow/clear")
 
             dwdp_mgr = get_global_dwdp_manager()
             if dwdp_mgr is not None:

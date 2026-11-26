@@ -7263,6 +7263,9 @@ def run_scheduler_process(
 
     except Exception:
         logger.error(f"Scheduler hit an exception: {traceback.format_exc()}")
+        from sglang.srt.debug_utils import gpu_breadcrumbs
+
+        gpu_breadcrumbs.log_report()
         hit_exception = True
         if scheduler is not None:
             scheduler.dump_requests_before_crash()
