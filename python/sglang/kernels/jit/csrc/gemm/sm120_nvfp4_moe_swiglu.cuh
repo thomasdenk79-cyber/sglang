@@ -22,6 +22,7 @@
 #include "cutlass/functional.h"
 #include "cutlass/numeric_conversion.h"
 #include <cstdint>
+#include <cstdio>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
@@ -39,6 +40,13 @@ constexpr int kStage2 = 64;        // bytes of every row per GEMM2 stage
 constexpr int kOutLd = kRows + 8;  // bf16 elements per row of the epilogue tile
 constexpr int kPrologueThreads = 1024;
 constexpr int kStagedIds = 5120;  // routing ids staged in shared memory when T * TopK fits
+constexpr uint64_t kG1WaitTimeoutNs = 2000000000ull;  // GEMM2 dependency wait bound (2 s)
+
+__device__ __forceinline__ uint64_t globaltimer_ns() {
+  uint64_t t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
 
 template <int KS>
 constexpr int stage_bytes() {
@@ -483,8 +491,21 @@ __global__ void __launch_bounds__(kThreads) persistent_main(Params p) {
     if (tid < kUnit) s_tok[tid] = p.slot_tok[m0 + min(tid, mcount - 1)];
     if (tid == 0) s_nfin = 0;
     if (!g1 && tid == 0) {
-      while (atomicAdd(&p.g1done[u], 0) < S::NT1)
+      // The queue hands out every GEMM1 tile before any GEMM2 tile, so this wait ends within one
+      // GEMM1 tile. Should the dependency counters ever be wrong, trap with a message instead of
+      // spinning until the channel is torn down without a kernel name.
+      const uint64_t wait_start = globaltimer_ns();
+      int done;
+      while ((done = atomicAdd(&p.g1done[u], 0)) < S::NT1) {
         __nanosleep(64);
+        if (globaltimer_ns() - wait_start > kG1WaitTimeoutNs) {
+          printf(
+              "sm120_nvfp4_moe_swiglu: GEMM2 tile %d waited >%llu ns for unit %d/%d GEMM1 tiles "
+              "(done %d of %d, T=%d)\n",
+              tile, static_cast<unsigned long long>(kG1WaitTimeoutNs), u, n_units, done, S::NT1, p.T);
+          __trap();
+        }
+      }
       __threadfence();
     }
     __syncthreads();
