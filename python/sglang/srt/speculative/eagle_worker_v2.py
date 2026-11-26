@@ -75,6 +75,7 @@ from sglang.srt.speculative.draft_parallel import (
     model_draft_parallel_spec,
     resolve_draft_parallel_layout,
 )
+from sglang.srt.speculative.draft_hot_head import is_fp8_head, slice_hot_fp8_head
 from sglang.srt.speculative.draft_utils import DraftBackendFactory
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
@@ -443,14 +444,67 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 )
 
         else:
+            fp8_head_scale = None
             if self.hot_token_id is not None and head is not None:
-                head = head.clone()
                 self.hot_token_id = self.hot_token_id.to(head.device)
-                head.data = head.data[self.hot_token_id]
+                if is_fp8_head(head):
+                    # An FP8 target head is stored transposed ([hidden, vocab]):
+                    # gather the hot rows on the vocab axis and keep them FP8.
+                    head, fp8_head_scale = self._slice_hot_fp8_head(
+                        head, target_lm_head
+                    )
+                else:
+                    head = head.clone()
+                    head.data = head.data[self.hot_token_id]
 
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+            if fp8_head_scale is not None:
+                self._bind_fp8_draft_head(target_lm_head, fp8_head_scale)
+
+    def _slice_hot_fp8_head(self, head, target_lm_head):
+        quant_method = getattr(target_lm_head, "quant_method", None)
+        weight_scale = getattr(target_lm_head, "weight_scale", None)
+        if (
+            quant_method is None
+            or weight_scale is None
+            or any(
+                getattr(quant_method, name, False)
+                for name in ("use_marlin", "block_quant", "use_mxfp8")
+            )
+        ):
+            raise ValueError(
+                "--speculative-token-map with an FP8 target lm_head needs a "
+                "per-row or per-tensor FP8 linear method on the target lm_head."
+            )
+        hot_head, hot_scale = slice_hot_fp8_head(
+            head.data, weight_scale.data, self.hot_token_id
+        )
+        logger.info(
+            "Draft lm_head: %d hot FP8 rows sliced from the FP8 target head",
+            self.hot_token_id.numel(),
+        )
+        return (
+            torch.nn.Parameter(hot_head, requires_grad=False),
+            torch.nn.Parameter(hot_scale, requires_grad=False),
+        )
+
+    def _bind_fp8_draft_head(self, target_lm_head, weight_scale):
+        """Run the draft's FP8 hot rows through the target head's FP8 method."""
+        draft_lm_head = self.draft_runner.model.lm_head
+        if not is_fp8_head(draft_lm_head.weight):
+            raise ValueError(
+                f"{type(self.draft_runner.model).__name__} did not bind the FP8 hot "
+                "lm_head (tied word embeddings?); it cannot use an FP8 target head "
+                "with --speculative-token-map."
+            )
+        for name in ("weight_scale", "input_scale"):
+            if hasattr(draft_lm_head, name):
+                delattr(draft_lm_head, name)
+        draft_lm_head.weight_scale = weight_scale
+        draft_lm_head.input_scale = None
+        draft_lm_head.quant_method = target_lm_head.quant_method
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
