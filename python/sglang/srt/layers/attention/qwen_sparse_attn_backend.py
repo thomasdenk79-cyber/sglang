@@ -427,6 +427,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             Tuple[int, int, torch.dtype, torch.device],
             Tuple[torch.Tensor, torch.Tensor],
         ] = {}
+        # Scratch handed to CUDA graph capture, by address: the graphs keep raw
+        # pointers to it after a larger eager batch replaces it in _fa2_scratch.
+        self._fa2_graph_scratch: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         self._graph_seq_lens = None
         self._graph_token_to_batch = None
         self._graph_cu_seqlens_q = None
@@ -459,6 +462,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._nvfp4_cake = envs.SGLANG_QSA_NVFP4_DECODE.get().strip().lower() == "cake"
         self._cake_scales: Dict[int, Tuple[float, float]] = {}
         self._cake_buffers: Optional[Tuple[torch.Tensor, ...]] = None
+        # Cake (selection, gate, workspace) sets a CUDA graph was captured with:
+        # graphs keep raw pointers, so a larger eager batch must not free them.
+        self._cake_graph_buffers: Dict[int, Tuple[torch.Tensor, ...]] = {}
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:
@@ -1719,6 +1725,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 device=q.device,
             )
             bufs = self._cake_buffers = (sel, gate, ws)
+        if metadata.is_cuda_graph:
+            self._cake_graph_buffers[bufs[2].data_ptr()] = bufs
         sel_buf, gate, ws = bufs
         row_req = (
             metadata.row_req_pool_indices
@@ -2133,6 +2141,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         head_dim: int,
         dtype: torch.dtype,
         device: torch.device,
+        in_graph: bool,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         key = (num_kv_heads, head_dim, dtype, device)
         buffers = self._fa2_scratch.get(key)
@@ -2145,6 +2154,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 torch.zeros(shape, dtype=dtype, device=device),
             )
             self._fa2_scratch[key] = buffers
+        if in_graph:
+            self._fa2_graph_scratch[buffers[0].data_ptr()] = buffers
         return buffers[0][:capacity], buffers[1][:capacity]
 
     def _get_trtllm_sparse_tables(self, batch, pages_per_row, page, device):
@@ -2224,6 +2235,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             head_dim,
             packed_dtype,
             k_buffer.device,
+            in_graph=metadata.is_cuda_graph,
         )
         row_requests = (
             metadata.row_req_pool_indices
@@ -2551,6 +2563,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             kv_head_dim,
             q.dtype,
             k_buffer.device,
+            in_graph=metadata.is_cuda_graph,
         )
         row_requests = (
             metadata.row_req_pool_indices
