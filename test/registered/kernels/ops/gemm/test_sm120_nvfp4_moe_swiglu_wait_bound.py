@@ -39,6 +39,18 @@ class TestSwigluMoeWaitBound(unittest.TestCase):
             self.assertIn("kG1WaitTimeoutNs", loop)
             self.assertIn("__trap();", loop)
 
+    def test_counter_is_rechecked_before_trapping(self):
+        # The deadline is wall-clock time, which keeps running while the waiting CTA is
+        # descheduled; the trap must only fire if the counter is still short afterwards.
+        start = self.body.index("> kG1WaitTimeoutNs) {")
+        branch = self.body[start : self.body.index("__trap();", start)]
+        recheck = re.search(r"done\s*=\s*atomicAdd\(&p\.g1done\[u\],\s*0\);", branch)
+        self.assertIsNotNone(recheck, "no counter re-read after the deadline")
+        exit_ = re.search(r"if\s*\(done\s*>=\s*S::NT1\)\s*break;", branch)
+        self.assertIsNotNone(exit_, "no early exit when the producer finished")
+        self.assertLess(recheck.start(), exit_.start())
+        self.assertLess(exit_.start(), branch.index("printf("))
+
     def test_timeout_names_the_kernel(self):
         self.assertIn('"sm120_nvfp4_moe_swiglu: GEMM2 tile', self.body)
 

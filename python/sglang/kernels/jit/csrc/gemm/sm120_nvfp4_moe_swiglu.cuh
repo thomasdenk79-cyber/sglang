@@ -493,12 +493,16 @@ __global__ void __launch_bounds__(kThreads) persistent_main(Params p) {
     if (!g1 && tid == 0) {
       // The queue hands out every GEMM1 tile before any GEMM2 tile, so this wait ends within one
       // GEMM1 tile. Should the dependency counters ever be wrong, trap with a message instead of
-      // spinning until the channel is torn down without a kernel name.
+      // spinning until the channel is torn down without a kernel name. The timer also runs while
+      // this CTA is descheduled, so the counter is read once more after the deadline: a waiter
+      // whose producer finished in the meantime proceeds instead of trapping.
       const uint64_t wait_start = globaltimer_ns();
       int done;
       while ((done = atomicAdd(&p.g1done[u], 0)) < S::NT1) {
         __nanosleep(64);
         if (globaltimer_ns() - wait_start > kG1WaitTimeoutNs) {
+          done = atomicAdd(&p.g1done[u], 0);
+          if (done >= S::NT1) break;
           printf(
               "sm120_nvfp4_moe_swiglu: GEMM2 tile %d waited >%llu ns for unit %d/%d GEMM1 tiles "
               "(done %d of %d, T=%d)\n",
