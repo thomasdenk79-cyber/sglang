@@ -336,9 +336,12 @@ class QSATokenToKVPool(HybridLinearKVPool):
         if not self.full_attention_layer_id_mapping:
             return [], [], []
         tensors = [*self.qsa_key_state_buffer_pool, self.qsa_rope_position_buffer]
+        # One request owns a whole pending-state ring (qsa_ring_size rows), not
+        # just a compression-ratio page.  The compressed-K pool below uses its
+        # own page geometry; the two descriptors must not be conflated.
         return self._get_paged_state_buf_infos(
             tensors,
-            self.qsa_compress_ratio,
+            self.qsa_ring_size,
         )
 
     def get_qsa_pending_state_layer_ids(self):

@@ -72,7 +72,9 @@ class TestSliceHotFp8Head(CustomTestCase):
         hidden = torch.randn(5, HIDDEN)
         full = hidden @ _dequant_rows(head, scale).t()
         hot = hidden @ _dequant_rows(hot_head, hot_scale).t()
-        self.assertTrue(torch.equal(hot, full[:, HOT]))
+        # A GEMM over a different N may block its reduction differently, so the
+        # logits agree to rounding, not bitwise; the gathered weights are exact.
+        torch.testing.assert_close(hot, full[:, HOT], rtol=1e-5, atol=1e-5)
 
     def test_axis0_indexing_is_the_wrong_tensor(self):
         head, _, _ = _fp8_target_head()

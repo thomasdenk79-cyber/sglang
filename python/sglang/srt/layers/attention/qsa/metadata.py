@@ -257,7 +257,10 @@ def build_pending_ring_slots(
     rows = token_to_batch_idx.long()[: logical_positions.numel()]
     requests = req_pool_indices.long()[rows]
     positions = logical_positions.long()
-    slots = requests * ring_size + positions % ring_size
+    # Legacy callers construct QSAIndexerMetadata without a ring width; fall
+    # back to the compression ratio, as the graph path already does.
+    ring = ring_size or compress_ratio
+    slots = requests * ring + positions % ring
     if is_extend:
         lengths = sequence_lengths.long()[rows]
         pending = positions >= (lengths // compress_ratio) * compress_ratio

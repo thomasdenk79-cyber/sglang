@@ -82,6 +82,12 @@ def main() -> None:
     shutil.copytree(src_pkg, pkg, ignore=shutil.ignore_patterns("__pycache__", "aot"))
     (pkg / "aot").mkdir()
 
+    # Downstream bridge for the upstream FlashInfer merge-counter alias bug.
+    # SHA-guarded and idempotent: rejects unknown package revisions.
+    from cake_counter_fix import apply_counter_fix
+
+    print(f"cake counter fix: {apply_counter_fix(pkg)}")
+
     manifest = json.loads((pkg / "build.json").read_text())
     common = manifest["common"]
     cuda = cuda_version(nvcc)

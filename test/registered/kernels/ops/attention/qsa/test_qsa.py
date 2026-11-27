@@ -1775,6 +1775,7 @@ def test_qsa_draft_metadata_multi_step_graph(bs, padding):
             ),
             graph_prefix_lengths=torch.empty(bs, dtype=torch.int32, device="cuda"),
             compress_ratio=ratio,
+            ring_size=ratio,
         )
         return SimpleNamespace(
             sequence_lengths=torch.empty(bs, dtype=torch.int32, device="cuda"),

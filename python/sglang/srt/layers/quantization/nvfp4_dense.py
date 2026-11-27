@@ -137,7 +137,7 @@ def _native_min_m() -> int:
 
 
 def _native_fp4_enabled() -> bool:
-    """Canonical flag, with the handover's earlier spelling as an alias."""
+    """Only the canonical native NVFP4 prefilling flag is honoured."""
     return _env_flag(NATIVE_FP4_ENV)
 
 

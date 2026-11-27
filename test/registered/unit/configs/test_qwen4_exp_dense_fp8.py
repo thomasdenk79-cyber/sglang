@@ -20,7 +20,10 @@ from sglang.srt.qwen4_exp_dense_fp8 import (
     parse_qwen4_exp_dense_fp8_categories,
     select_qwen4_exp_dense_fp8_category,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 PROBE = "model.language_model.layers.0.linear_attn.in_proj_qkvz"
 
