@@ -62,12 +62,50 @@ def flag_applies(cond: str, cuda: tuple[int, int]) -> bool:
     return cuda == want if op == "==" else cuda >= want
 
 
+def source_revision(src: Path) -> str:
+    out = subprocess.run(
+        ["git", "-C", str(src), "rev-parse", "HEAD"], capture_output=True, text=True
+    )
+    return out.stdout.strip() if out.returncode == 0 else "unknown"
+
+
+NOTICE_FILES = ("LICENSE", "NOTICE")
+MODIFICATIONS = """# Modifications to FlashInfer's cake_qsa_nvfp4
+
+This package is a standalone copy of `flashinfer/experimental/cake_qsa_nvfp4` from
+FlashInfer (Apache-2.0; see LICENSE and NOTICE), source revision `{rev}`, built by
+SGLang's `scripts/cake_qsa/build_cake_qsa_sm120.py`.
+
+Changed by the SGLang project (Apache-2.0 section 4(b)):
+- `cake_backend.py`: the fused form's merge counters of a caller workspace are zeroed
+  in-stream before every fused launch, because the partials of a call with fewer rows
+  overlap a wider call's counter slot (`scripts/cake_qsa/cake_counter_fix.py`).
+
+All other files are unmodified copies; the compiled `aot/` libraries are built from
+the unmodified CUDA sources listed in `build.json`.
+"""
+
+
+def write_notices(src: Path, pkg: Path) -> None:
+    for name in NOTICE_FILES:
+        path = src / name
+        if not path.is_file():
+            raise SystemExit(f"{path} missing: the package must carry FlashInfer's {name}")
+        shutil.copyfile(path, pkg / name)
+    (pkg / "MODIFICATIONS.md").write_text(MODIFICATIONS.format(rev=source_revision(src)))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True, help="flashinfer v0.7.4 source checkout")
     ap.add_argument("--out", required=True, help="directory that will hold cake_qsa_nvfp4/")
     ap.add_argument("--arch", default="sm_120a")
     ap.add_argument("--jobs", type=int, default=int(os.environ.get("MAX_JOBS", "2")))
+    ap.add_argument(
+        "--replace",
+        action="store_true",
+        help="rebuild over an existing package (default: refuse, so a cited build is never overwritten)",
+    )
     args = ap.parse_args()
 
     import tvm_ffi.libinfo
@@ -78,15 +116,18 @@ def main() -> None:
     src_pkg = Path(args.src) / "flashinfer" / "experimental" / "cake_qsa_nvfp4"
     pkg = Path(args.out) / "cake_qsa_nvfp4"
     if pkg.exists():
+        if not args.replace:
+            raise SystemExit(f"{pkg} exists; build into a fresh --out or pass --replace")
         shutil.rmtree(pkg)
     shutil.copytree(src_pkg, pkg, ignore=shutil.ignore_patterns("__pycache__", "aot"))
     (pkg / "aot").mkdir()
 
     # Downstream bridge for the upstream FlashInfer merge-counter alias bug.
     # SHA-guarded and idempotent: rejects unknown package revisions.
-    from cake_counter_fix import apply_counter_fix
+    from cake_counter_fix import MODIFIED_FILES, apply_counter_fix
 
     print(f"cake counter fix: {apply_counter_fix(pkg)}")
+    write_notices(Path(args.src), pkg)
 
     manifest = json.loads((pkg / "build.json").read_text())
     common = manifest["common"]
@@ -145,8 +186,17 @@ def main() -> None:
                 "arches": [args.arch],
                 "cuda": f"{cuda[0]}.{cuda[1]}",
                 "cudart_version": cudart,
+                # Provenance only; the loader reads the four keys above.
+                "source_revision": source_revision(Path(args.src)),
+                "modified_files": {
+                    rel: sha256(pkg / rel) for rel in MODIFIED_FILES
+                },
+                "libraries": {
+                    lib["path"]: sha256(pkg / lib["path"]) for lib in libs
+                },
             },
             indent=2,
+            sort_keys=True,
         )
     )
     print(f"package ready: {pkg}")
