@@ -36,13 +36,17 @@ constants, read once per layer outside any capture.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
+import logging
 import sys
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 
 from sglang.srt.environ import envs
+
+logger = logging.getLogger(__name__)
 
 HEAD_DIM = 256
 # sigmoid(GATE_OPEN) == 1.0 exactly in fp32: the kernel's mandatory output gate
@@ -51,6 +55,16 @@ GATE_OPEN = 1.0e4
 
 _module = None
 _load_error: Optional[str] = None
+_identity: Optional[Tuple[str, str]] = None
+
+# cake_backend.py of FlashInfer v0.7.4 and v0.7.5.post1 (byte-identical): its fused
+# form zeroes a workspace's merge counters only once per (storage, rows * kv_heads),
+# so the partials of a call with fewer rows leave stale counters in a later, wider
+# call's slot (trap in the merge handshake). scripts/cake_qsa/cake_counter_fix.py
+# stages the fix into the standalone package; the unfixed module is refused here.
+UNFIXED_CAKE_BACKEND_SHA256 = frozenset(
+    {"3f78c9c4e1f947bcd6280b404636c6b7cf7837f1cc0194b8d0dadf8718db855f"}
+)
 
 
 def load_cake():
@@ -72,6 +86,45 @@ def load_cake():
 
 def load_error() -> Optional[str]:
     return _load_error
+
+
+def loaded_identity() -> Optional[Tuple[str, str]]:
+    """``(path, sha256)`` of the loaded ``cake_backend.py``, logged once; None if not loaded."""
+    global _identity
+    if _identity is None and _module is not None:
+        path = getattr(_module, "__file__", None) or "<unknown>"
+        try:
+            with open(path, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+        except OSError as exc:
+            digest = f"unreadable ({type(exc).__name__})"
+        _identity = (path, digest)
+        logger.info("QSA Cake backend: path=%s sha256=%s", path, digest)
+    return _identity
+
+
+def require_cake(device=None):
+    """The loaded Cake backend for SGLANG_QSA_NVFP4_DECODE=cake, or RuntimeError.
+
+    Selecting Cake explicitly must never degrade silently to the gather path: a
+    package that cannot be imported, the known-unfixed v0.7.4 backend, or a device
+    the package does not export all fail closed.
+    """
+    cake = load_cake()
+    if cake is None:
+        raise RuntimeError(
+            "SGLANG_QSA_NVFP4_DECODE=cake but cake_qsa_nvfp4 is not loadable from "
+            f"SGLANG_QSA_CAKE_PATH={envs.SGLANG_QSA_CAKE_PATH.get()!r}: {_load_error}"
+        )
+    path, digest = loaded_identity()
+    if digest in UNFIXED_CAKE_BACKEND_SHA256:
+        raise RuntimeError(
+            f"cake_qsa_nvfp4 at {path} is the unfixed FlashInfer v0.7.4 backend "
+            f"(sha256 {digest}); rebuild it with scripts/cake_qsa/build_cake_qsa_sm120.py"
+        )
+    if device is not None and not cake.is_supported(device):
+        raise RuntimeError(f"cake_qsa_nvfp4 at {path} does not support device {device}")
+    return cake
 
 
 def global_scale_as_float(scale, name: str) -> float:

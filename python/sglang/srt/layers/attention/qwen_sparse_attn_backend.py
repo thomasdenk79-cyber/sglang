@@ -71,7 +71,6 @@ from sglang.srt.utils import (
     is_npu,
     is_sm100_supported,
     is_sm120,
-    print_warning_once,
 )
 
 logger = logging.getLogger(__name__)
@@ -1672,18 +1671,19 @@ class QwenSparseAttnBackend(AttentionBackend):
         nvfp4_scales,
     ):
         """Cake decode on the NVFP4 pool in place (decode and MTP rows alike).
-        None means not expressible; the caller falls back to gather paths."""
+
+        SGLANG_QSA_NVFP4_DECODE=cake is an explicit request: a missing or
+        unfixed package, an unsupported shape or an unresolved scale raises
+        instead of falling back to the gather paths. None only for zero rows."""
         from sglang.srt.layers.attention.qsa import cake_decode
 
-        def skip(reason):
-            print_warning_once(f"SGLANG_QSA_NVFP4_DECODE=cake skipped: {reason}")
-            return None
+        def refuse(reason):
+            raise RuntimeError(f"SGLANG_QSA_NVFP4_DECODE=cake cannot serve this call: {reason}")
 
-        if cake_decode.load_cake() is None:
-            return skip(f"package not loadable ({cake_decode.load_error()})")
+        cake_decode.require_cake(q.device)
         reason = cake_decode.unsupported_reason(q, k_buffer, layer.scaling)
         if reason is not None:
-            return skip(reason)
+            refuse(reason)
         rows, topk = topk_indices.shape
         if rows == 0:
             return None
@@ -1692,7 +1692,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         scales = self._cake_scales.get(lid)
         if scales is None:
             if capturing:
-                return skip(f"layer {lid} global scales not read before capture")
+                refuse(f"layer {lid} global scales not read before capture")
             # Cake's ABI takes host floats; resolve them once, eagerly, from
             # the per-layer device tensors. Host-scalar inputs are rejected.
             scales = (
