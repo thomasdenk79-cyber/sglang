@@ -264,7 +264,7 @@ def build_pending_ring_slots(
     if is_extend:
         lengths = sequence_lengths.long()[rows]
         pending = positions >= (lengths // compress_ratio) * compress_ratio
-        slots = torch.where(pending, slots, positions % ring_size)
+        slots = torch.where(pending, slots, positions % ring)
     return slots
 
 
@@ -277,6 +277,8 @@ def build_group_ring_slots(
     ring_size: int,
 ) -> torch.Tensor:
     """Ring slots of a planned group's members, oldest first."""
+    # Same legacy fallback as build_pending_ring_slots and the graph kernels.
+    ring = ring_size or compress_ratio
     requests = req_pool_indices.long()[sequence_ids]
     offsets = torch.arange(
         compress_ratio - 1,
@@ -286,7 +288,7 @@ def build_group_ring_slots(
         dtype=torch.long,
     )
     positions = (group_end_positions[:, None] - offsets[None, :]).clamp_min(0)
-    return requests[:, None] * ring_size + positions % ring_size
+    return requests[:, None] * ring + positions % ring
 
 
 def build_rope_position_matrix(

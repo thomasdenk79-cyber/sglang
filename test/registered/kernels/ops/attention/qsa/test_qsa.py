@@ -36,6 +36,7 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseAttnBackend,
     QwenSparseMultiStepDraftBackend,
 )
+from sglang.srt.mem_cache.qsa_kv_pool import get_qsa_pending_ring_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.mem_cache_utils import routed
@@ -46,6 +47,10 @@ COMPRESS_RATIO = 4
 TOKEN_TOPK = 2048
 BLOCK_TOPK = TOKEN_TOPK // COMPRESS_RATIO
 FINAL_TOPK = TOKEN_TOPK + COMPRESS_RATIO - 1
+# Pending-ring width for 16 draft tokens at ratio 4 (get_qsa_pending_ring_size):
+# wider than the ratio, so fixtures exercise ring != ratio.
+DRAFT_TOKENS = 16
+RING_SIZE = get_qsa_pending_ring_size(COMPRESS_RATIO, DRAFT_TOKENS)
 
 
 def test_qsa_chunk_prefill_accepts_fp8_cached_prefix():
@@ -488,7 +493,8 @@ def test_qsa_cuda_graph_target_verify_ignores_capture_bucket_requests():
 
 def test_qsa_target_verify_rejects_branching_speculation():
     backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
-    backend.compress_ratio = 4
+    backend.compress_ratio = COMPRESS_RATIO
+    backend.token_to_kv_pool = SimpleNamespace(qsa_ring_size=RING_SIZE)
     try:
         backend._require_chain_speculation(
             ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=2)
@@ -497,19 +503,31 @@ def test_qsa_target_verify_rejects_branching_speculation():
         assert "topk=1" in str(exc)
     else:
         raise AssertionError("QSA target verification must reject tree branches")
-    # The pending-group ring keys state by position % ratio: a verify window
-    # wider than the ratio would collide within one forward.
-    try:
-        backend._require_chain_speculation(
-            ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=5)
-        )
-    except NotImplementedError as exc:
-        assert "compress ratio" in str(exc)
-    else:
-        raise AssertionError("QSA must reject draft windows wider than the ratio")
-    backend._require_chain_speculation(
-        ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=4)
-    )
+
+    def rejects(ring, draft_tokens):
+        backend.token_to_kv_pool = SimpleNamespace(qsa_ring_size=ring)
+        try:
+            backend._require_chain_speculation(
+                ForwardMode.TARGET_VERIFY,
+                SimpleNamespace(topk=1, draft_token_num=draft_tokens),
+            )
+        except NotImplementedError as exc:
+            assert "pending-ring maximum" in str(exc)
+            assert f"ring_size={ring}" in str(exc)
+            return True
+        return False
+
+    # The pending ring keys state by position % ring: a verify window may span
+    # at most ring - ratio + 1 tokens, so the oldest group it can complete is
+    # never overwritten within one forward. Ring 20 at ratio 4 allows 17.
+    assert RING_SIZE - COMPRESS_RATIO + 1 == 17
+    assert not rejects(RING_SIZE, DRAFT_TOKENS)
+    assert not rejects(RING_SIZE, 17)
+    assert rejects(RING_SIZE, 18)
+    # A ring sized for one group (the pre-ring layout) only admits one token.
+    assert not rejects(COMPRESS_RATIO, 1)
+    assert rejects(COMPRESS_RATIO, 2)
+    assert rejects(COMPRESS_RATIO, COMPRESS_RATIO)
 
 
 def test_qsa_mtp_cuda_graph_padding_stays_below_compression_boundary():
@@ -879,6 +897,7 @@ class _FakeQSAPool:
     qsa_index_head_dim = 128
     qsa_compressed_page_size = 64
     qsa_compress_ratio = COMPRESS_RATIO
+    qsa_ring_size = RING_SIZE
     qsa_token_topk = TOKEN_TOPK
     qsa_block_topk = BLOCK_TOPK
 
@@ -1013,6 +1032,7 @@ class _DispatchMetadata:
     compress_member_rows = None
     decode_logical_positions = None
     pending_ring_slots = None
+    ring_size = RING_SIZE
     # Consumed by the real _pending_ring_slots helper the dispatch indexer
     # borrows: one token row owned by request slot 1.
     token_to_batch_idx = torch.zeros(2, dtype=torch.int32)
@@ -1424,10 +1444,12 @@ def test_qsa_mtp_step_out_cache_loc_matches_draft_forward_layout():
     assert torch.equal(backend._step_out_cache_loc(fb, 0), flat)
 
 
+@pytest.mark.parametrize("ring", [0, RING_SIZE])
 @pytest.mark.parametrize("max_pages", [32, 129, 2048, 8193])
-def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
+def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages, ring):
     """For decode rows and target-verify fan-out (boundary and non-boundary),
-    replay kernels and the host refresh must build identical graph buffers."""
+    replay kernels and the host refresh must build identical graph buffers.
+    ring=0 is metadata without a ring width (legacy: ring == ratio)."""
     from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
 
     device = "cuda"
@@ -1435,6 +1457,7 @@ def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
 
     class _Pool:
         qsa_compress_ratio = ratio
+        qsa_ring_size = ring or ratio
         # compressed slots per full-KV page (page 64 tokens / ratio 4)
         qsa_compressed_page_size = full_page // ratio
         qsa_block_topk = 512
@@ -1469,6 +1492,7 @@ def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
                 token_to_kv_pool=routed(pool),
                 compress_ratio=ratio,
                 block_topk=512,
+                ring_size=ring,
                 req_pool_indices=torch.zeros(
                     num_rows, dtype=torch.int32, device=device
                 ),
@@ -1753,7 +1777,7 @@ def test_qsa_draft_metadata_multi_step_graph(bs, padding):
 
     pages, ratio, full_page = 129, 4, 64
     pool = SimpleNamespace(
-        qsa_compress_ratio=ratio, qsa_ring_size=ratio, qsa_compressed_page_size=16
+        qsa_compress_ratio=ratio, qsa_ring_size=RING_SIZE, qsa_compressed_page_size=16
     )
     table = torch.arange(
         (bs + 2) * pages * full_page, dtype=torch.int32, device="cuda"
@@ -1775,7 +1799,7 @@ def test_qsa_draft_metadata_multi_step_graph(bs, padding):
             ),
             graph_prefix_lengths=torch.empty(bs, dtype=torch.int32, device="cuda"),
             compress_ratio=ratio,
-            ring_size=ratio,
+            ring_size=RING_SIZE,
         )
         return SimpleNamespace(
             sequence_lengths=torch.empty(bs, dtype=torch.int32, device="cuda"),
