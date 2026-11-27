@@ -414,7 +414,8 @@ def _run_flashinfer_cutlass(
         )
         if result is not None:
             _log_swiglu_route_once("fused", x.shape[0])
-            return result
+            # Same post-processing as the CUTLASS path and PR #48262's head.
+            return _maybe_apply_routed_scaling_factor(result, quant_info, runner_config)
         _log_swiglu_route_once("cutlass:shape", x.shape[0])
     elif quant_info.quant_type == "fp4" and runner_config.is_gated and is_sm120():
         _log_swiglu_route_once("cutlass:gate", x.shape[0])

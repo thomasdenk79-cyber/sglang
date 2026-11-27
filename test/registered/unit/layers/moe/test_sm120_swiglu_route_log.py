@@ -31,5 +31,57 @@ class TestSwigluRouteLog(CustomTestCase):
         )
 
 
+class TestSwigluRoutedScaling(CustomTestCase):
+    """The fused route scales like the CUTLASS route (PR #48262 head parity)."""
+
+    def _run(self, apply_scaling):
+        import contextlib
+        from types import SimpleNamespace
+
+        import torch
+
+        x = torch.zeros(3, 256, dtype=torch.bfloat16)
+        fused = torch.ones(3, 256, dtype=torch.bfloat16)
+        dispatch = SimpleNamespace(
+            hidden_states=x,
+            topk_output=SimpleNamespace(
+                topk_weights=torch.ones(3, 1), topk_ids=torch.zeros(3, 1, dtype=torch.int32)
+            ),
+        )
+        quant_info = SimpleNamespace(
+            quant_type="fp4", w13_weight=None, w2_weight=None, quant_scales=None,
+            pair_w2_weight=None, swiglu_alpha=None, swiglu_beta=None, swiglu_limit=None,
+            apply_routed_scaling_factor=apply_scaling,
+        )
+        runner_config = SimpleNamespace(
+            is_gated=True, activation="silu", moe_ep_size=1, moe_tp_size=1,
+            routed_scaling_factor=2.5,
+        )
+        with contextlib.ExitStack() as stack:
+            enter = stack.enter_context
+            enter(mock.patch.object(fc, "_flashinfer_cutlass_fused_moe", return_value=(None, None)))
+            enter(mock.patch.object(fc, "_prescale_router_weight_on_input", side_effect=lambda d, r: d))
+            enter(mock.patch.object(fc, "_prepare_input", return_value=(x, None, torch.bfloat16, 256)))
+            enter(mock.patch.object(fc, "is_sm120", return_value=True))
+            enter(mock.patch.object(fc, "_flashinfer_autotune_active", return_value=False))
+            enter(mock.patch.object(fc, "use_symmetric_memory", return_value=contextlib.nullcontext()))
+            enter(mock.patch.object(fc, "get_parallel", return_value=SimpleNamespace(tp_group=None)))
+            enter(mock.patch.object(fc, "is_allocation_symmetric", return_value=False))
+            enter(mock.patch.object(fc.envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE, "get", return_value=False))
+            enter(mock.patch.object(fc.envs.FLASHINFER_NVFP4_4OVER6, "get", return_value=False))
+            enter(mock.patch(
+                "sglang.kernels.ops.gemm.sm120_nvfp4_moe.try_nvfp4_moe_swiglu",
+                return_value=fused.clone(),
+            ))
+            enter(mock.patch.object(fc, "_SWIGLU_ROUTES_LOGGED", set()))
+            return fc._run_flashinfer_cutlass(
+                dispatch_output=dispatch, quant_info=quant_info, runner_config=runner_config
+            )
+
+    def test_fused_result_gets_the_routed_scaling_factor(self):
+        self.assertEqual(float(self._run(True)[0, 0]), 2.5)
+        self.assertEqual(float(self._run(False)[0, 0]), 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()
