@@ -8,6 +8,7 @@ small quant_info payload and route through ``MoeRunner``.
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -37,6 +38,19 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import is_flashinfer_available
 from sglang.srt.utils.device import is_sm120
 from sglang.srt.utils.triton_utils import next_power_of_2
+
+logger = logging.getLogger(__name__)
+
+# Routes of the SM120 NVFP4 gated-SwiGLU MoE already logged in this process: one
+# host-side line per route, so a run's log names the path it served without a
+# per-call cost (and without the donor's trace flag).
+_SWIGLU_ROUTES_LOGGED: set = set()
+
+
+def _log_swiglu_route_once(route: str, num_tokens: int) -> None:
+    if route not in _SWIGLU_ROUTES_LOGGED:
+        _SWIGLU_ROUTES_LOGGED.add(route)
+        logger.info("SM120 NVFP4 SwiGLU MoE route=%s (first at rows=%d)", route, num_tokens)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
@@ -399,7 +413,11 @@ def _run_flashinfer_cutlass(
             out=output,
         )
         if result is not None:
+            _log_swiglu_route_once("fused", x.shape[0])
             return result
+        _log_swiglu_route_once("cutlass:shape", x.shape[0])
+    elif quant_info.quant_type == "fp4" and runner_config.is_gated and is_sm120():
+        _log_swiglu_route_once("cutlass:gate", x.shape[0])
 
     if quant_info.quant_type == "fp4":
         w13_weight = w13_weight.view(torch.long)
