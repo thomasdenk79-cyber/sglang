@@ -90,6 +90,13 @@ def _nvfp4_scratch_dtype_from_mode(mode):
     raise ValueError(f"SGLANG_QSA_NVFP4_SCRATCH must be 'fp8' or 'bf16', got {mode!r}")
 
 
+def _qsa_cake_stream_id(device) -> int:
+    """Identity of the stream owning the one cached Cake buffer (0 on CPU)."""
+    if getattr(device, "type", "cpu") != "cuda":
+        return 0
+    return int(torch.cuda.current_stream(device).cuda_stream)
+
+
 def _qsa_nvfp4_quant_method(pool):
     getter = getattr(pool, "get_kv_cache_quant_method", None)
     quant_method = getter() if callable(getter) else None
@@ -462,6 +469,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._nvfp4_cake = envs.SGLANG_QSA_NVFP4_DECODE.get().strip().lower() == "cake"
         self._cake_scales: Dict[int, Tuple[float, float]] = {}
         self._cake_buffers: Optional[Tuple[torch.Tensor, ...]] = None
+        self._cake_buffer_stream: Optional[int] = None
+        self._cake_bytes_logged = False
         # Cake (selection, gate, workspace) sets a CUDA graph was captured with:
         # graphs keep raw pointers, so a larger eager batch must not free them.
         self._cake_graph_buffers: Dict[int, Tuple[torch.Tensor, ...]] = {}
@@ -1665,6 +1674,28 @@ class QwenSparseAttnBackend(AttentionBackend):
         logger.info("QSA NVFP4 KV: scratch=%s decode=%s", mode, decode)
         self._nvfp4_kv_plan_logged = True
 
+    def _assert_cake_stream_owner(self, stream_id: int) -> None:
+        """The cached (selection, gate, workspace) tuple has one owner stream.
+
+        CUDA graphs keep raw pointers into it; a second lane must not reuse or
+        reallocate it. The first allocation takes the owner; later calls,
+        including eager growth, have to come from the same stream.
+        """
+        owner = self._cake_buffer_stream
+        if owner is not None and owner != stream_id:
+            raise RuntimeError(
+                "QSA Cake decode buffers are owned by CUDA stream "
+                f"{owner}; cannot use or reallocate them on stream {stream_id}. "
+                "Use one lane per backend or per-lane buffers."
+            )
+
+    def _log_cake_workspace_bytes_once(self, num_bytes: int) -> None:
+        """Record the workspace size once; large capacities reach ~2.2 GiB."""
+        if self._cake_bytes_logged:
+            return
+        logger.info("QSA Cake decode workspace allocated: %d bytes", num_bytes)
+        self._cake_bytes_logged = True
+
     def _forward_nvfp4_cake_decode(
         self,
         q,
@@ -1693,7 +1724,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         rows, topk = topk_indices.shape
         if rows == 0:
             return None
+        stream_id = _qsa_cake_stream_id(q.device)
         capturing = torch.cuda.is_current_stream_capturing()
+        if not capturing:
+            # Capture runs on PyTorch's private side stream by design; the
+            # single-owner rule is about eager lanes sharing the raw pointers.
+            self._assert_cake_stream_owner(stream_id)
         lid = layer.layer_id
         scales = self._cake_scales.get(lid)
         if scales is None:
@@ -1725,6 +1761,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 device=q.device,
             )
             bufs = self._cake_buffers = (sel, gate, ws)
+            self._cake_buffer_stream = stream_id
+            self._log_cake_workspace_bytes_once(ws.numel())
         if metadata.is_cuda_graph:
             self._cake_graph_buffers[bufs[2].data_ptr()] = bufs
         sel_buf, gate, ws = bufs

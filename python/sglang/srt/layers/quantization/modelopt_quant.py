@@ -1631,6 +1631,27 @@ class ModelOptFp4Config(ModelOptQuantConfig):
         self._qwen4_exp_dense_fp8_categories = enabled_categories
         return select_qwen4_exp_dense_fp8_category(prefix, enabled_categories)
 
+    def _qwen4_exp_mtp_dense_category(self, prefix: str) -> Optional[str]:
+        """`mtp_dense` category for the non-serialized MTP draft config.
+
+        The draft registers its modules without an "mtp" prefix segment
+        (weights are remapped mtp.* -> model.*), so one is prepended for the
+        category selector's MTP rules. Ported from the qualified NVFP4 donor.
+        """
+        if not getattr(self, "_qwen4_exp_mtp_draft", False):
+            return None
+        try:
+            enabled = get_model().qwen4_exp_dense_fp8
+        except Exception:
+            return None
+        if enabled is None:
+            return None
+        enabled_categories = parse_qwen4_exp_dense_fp8_categories(enabled)
+        self._qwen4_exp_dense_fp8_categories = enabled_categories
+        if "mtp" not in prefix.split("."):
+            prefix = f"mtp.{prefix}"
+        return select_qwen4_exp_dense_fp8_category(prefix, enabled_categories)
+
     def _qwen4_exp_dense_fp8_linear_method(self, category: str) -> LinearMethodBase:
         if self._qwen4_exp_dense_fp8_config is None:
             self._qwen4_exp_dense_fp8_config = Fp8Config(
@@ -1872,6 +1893,15 @@ class ModelOptFp4Config(ModelOptQuantConfig):
 
         if not self.is_checkpoint_nvfp4_serialized:
             if isinstance(layer, (LinearBase, ParallelLMHead)):
+                # The in-model MTP draft uses a non-serialized modelopt_fp4
+                # config; its dense projections would otherwise stay BF16.
+                # The opt-in `mtp_dense` category routes them through FP8.
+                if isinstance(layer, LinearBase) and getattr(
+                    self, "_qwen4_exp_mtp_draft", False
+                ):
+                    category = self._qwen4_exp_mtp_dense_category(prefix)
+                    if category is not None:
+                        return self._qwen4_exp_dense_fp8_linear_method(category)
                 # Load-time quantization applies only to MoE weights.
                 return UnquantizedLinearMethod()
             if isinstance(layer, FusedMoE):

@@ -59,6 +59,16 @@ def _mtp_quant_config(quant_config):
     quantized; the loader's fusion gate has to see the same normalization the
     constructor applies, or it would answer for the target's quantization.
     """
+    # Non-serialized modelopt_fp4 is the in-model MTP draft built with
+    # --speculative-draft-model-quantization modelopt_fp4. Mark it so the
+    # loader can route the draft's dense projections to the opt-in
+    # `mtp_dense` FP8 category; its prefixes carry no "mtp" segment.
+    if quant_config and (
+        quant_config.get_name() == "modelopt_fp4"
+        and not getattr(quant_config, "is_checkpoint_nvfp4_serialized", True)
+    ):
+        quant_config._qwen4_exp_mtp_draft = True
+        logger.info("mtp quant config: non-serialized modelopt_fp4 draft config")
     # Serialized Qwen3.5 ModelOpt checkpoints keep embedded MTP weights in
     # BF16. Disable quantization for those checkpoints; non-serialized
     # modelopt_fp4 still converts MoE expert weights on load.

@@ -178,6 +178,25 @@ def _qsa_index_share_requested(hf_config) -> bool:
     )
 
 
+def qsa_mtp_index_share_tail_width(
+    num_steps: int, adaptive: bool, cfg_path: Optional[str] = None
+) -> int:
+    """Width of the single MTP selection tail, sized for the widest tier.
+
+    Adaptive speculation swaps draft backends between step tiers; one buffer
+    sized for the largest candidate step stays valid for every tier and can be
+    rebound on a state switch. Mirrors the donor's largest-tier allocation.
+    """
+    widest = int(num_steps)
+    if adaptive:
+        from sglang.srt.speculative.adaptive_spec_params import (
+            resolve_candidate_steps_from_config,
+        )
+
+        widest = max([widest, *resolve_candidate_steps_from_config(cfg_path)])
+    return widest + 1
+
+
 def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
     """The largest prefill batch this runner captured a graph for; 0 for an eager
     runner, which captures none."""
@@ -568,14 +587,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             or not isinstance(self.draft_extend_attn_backend, QwenSparseAttnBackend)
         ):
             return
-        if get_spec().speculative_adaptive:
-            # Adaptive speculation switches SpecRuntimeState between the draft-extend
-            # capture and the decode lookup; per-state index buffers would not match.
-            logger.warning(
-                "index_share_for_mtp_iteration is disabled under adaptive "
-                "speculative decoding"
-            )
-            return
+        # Under adaptive speculation the backends are swapped between tiers.
+        # One buffer sized for the widest tier serves all of them; it is
+        # rebound to the new backends by reinstall_qsa_mtp_index_share().
+        adaptive = bool(get_spec().speculative_adaptive)
         from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 
         layer_ids = sorted(
@@ -595,15 +610,33 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             layer_ids=layer_ids,
             num_requests=self.draft_runner.req_to_token_pool.req_to_token.shape[0],
             token_topk=expanded_width,
-            tail_width=get_spec().speculative_num_steps + 1,
+            tail_width=qsa_mtp_index_share_tail_width(
+                get_spec().speculative_num_steps,
+                adaptive,
+                get_spec().speculative_adaptive_config,
+            ),
             device=self.draft_runner.device,
         )
+        self._qsa_mtp_shared_sparse_indices = state
         for backend in (self.draft_attn_backend, self.draft_extend_attn_backend):
             backend.set_mtp_shared_sparse_indices(state)
         logger.info(
             "QSA MTP index sharing enabled: draft decode steps reuse the "
             f"draft-extend selection for layers {layer_ids}"
         )
+
+    def reinstall_qsa_mtp_index_share(self) -> None:
+        """Rebind the one shared selection buffer to a tier's new backends.
+
+        An adaptive state switch rebuilds the draft backends; the buffer is
+        sized for the widest tier, so every tier reuses the same instance.
+        """
+        state = getattr(self, "_qsa_mtp_shared_sparse_indices", None)
+        if state is None:
+            return
+        for backend in (self.draft_attn_backend, self.draft_extend_attn_backend):
+            if backend is not None:
+                backend.set_mtp_shared_sparse_indices(state)
 
     def _capture_cuda_graphs(self):
         """Capture the draft worker's own cuda graphs (decode + draft-extend)."""
@@ -2150,6 +2183,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 speculative_moe_a2a_backend_context(),
             ):
                 self._draft_worker.init_attention_backend()
+                # Bind before capture: the new backends' graphs must record
+                # the shared index reads, not just replay with them attached.
+                self._draft_worker.reinstall_qsa_mtp_index_share()
                 self._draft_worker._capture_cuda_graphs()
 
             # Build target attention backend and CUDA graph runner
@@ -2248,6 +2284,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if state.draft_extend_attn_backend is not None:
             dw.draft_runner.attn_backend = state.draft_extend_attn_backend
         dw.cuda_graph_runner_for_draft_extend = state.cuda_graph_runner_for_draft_extend
+        # A state switch builds new QSA backends; rebind the one shared
+        # selection buffer (sized for the widest tier) to them.
+        dw.reinstall_qsa_mtp_index_share()
         dw._rebuild_topk1_chain_buffers()
 
         # Target side
