@@ -35,6 +35,12 @@ def _index_k_bytes(*, kv_heads: int, head_dim: int, dtype: torch.dtype) -> int:
     return kv_heads * head_dim * dtype.itemsize
 
 
+# PORT SOURCE: get_qsa_pending_ring_size is taken unchanged from sglang @
+# 0fd0cd30dc64583aea61b7821a3ca6f771e91ddb,
+# python/sglang/srt/mem_cache/qsa_kv_pool.py (Apache-2.0). The ring_size
+# plumbing through this pool, the KV cache configurator, the QSA metadata and
+# indexer and the verify guard adapts the same design to this code base and
+# is not a verbatim copy.
 def get_qsa_pending_ring_size(compress_ratio: int, max_draft_tokens: int) -> int:
     """Return the per-request pending-ring width for a verify window."""
 

@@ -112,8 +112,11 @@ def _transpose_module(rows: int, cols: int):
 # ---- SM120 NVFP4 MoE SwiGLU (G-MOE port) ----
 # Host section from donor sm120_nvfp4_moe.py @ 8d96ee6f (SWIGLU_MAX_TOKENS,
 # uint8 views, before_launch hook); kernel from d5a4bc5a35 / PR #48262 e5bca6d6
-# (md5 0a7ea19c). The MTP-MMA and weight-transpose paths above are unchanged.
-# See PORT_NOTES.md for provenance, license and validation scope.
+# (md5 0a7ea19c before this fork bounded the GEMM2 dependency wait and added the
+# counter re-read). The MTP-MMA and weight-transpose paths above are unchanged.
+# License: Apache-2.0, as the sources. Validation scope: bitwise against the
+# CUTLASS fallback on sm_120 only, test/registered/kernels/ops/gemm/
+# test_sm120_nvfp4_moe_swiglu.py; no other architecture is covered.
 
 SWIGLU_MAX_TOKENS = 512
 

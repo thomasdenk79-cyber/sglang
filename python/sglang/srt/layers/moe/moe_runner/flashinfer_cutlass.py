@@ -378,7 +378,7 @@ def _run_flashinfer_cutlass(
     # Both A and B arms must set SGLANG_FLASHINFER_MOE_FUSED_FINALIZE=0. The
     # U01 _sm120_mtp_mma_supported() gate requires the opposite value, so that
     # MTP path stays disabled and is deliberately left unchanged here.
-    # Source: d5a4bc5a35 / PR #48262 head e5bca6d6; see PORT_NOTES.md.
+    # Source: d5a4bc5a35 / PR #48262 head e5bca6d6.
     if (
         quant_info.quant_type == "fp4"
         and runner_config.is_gated
