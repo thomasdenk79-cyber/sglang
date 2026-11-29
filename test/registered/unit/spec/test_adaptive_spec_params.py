@@ -2,9 +2,13 @@ import json
 import tempfile
 import unittest
 
+from sglang.srt.environ import envs
+from sglang.srt.speculative import adaptive_spec_params
 from sglang.srt.speculative.adaptive_spec_params import (
+    SUPPORTED_ADAPTIVE_KEYS,
     AdaptiveSpeculativeParams,
     AdaptiveStepSlot,
+    ignored_adaptive_config_keys,
     resolve_candidate_steps_from_config,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_xpu_ci
@@ -338,6 +342,91 @@ class TestAdaptiveSpeculativeParams(CustomTestCase):
             f.flush()
             params = AdaptiveSpeculativeParams(initial_steps=3, cfg_path=f.name)
         self.assertEqual(params._slots[1].up_hysteresis, 0.1)
+
+
+class TestIgnoredConfigKeys(CustomTestCase):
+    # A config for a throughput-model controller: only candidate_steps,
+    # warmup_batches and update_interval mean anything to AdaptiveStepSlot.
+    FOREIGN = {
+        "1": {
+            "candidate_steps": [3, 7, 15],
+            "warmup_batches": 15,
+            "update_interval": 10,
+            "buckets": [0.8, 0.95],
+            "switch_margin": 0.1,
+            "down_margin": {"3": 0.03},
+        },
+        "2": {
+            "candidate_steps": [3, 7],
+            "step_time_ms": {"3": 11.2, "7": 15.25},
+        },
+    }
+
+    def setUp(self):
+        adaptive_spec_params._reported_ignored_keys.clear()
+
+    def _write(self, cfg):
+        f = tempfile.NamedTemporaryFile("w", suffix=".json")
+        json.dump(cfg, f)
+        f.flush()
+        self.addCleanup(f.close)
+        return f.name
+
+    def test_supported_keys_are_exactly_what_the_slot_reads(self):
+        # Every supported key must change the slot, so the list cannot drift
+        # from AdaptiveStepSlot.__init__ without this test noticing.
+        base = AdaptiveStepSlot(3, {"candidate_steps": [1, 3, 7]})
+        probes = {
+            "candidate_steps": [1, 3],
+            "ema_alpha": 0.9,
+            "update_interval": 99,
+            "warmup_batches": 99,
+            "down_hysteresis": 0.4,
+            "up_hysteresis": 0.4,
+            "ceiling_coeff": 3,
+        }
+        self.assertEqual(set(probes), set(SUPPORTED_ADAPTIVE_KEYS))
+        for key, value in probes.items():
+            slot = AdaptiveStepSlot(3, {"candidate_steps": [1, 3, 7], key: value})
+            self.assertNotEqual(vars(slot), vars(base), key)
+
+    def test_reports_ignored_keys_by_scope(self):
+        cfg = dict(self.FOREIGN, tail_bias=0.75, ema_alpha=0.2, _comment="x")
+        self.assertEqual(
+            ignored_adaptive_config_keys(cfg),
+            {
+                "*": ["tail_bias"],
+                "1": ["buckets", "down_margin", "switch_margin"],
+                "2": ["step_time_ms"],
+            },
+        )
+
+    def test_native_config_reports_nothing(self):
+        self.assertEqual(
+            ignored_adaptive_config_keys(adaptive_spec_params.DEFAULT_ADAPTIVE_CONFIG),
+            {},
+        )
+
+    def test_foreign_config_warns_once_and_still_loads(self):
+        path = self._write(self.FOREIGN)
+        with self.assertLogs(adaptive_spec_params.logger, "WARNING") as logs:
+            params = AdaptiveSpeculativeParams(initial_steps=3, cfg_path=path)
+            self.assertEqual(resolve_candidate_steps_from_config(path), [3, 7, 15])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("step_time_ms", logs.output[0])
+        self.assertIn("BS 1: buckets, down_margin, switch_margin", logs.output[0])
+        # The policy that runs is the EMA rule with its own defaults.
+        self.assertEqual(params._slots[1].candidate_steps, [3, 7, 15])
+        self.assertEqual(params._slots[1].update_interval, 10)
+        self.assertEqual(params._slots[2].down_hysteresis, -0.25)
+
+    def test_strict_mode_rejects_foreign_config(self):
+        path = self._write(self.FOREIGN)
+        with envs.SGLANG_SPEC_ADAPTIVE_STRICT_CONFIG.override(True):
+            with self.assertRaisesRegex(ValueError, "step_time_ms"):
+                AdaptiveSpeculativeParams(initial_steps=3, cfg_path=path)
+            native = self._write({"1": {"candidate_steps": [1, 3], "ema_alpha": 0.5}})
+            AdaptiveSpeculativeParams(initial_steps=3, cfg_path=native)
 
 
 class TestBatchSizeRouting(CustomTestCase):

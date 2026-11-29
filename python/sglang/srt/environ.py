@@ -1932,6 +1932,9 @@ class Envs:
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
     # back to steps>0 starts from a cold draft state (low accept until it recovers).
     SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND = EnvBool(False)
+    # Reject a --speculative-adaptive-config file that carries keys the adaptive
+    # controller does not read (off: log them once as a warning and continue).
+    SGLANG_SPEC_ADAPTIVE_STRICT_CONFIG = EnvBool(False)
     # Which speculative decisions rank 0 broadcasts to its TP group. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".

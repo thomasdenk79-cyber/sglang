@@ -13,6 +13,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.model_override_base import resolved_view, resolving_view
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import attn_dp_enabled_of
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import log_info_on_rank0
@@ -48,6 +49,73 @@ DEFAULT_ADAPTIVE_CONFIG: dict[str, dict] = {
         "ceiling_coeff": 0,
     },
 }
+
+
+#: Every key AdaptiveStepSlot reads, per BS slot or as a file-wide default.
+SUPPORTED_ADAPTIVE_KEYS = frozenset(
+    {
+        "candidate_steps",
+        "ema_alpha",
+        "update_interval",
+        "warmup_batches",
+        "down_hysteresis",
+        "up_hysteresis",
+        "ceiling_coeff",
+    }
+)
+
+# Config files already reported, so the two loads at startup log once.
+_reported_ignored_keys: set[str] = set()
+
+
+def ignored_adaptive_config_keys(cfg: dict) -> dict[str, list[str]]:
+    """Keys of an adaptive config this controller never reads, by scope.
+
+    ``"*"`` holds file-wide keys, each BS key its own entry. Keys starting with
+    ``_`` are comments. A config written for another controller (for example one
+    that selects steps from ``step_time_ms`` and confidence buckets) parses
+    cleanly here, but only its ``candidate_steps`` and the shared timing keys
+    take effect; the step policy is then this EMA rule, not the one the file
+    describes.
+    """
+    ignored: dict[str, list[str]] = {}
+    for key, value in cfg.items():
+        if key.startswith("_"):
+            continue
+        if key.isdigit():
+            if isinstance(value, dict):
+                unknown = sorted(
+                    k
+                    for k in value
+                    if k not in SUPPORTED_ADAPTIVE_KEYS and not k.startswith("_")
+                )
+                if unknown:
+                    ignored[key] = unknown
+        elif key not in SUPPORTED_ADAPTIVE_KEYS:
+            ignored.setdefault("*", []).append(key)
+    if "*" in ignored:
+        ignored["*"].sort()
+    return ignored
+
+
+def _report_ignored_keys(cfg_path: str, cfg: dict) -> None:
+    ignored = ignored_adaptive_config_keys(cfg)
+    if not ignored:
+        return
+    detail = "; ".join(
+        f"{'file-wide' if scope == '*' else 'BS ' + scope}: {', '.join(keys)}"
+        for scope, keys in sorted(ignored.items())
+    )
+    message = (
+        f"speculative_adaptive_config {cfg_path}: keys this adaptive controller "
+        f"does not read and therefore ignores ({detail}). Supported keys: "
+        f"{', '.join(sorted(SUPPORTED_ADAPTIVE_KEYS))}."
+    )
+    if envs.SGLANG_SPEC_ADAPTIVE_STRICT_CONFIG.get():
+        raise ValueError(message)
+    if cfg_path not in _reported_ignored_keys:
+        _reported_ignored_keys.add(cfg_path)
+        logger.warning(message)
 
 
 def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
@@ -102,6 +170,7 @@ def _load_adaptive_config(
     if cfg_path is not None:
         with open(cfg_path) as f:
             cfg = json.load(f)
+        _report_ignored_keys(cfg_path, cfg)
     else:
         cfg = DEFAULT_ADAPTIVE_CONFIG
 
