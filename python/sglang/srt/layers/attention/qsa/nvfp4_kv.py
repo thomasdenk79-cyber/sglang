@@ -25,13 +25,14 @@ The NVFP4 recipe stores each full-attention layer as packed E2M1 pairs
 E4M3 block scale per 16 elements ``[slots, heads, dim/16]``; a value is
 ``e2m1 * block_scale * global_scale`` (flashinfer ``nvfp4_kv_quantize``).
 
-QSA never hands the pool to an attention kernel: decode, verify and draft gather
-the selected top-k rows into a scratch, and prefix chunk-prefill gathers the
-whole context into a packed tensor. These kernels do the same gathers but
-dequantize on the way, so the scratch keeps its BF16 (or FP8) dtype, every
-downstream kernel is unchanged, and the pool needs no dequant workspace.
-The global scales are 1-element device tensors, so the gathers are CUDA-graph
-safe.
+QSA hands the pool to an attention kernel only with
+`SGLANG_QSA_NVFP4_DECODE=cake`, which reads the packed pool in place; otherwise
+decode, verify and draft gather the selected top-k rows into a scratch, and
+prefix chunk-prefill gathers the whole context into a packed tensor. These
+kernels do the same gathers but dequantize on the way, so the scratch keeps its
+BF16 (or FP8) dtype, every downstream kernel is unchanged, and the pool needs no
+dequant workspace. The global scales are 1-element device tensors, so the
+gathers are CUDA-graph safe.
 """
 
 from __future__ import annotations

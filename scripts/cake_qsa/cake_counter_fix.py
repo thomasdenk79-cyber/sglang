@@ -13,7 +13,8 @@
 # ==============================================================================
 """Stage the fused-merge counter fix into a standalone Cake QSA NVFP4 package.
 
-FlashInfer v0.7.4 (and v0.7.5.post1, byte-identical ``cake_backend.py``) zeroes a
+FlashInfer v0.7.4, v0.7.5.post1, v0.7.6rc2 and the inspected main snapshot all
+carry the byte-identical ``cake_backend.py`` (sha256 3f78c9c4...) and zeroes a
 caller workspace's merge counters once per (storage, rows * kv_heads). The partials
 of a call with fewer rows start inside a wider call's counter slot, so the wider call
 later launches on stale counters and traps in the merge handshake. The fix zeroes the

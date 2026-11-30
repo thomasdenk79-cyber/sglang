@@ -18,8 +18,11 @@ PORT SOURCE: donor ``sglang-donor-lkg-base`` @
 ``f9bf31ad1a7336e075f3965d9b1f45fee8ffb4b0``,
 ``scripts/cake_qsa/build_cake_qsa_sm120.py`` (Apache-2.0).
 
-The flashinfer 0.7.4 wheel ships `flashinfer/experimental/cake_qsa_nvfp4` without
-`csrc/` and `aot/`. This script copies the package from a v0.7.4 source checkout,
+FlashInfer ships `flashinfer/experimental/cake_qsa_nvfp4` without `csrc/` and
+`aot/`. This script copies the package from a source checkout. v0.7.4,
+v0.7.5.post1, v0.7.6rc2 and the inspected main snapshot have a byte-identical
+`cake_backend.py` (sha256 3f78c9c4...), so the counter fix below applies to all;
+`--src` only needs to point at one of those revisions.
 checks every source against `build.json` sha256, compiles the requested arch
 libraries with nvcc into `aot/` and writes `aot/build_info.json`. The result is a
 top-level `cake_qsa_nvfp4` package that imports only torch and tvm_ffi, so it
@@ -97,7 +100,9 @@ def write_notices(src: Path, pkg: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", required=True, help="flashinfer v0.7.4 source checkout")
+    ap.add_argument("--src", required=True,
+                    help="FlashInfer checkout with the known cake_backend.py revision "
+                         "(v0.7.4 / v0.7.5.post1 / v0.7.6rc2 / inspected main)")
     ap.add_argument("--out", required=True, help="directory that will hold cake_qsa_nvfp4/")
     ap.add_argument("--arch", default="sm_120a")
     ap.add_argument("--jobs", type=int, default=int(os.environ.get("MAX_JOBS", "2")))
