@@ -87,6 +87,13 @@ NATIVE_FP4_ENV_LEGACY = "SGLANG_NVFP4_DENSE_PREFILL_NATIVE_FP4"
 #: `b12x` on SM120 / CUDA 13 and falls back to CUTLASS for ragged K.
 NATIVE_BACKEND_ENV = "SGLANG_NVFP4_DENSE_PREFILL_NATIVE_BACKEND"
 
+#: Phase A MIN-M gate: minimum M at which the native FP4 GEMM is worth using.
+#: Default 0 preserves the current behaviour (every large-M prefill takes the
+#: native path when enabled). Set it to the measured GEMV↔GEMM crossover so
+#: moderate-M prefill stays on the proven GEMV/dequant path. Off by default
+#: in the sense that 0 means "no gate".
+NATIVE_MIN_M_ENV = "SGLANG_NVFP4_DENSE_PREFILL_NATIVE_MIN_M"
+
 #: This fork targets CUDA sm_120, where `sglang` uses e4m3fn (finite max 448), not
 #: the ROCm e4m3fnuz (max 224). Keeping the dtype/max local (rather than importing
 #: `fp8_dtype` / `fp8_max`) makes the scale bookkeeping testable on CPU.
@@ -150,6 +157,19 @@ def _native_fp4_helpers():
 def _native_fp4_backend() -> str:
     """Explicit FlashInfer backend for reproducible native FP4 benchmarks."""
     return os.environ.get(NATIVE_BACKEND_ENV, "auto").strip().lower()
+
+
+def _native_min_m() -> int:
+    """Measured crossover: below this M the native GEMM is not worth its cost.
+
+    A bad value (non-numeric or negative) falls back to 0, i.e. no gate, so a
+    misconfiguration cannot silently disable the whole native path.
+    """
+    try:
+        value = int(os.environ.get(NATIVE_MIN_M_ENV, "0").strip())
+    except (TypeError, ValueError):
+        return 0
+    return max(0, value)
 
 
 def _native_fp4_enabled() -> bool:
@@ -452,6 +472,7 @@ class NVFP4DenseLinearMethod:
         # there is no host sync.
         if (
             _native_fp4_enabled()
+            and M >= _native_min_m()
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and x.stride(1) == 1
