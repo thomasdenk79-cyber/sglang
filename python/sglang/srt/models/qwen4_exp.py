@@ -748,6 +748,18 @@ def _pad_token_rows(x: torch.Tensor, total_tokens: int) -> torch.Tensor:
     return out
 
 
+def _quant_config_marks_ple_fp8(quant_config: Optional[QuantizationConfig]) -> bool:
+    """ModelOpt MIXED_PRECISION checkpoints (nvidia/Qwen3.8-Flash-Next-NVFP4) declare the
+    PLE table as FP8 in ``quantized_layers`` instead of ``text_config.ple_embedding_dtype``."""
+    layers = getattr(quant_config, "quantized_layers", None) or {}
+    return any(
+        name.endswith("ple.ple_embedding.ngram_embedding")
+        and str(spec.get("quant_algo", "")).upper() == "FP8"
+        for name, spec in layers.items()
+        if isinstance(spec, dict)
+    )
+
+
 def _use_attn_tp_ngram() -> bool:
     return is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()
 
@@ -885,6 +897,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                     torch.float8_e4m3fn
                     if (quant_config is not None and quant_config.get_name() == "fp8")
                     or getattr(config, "ple_embedding_dtype", None) == "float8_e4m3fn"
+                    or _quant_config_marks_ple_fp8(quant_config)
                     else torch.bfloat16
                 ),
                 output_dtype=torch.bfloat16,
