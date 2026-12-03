@@ -420,13 +420,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "Qwen QSA target verification supports only speculative_eagle_topk=1"
             )
         draft_tokens = int(getattr(spec_info, "draft_token_num", 0) or 0)
-        if draft_tokens > self.compress_ratio:
-            # The pending-group ring keys state by position % ratio; a verify
-            # window wider than the ratio would collide within one forward.
+        ring_size = self.token_to_kv_pool.qsa_ring_size
+        max_draft_tokens = ring_size - self.compress_ratio + 1
+        if draft_tokens > max_draft_tokens:
             raise NotImplementedError(
-                "Qwen QSA requires speculative_num_draft_tokens <= the QSA "
-                f"compress ratio ({self.compress_ratio}): the pending "
-                f"index-key ring holds one group; got {draft_tokens}"
+                f"Qwen QSA speculative_num_draft_tokens={draft_tokens} exceeds "
+                f"pending-ring maximum {max_draft_tokens}"
             )
 
     @staticmethod
@@ -620,6 +619,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             token_to_kv_pool=self.token_to_kv_pool,
             compress_ratio=self.token_to_kv_pool.qsa_compress_ratio,
             block_topk=self.token_to_kv_pool.qsa_block_topk,
+            ring_size=self.token_to_kv_pool.qsa_ring_size,
         )
         return QwenSparseAttnMetadata(
             sequence_lengths=sequence_lengths,
@@ -907,6 +907,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             token_to_kv_pool=self.token_to_kv_pool,
             compress_ratio=self.token_to_kv_pool.qsa_compress_ratio,
             block_topk=self.token_to_kv_pool.qsa_block_topk,
+            ring_size=self.token_to_kv_pool.qsa_ring_size,
             req_pool_indices=row_req_pool_indices,
             write_locs=write_locs,
             compress_group_positions=group_positions,
@@ -1131,6 +1132,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             token_to_kv_pool=pool,
             compress_ratio=pool.qsa_compress_ratio,
             block_topk=pool.qsa_block_topk,
+            ring_size=pool.qsa_ring_size,
             req_pool_indices=self._graph_row_req_pool_indices[:metadata_rows],
             is_cuda_graph=True,
             graph_write_locs=self._graph_write_locs[:metadata_rows],
@@ -1341,6 +1343,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 sequence_lengths=metadata.sequence_lengths,
                 logical_positions=current_positions,
                 compress_ratio=ratio,
+                ring_size=metadata.ring_size,
                 is_extend=False,
             )
         )
@@ -1350,6 +1353,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 group_end_positions=current_positions,
                 sequence_ids=metadata.token_to_batch_idx.long(),
                 compress_ratio=ratio,
+                ring_size=metadata.ring_size,
             ).to(torch.int32)
         )
 

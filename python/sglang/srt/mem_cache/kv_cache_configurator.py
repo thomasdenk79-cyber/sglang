@@ -13,6 +13,7 @@ import torch
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
 from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.overrides import max_speculative_num_draft_tokens
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.hybrid_arch import (
@@ -2946,6 +2947,7 @@ class KVCacheConfigurator:
         )
         from sglang.srt.mem_cache.qsa_kv_pool import (
             QSATokenToKVPool,
+            get_qsa_pending_ring_size,
             resolve_qsa_indexer_dtype,
         )
 
@@ -2987,10 +2989,15 @@ class KVCacheConfigurator:
             extra_args["use_mla"] = self.use_mla_backend
         else:
             pool_class = QSATokenToKVPool
+            qsa_ring_size = get_qsa_pending_ring_size(
+                qsa_profile.compress_ratio,
+                max_speculative_num_draft_tokens() or 1,
+            )
             extra_args.update(
                 qsa_index_kv_heads=qsa_profile.kv_heads,
                 qsa_index_head_dim=qsa_profile.head_dim,
                 qsa_compress_ratio=qsa_profile.compress_ratio,
+                qsa_ring_size=qsa_ring_size,
                 qsa_token_topk=qsa_profile.budget,
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),

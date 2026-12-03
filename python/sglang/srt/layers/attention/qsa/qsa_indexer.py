@@ -294,6 +294,7 @@ class QSAIndexer(MultiPlatformOp):
             sequence_lengths=metadata.sequence_lengths,
             logical_positions=logical_positions,
             compress_ratio=self.compress_ratio,
+            ring_size=metadata.ring_size or self.compress_ratio,
             is_extend=is_extend,
         )
 
@@ -305,6 +306,7 @@ class QSAIndexer(MultiPlatformOp):
             group_end_positions=group_end_positions,
             sequence_ids=sequence_ids,
             compress_ratio=self.compress_ratio,
+            ring_size=metadata.ring_size or self.compress_ratio,
         )
 
     def update_key_state_and_compress(
