@@ -13,7 +13,7 @@ from contextlib import ExitStack, nullcontext
 from functools import partial
 from itertools import islice
 from threading import Lock
-from typing import Any, Dict, Iterable, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, Optional, Set, Tuple
 
 import msgspec
 import sympy
@@ -56,7 +56,6 @@ from sglang.srt.layers.moe import get_moe_a2a_backend, should_use_dp_reduce_scat
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
-from sglang.srt.layers.quantization.dequantization import dequantize_layers_to_bf16
 from sglang.srt.layers.quantization.modelopt_quant import (
     qwen4_exp_dense_fp8_quant_config,
 )
@@ -1348,7 +1347,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
 
         source_weight = embedding.weight
         self._host_weight_pin = None
+        self._host_weight_pin_lock = Lock()
         self._ple_early = None
+        # Donor pinned-host path has no file-backed table.  Initialize the
+        # file-prefetch/staging state explicitly so one Qwen4ExpPinnedHostEmbedding
+        # class remains coherent with the rc2 file-backend shape.
+        self._file_prefetcher = None
+        self._table_fd = None
+        self._file_rss_trimmer = None
+        self._stages_on_host = False
         host_alloc = os.environ.get("SGLANG_PLE_HOST_ALLOC", "")
         async_pin = os.environ.get("SGLANG_PLE_HOST_ALLOC_ASYNC") == "1"
         shape, dtype = source_weight.shape, source_weight.dtype
