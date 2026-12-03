@@ -132,6 +132,7 @@ from sglang.srt.model_loader.weight_utils import (
     multi_thread_pt_weights_iterator,
     np_cache_weights_iterator,
     pt_weights_iterator,
+    safetensors_files_in_index,
     safetensors_weights_iterator,
     set_runai_streamer_env,
 )
@@ -597,6 +598,10 @@ class DefaultModelLoader(BaseModelLoader):
         hf_weights_files: List[str] = []
         for pattern in allow_patterns:
             hf_weights_files += glob.glob(os.path.join(hf_folder, pattern))
+            if not hf_weights_files and pattern.endswith(".safetensors"):
+                hf_weights_files += safetensors_files_in_index(
+                    hf_folder, index_file or SAFE_WEIGHTS_INDEX_NAME, pattern
+                )
             if len(hf_weights_files) > 0:
                 if pattern.endswith(".safetensors"):
                     use_safetensors = True
