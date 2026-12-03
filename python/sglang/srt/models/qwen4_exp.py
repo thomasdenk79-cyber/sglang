@@ -823,9 +823,13 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         embedding_dim: int,
         ple_layer_index: int = 0,
         quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         self.config = config
+        ngram_prefix = f"{prefix}.ngram_embedding" if prefix else "ngram_embedding"
+        offload_embedding = bool(getattr(config, "ple_offload_embedding", False))
+        ple_nvfp4 = _ple_table_is_nvfp4(config, quant_config, ngram_prefix)
         self.ngram_embed_dim = int(embedding_dim)
         self.ngram_size = int(config.ngram_size)
         self.heads_per_ngram = int(config.heads_per_ngram)
@@ -885,8 +889,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         # ~51 GB table on GPU.
         table_context = (
             torch.device("meta")
-            if getattr(config, "ple_offload_embedding", False)
-            and os.environ.get("SGLANG_RND_PLE_META", "0") == "1"
+            if offload_embedding
+            and (ple_nvfp4 or os.environ.get("SGLANG_RND_PLE_META", "0") == "1")
             else nullcontext()
         )
         with table_context:
@@ -903,11 +907,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 output_dtype=torch.bfloat16,
                 use_attn_tp_group=self.use_attn_tp_ngram,
             )
+        ngram_embedding = self.ngram_embedding
         # NVFP4-packed PLE tables (lab QAD packages): the VocabParallelEmbedding
         # above is only used for its shard metadata; replace its bf16 weight
         # with the packed uint8 codes / e4m3 block scales / fp32 global scale.
         # Rows are e2m1-decoded at gather time (device or pinned host).
-        if _ple_table_is_nvfp4(config, quant_config, ngram_prefix):
+        if ple_nvfp4:
             if not offload_embedding:
                 raise NotImplementedError(
                     "NVFP4-packed PLE tables are served from the offload table "
@@ -952,12 +957,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             ngram_embedding.register_buffer(
                 "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
             )
-        if offload_embedding:
-            ngram_embedding = Qwen4ExpPinnedHostEmbedding(
-                ngram_embedding,
-                backend=getattr(config, "ple_offload_backend", "pinned"),
-                table_dir=getattr(config, "ple_offload_dir", None),
-            )
+        # Host offload (Qwen4ExpPinnedHostEmbedding) is applied by Qwen4ExpPLELayer.
         self.ngram_embedding = ngram_embedding
 
     @classmethod
@@ -1613,6 +1613,7 @@ class Qwen4ExpPLELayer(nn.Module):
             self.ple_embed_dim,
             ple_layer_index=ple_layer_index,
             quant_config=quant_config,
+            prefix=f"{prefix}.ple_embedding",
         )
         if config.ple_offload_embedding:
             num_sync_shards = None
