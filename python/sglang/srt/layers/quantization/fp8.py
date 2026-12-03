@@ -1514,6 +1514,20 @@ class Fp8LinearMethod(LinearMethodBase):
             # A legacy (q, scale) block-fp8 pair keeps the block kernel.
             mxfp8_view = False
         if mxfp8_view:
+            output_size = int(layer.output_size_per_partition)
+            if output_size < 128 and layer.weight.is_cuda:
+                from sglang.srt.layers.quantization.mxfp8_block_convert import (
+                    dequant_mxfp8_2d_to_bf16,
+                )
+
+                if not hasattr(layer, "_mxfp8_bf16_small_weight"):
+                    layer._mxfp8_bf16_small_weight = dequant_mxfp8_2d_to_bf16(
+                        layer.weight, layer.weight_scale_inv
+                    )
+                input_tensor = x[0] if isinstance(x, tuple) else x
+                return torch.nn.functional.linear(
+                    input_tensor, layer._mxfp8_bf16_small_weight, bias
+                )
             backend = self.mxfp8_dense_backend
             extra_kwargs = {}
             if self.mxfp8_prefill_autotune_min_tokens is not None:
