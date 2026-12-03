@@ -521,6 +521,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 for name in ("use_marlin", "block_quant", "use_mxfp8")
             )
         ):
+            _why = {
+                "algorithm": str(self.speculative_algorithm),
+                "hot_token_id_none": self.hot_token_id is None,
+                "head_dtype": str(head.dtype),
+                "head_is_cuda": bool(head.is_cuda),
+                "target_lm_head_quant": [
+                    name for name in ("use_marlin", "block_quant", "use_mxfp8")
+                    if getattr(getattr(target_lm_head, "quant_method", None), name, False)
+                ],
+            }
+            logger.error("SGLANG_RND_DRAFT_CTX_VOCAB precondition failed: %s", _why)
             raise ValueError(
                 "SGLANG_RND_DRAFT_CTX_VOCAB requires single-layer EAGLE/MTP, "
                 "single-GPU CUDA per-row FP8 target rows, a speculative token map, and no LoRA"
