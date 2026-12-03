@@ -1049,14 +1049,19 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         table_dir: Optional[str] = None,
     ) -> None:
         nn.Module.__init__(self)
+        self._ple_nvfp4 = getattr(embedding, "_ple_nvfp4", False)
         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
             raise NotImplementedError(
                 "PLE embedding offload requires an unquantized embedding table"
             )
-        if embedding.weight.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        nvfp4_weight = self._ple_nvfp4 and embedding.weight.dtype == torch.uint8
+        if not nvfp4_weight and embedding.weight.dtype not in (
+            torch.bfloat16,
+            torch.float8_e4m3fn,
+        ):
             raise TypeError(
-                "PLE embedding offload requires bfloat16 or fp8 weights, got "
-                f"{embedding.weight.dtype}"
+                "PLE embedding offload requires bfloat16, fp8, or NVFP4-packed "
+                f"weights, got {embedding.weight.dtype}"
             )
         if embedding.num_added_embeddings:
             raise NotImplementedError(
@@ -1107,11 +1112,36 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         else:
             self._file_prefetcher = make_ple_file_prefetcher(host_table)
         self._file_rss_trimmer = make_ple_file_rss_trimmer(host_table)
-        # The scale is tiny; keep it with the model instead of offloading it
-        # with the table.
-        self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
+        if self._ple_nvfp4:
+            source_scale = embedding.weight_scale
+            host_scale = allocate_ple_host_table(
+                shape=source_scale.shape,
+                dtype=source_scale.dtype,
+                backend=backend,
+                table_dir=table_dir,
+                tag=(
+                    f"scale-rows{self.shard_indices.org_vocab_start_index}"
+                    f"-{self.shard_indices.org_vocab_end_index}"
+                ),
+            )
+            cpu_scale = nn.Parameter(host_scale, requires_grad=False)
+            cpu_scale.weight_loader = self.weight_scale_loader
+            self.register_parameter("weight_scale", cpu_scale)
+            self.register_buffer(
+                "weight_scale_2", embedding.weight_scale_2, persistent=True
+            )
+        else:
+            # The scale is tiny; keep it with the model instead of offloading it
+            # with the table.
+            self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
         del embedding.weight
         self._block_d = triton.next_power_of_2(self.embedding_dim)
+
+    def weight_scale_loader(
+        self, param: nn.Parameter, loaded_weight: torch.Tensor
+    ) -> None:
+        assert param is self.weight_scale
+        param.data.copy_(loaded_weight.to(param.dtype))
 
     def allocate_output(
         self, shape: Tuple[int, ...], device: torch.device
