@@ -3059,9 +3059,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                         continue
                     if name.endswith("_scale") and name not in params_dict:
                         if loaded_weight.numel() != 1:
+                            candidates = [
+                                key for key in params_dict
+                                if "linear_attn.in_proj_ba" in key
+                                and ("scale" in key or key.endswith(".weight"))
+                            ]
                             raise RuntimeError(
                                 f"Unmapped scale tensor: name={name}, shape={tuple(loaded_weight.shape)}, "
-                                f"dtype={loaded_weight.dtype}"
+                                f"dtype={loaded_weight.dtype}, candidates={candidates}"
                             )
                         assert abs(loaded_weight.item() - 1.0) < 1e-6, (
                             f"Expected 1.0, got {loaded_weight.item()} in skipped {name}"
