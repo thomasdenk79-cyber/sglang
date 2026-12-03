@@ -124,6 +124,18 @@ if _is_npu:
 _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
 
 
+def _ple_table_is_nvfp4(
+    config: Qwen4ExpTextConfig,
+    quant_config: Optional[QuantizationConfig],
+    prefix: str,
+) -> bool:
+    if config.ple_embedding_dtype == "nvfp4":
+        return True
+    return isinstance(quant_config, ModelOptMixedPrecisionConfig) and (
+        quant_config.resolve_quant_algo(prefix) == "NVFP4"
+    )
+
+
 def _ple_table_is_fp8(
     config: Qwen4ExpTextConfig,
     quant_config: Optional[QuantizationConfig],
@@ -700,13 +712,14 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         )
         ngram_prefix = f"{prefix}.ngram_embedding" if prefix else "ngram_embedding"
         offload_embedding = bool(config.ple_offload_embedding)
+        ple_nvfp4 = _ple_table_is_nvfp4(config, quant_config, ngram_prefix)
         if get_memory().enable_hi_engram:
             embedding_cls = HiCacheVocabParallelEmbedding
         else:
             embedding_cls = VocabParallelEmbedding
         # Offload only needs this embedding's metadata: build it on meta so the
         # shard is never allocated on the device.
-        with torch.device("meta") if offload_embedding else nullcontext():
+        with torch.device("meta") if (offload_embedding and (ple_nvfp4 or get_bool_env_var("SGLANG_RND_PLE_META"))) else nullcontext():
             ngram_embedding = embedding_cls(
                 padded_vocab_size,
                 self.head_dim_per_ngram,
@@ -718,10 +731,37 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 output_dtype=torch.bfloat16,
                 use_attn_tp_group=self.use_attn_tp_ngram,
             )
-        # weight_scale stays a real device tensor.
-        ngram_embedding.register_buffer(
-            "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
-        )
+        if ple_nvfp4:
+            if not offload_embedding:
+                raise NotImplementedError(
+                    "NVFP4 PLE tables require --ple-offload-embedding"
+                )
+            local_rows = ngram_embedding.num_embeddings_per_partition
+            with torch.device("meta"):
+                ngram_embedding.weight = torch.nn.Parameter(
+                    torch.empty(local_rows, self.head_dim_per_ngram // 2, dtype=torch.uint8),
+                    requires_grad=False,
+                )
+                ngram_embedding.weight.input_dim = 0
+                ngram_embedding.weight.output_dim = None
+                ngram_embedding.register_buffer(
+                    "weight_scale",
+                    torch.empty(
+                        local_rows,
+                        self.head_dim_per_ngram // 16,
+                        dtype=torch.float8_e4m3fn,
+                    ),
+                    persistent=False,
+                )
+            ngram_embedding.register_buffer(
+                "weight_scale_2", torch.ones(1, dtype=torch.float32), persistent=False
+            )
+            ngram_embedding._ple_nvfp4 = True
+        else:
+            # weight_scale stays a real device tensor.
+            ngram_embedding.register_buffer(
+                "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
+            )
         if offload_embedding and not get_memory().enable_hi_engram:
             ngram_embedding = Qwen4ExpPinnedHostEmbedding(
                 ngram_embedding,
