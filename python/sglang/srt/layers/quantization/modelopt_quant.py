@@ -1123,6 +1123,25 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             name = name.rpartition(".")[0]
         return None
 
+    def _qwen4_exp_dense_fp8_or_unquantized(self, prefix: str) -> LinearMethodBase:
+        """Excluded (BF16) modules of mixed checkpoints honour --qwen4-exp-dense-fp8 like
+        ModelOptFp4Config does (e.g. lm_head -> per-row FP8 for the draft context vocab)."""
+        try:
+            enabled = get_model().qwen4_exp_dense_fp8
+        except Exception:
+            enabled = None
+        if enabled:
+            if not hasattr(self, "_qwen4_exp_dense_fp8_stats"):
+                self._qwen4_exp_dense_fp8_config = None
+                self._qwen4_exp_dense_fp8_stats = {}
+                self._qwen4_exp_dense_fp8_summary_logged = False
+            categories = parse_qwen4_exp_dense_fp8_categories(enabled)
+            self._qwen4_exp_dense_fp8_categories = categories
+            category = select_qwen4_exp_dense_fp8_category(prefix, categories)
+            if category is not None:
+                return self._qwen4_exp_dense_fp8_linear_method(category)
+        return UnquantizedLinearMethod()
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
@@ -1139,7 +1158,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             if is_layer_skipped(
                 prefix, self.exclude_modules, self.packed_modules_mapping
             ) or self.is_layer_excluded(prefix):
-                return UnquantizedLinearMethod()
+                return self._qwen4_exp_dense_fp8_or_unquantized(prefix)
             if quant_algo == "FP8":
                 return ModelOptFp8LinearMethod(self.fp8_config)
             if quant_algo == "FP8_PB_WO":
@@ -3245,3 +3264,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             f"Unsupported moe_runner_backend for NVFP4 MoE: {moe_runner_backend}. "
             "Use --moe-runner-backend flashinfer_cutlass instead."
         )
+
+
+# Mixed checkpoints reuse the Qwen4-Exp dense-FP8 helpers of ModelOptFp4Config.
+for _name in (
+    "_qwen4_exp_dense_fp8_linear_method",
+    "_record_qwen4_exp_dense_fp8_module",
+    "_log_qwen4_exp_dense_fp8_summary_once",
+):
+    setattr(ModelOptMixedPrecisionConfig, _name, getattr(ModelOptFp4Config, _name))
