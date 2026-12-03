@@ -1368,6 +1368,12 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.quant_method = None
 
         source_weight = embedding.weight
+        # NVFP4 tables are built on meta (no GPU detour); pinning still needs a real CUDA device context.
+        pin_device = (
+            source_weight.device
+            if source_weight.device.type == "cuda"
+            else torch.device("cuda", torch.cuda.current_device())
+        )
         self._host_weight_pin = None
         self._host_weight_pin_lock = Lock()
         self._ple_early = None
@@ -1386,7 +1392,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 self._alloc_torch_pinned_weight,
                 shape,
                 dtype,
-                cuda_device=source_weight.device if async_pin else None,
+                cuda_device=pin_device if async_pin else None,
             )
         elif host_alloc in ("mmap", "mmap_thp", "anon", "anon_thp"):
             from sglang.srt.mem_cache.pool_host.common import alloc_registered_mmap
@@ -1397,7 +1403,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 dtype,
                 thp=host_alloc.endswith("_thp"),
                 private=host_alloc.startswith("anon"),
-                cuda_device=source_weight.device,
+                cuda_device=pin_device,
                 release_gil=async_pin,
             )
             if os.environ.get("SGLANG_PLE_EARLY_READ") == "1":
@@ -1411,7 +1417,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                     num_sync_shards=num_sync_shards,
                     tp_start=self.shard_indices.org_vocab_start_index,
                     tp_end=self.shard_indices.org_vocab_end_index,
-                    cuda_device=source_weight.device,
+                    cuda_device=pin_device,
                     release_gil=async_pin,
                 )
         else:
