@@ -3058,6 +3058,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     if "visual" in name:
                         name = name.replace("attn.qkv.", "attn.qkv_proj.")
                         name = name.replace("model.visual.", "visual.")
+                    if name.endswith(".weight_scale"):
+                        scale_inv_name = name.replace(".weight_scale", ".weight_scale_inv")
+                        if scale_inv_name in params_dict:
+                            name = scale_inv_name
                     if name.endswith(ignore_suffixes) and name not in params_dict:
                         continue
                     if name.endswith("_scale") and name not in params_dict:
@@ -3075,10 +3079,6 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                             f"Expected 1.0, got {loaded_weight.item()} in skipped {name}"
                         )
                         continue
-                    if name.endswith(".weight_scale"):
-                        scale_inv_name = name.replace(".weight_scale", ".weight_scale_inv")
-                        if scale_inv_name in params_dict:
-                            name = scale_inv_name
                     if name in params_dict:
                         param = params_dict[name]
                         weight_loader = getattr(
