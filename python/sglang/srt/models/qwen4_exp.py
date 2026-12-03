@@ -2982,15 +2982,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 if "visual" in name or "mlp.experts" in name:
                     continue
                 mapped_name = name.replace(weight_name, param_name)
-                if (
-                    mapped_name.endswith(ignore_suffixes)
-                    and mapped_name not in params_dict
-                ):
-                    continue
                 if mapped_name not in params_dict:
                     continue
                 param = params_dict[mapped_name]
-                param.weight_loader(param, loaded_weight, shard_id)
+                loader = getattr(param, "weight_loader", default_weight_loader)
+                loader(param, loaded_weight, shard_id)
                 name = mapped_name
                 break
             else:
