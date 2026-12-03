@@ -824,6 +824,10 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
     ) -> None:
         super().__init__(kv_cache_quant_algo, exclude_modules, packed_modules_mapping)
         self.quantized_layers = quantized_layers
+        self.has_csf_scales = any(
+            info.get("weight_scale_encoding") == "csf"
+            for info in quantized_layers.values()
+        )
         self.fp8_config = fp8_config
         self.mxfp8_config = mxfp8_config
         self.mxfp8_linear_config = mxfp8_linear_config or mxfp8_config
@@ -989,6 +993,16 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             self.quantized_layers = hf_to_sglang_mapper.apply_dict(
                 self.quantized_layers
             )
+
+    def scale_encoding_of(self, prefix: str) -> Optional[str]:
+        """Return the scale encoding of the closest quantized layer for prefix."""
+        name = prefix
+        while name:
+            for candidate in self._quantized_layer_prefix_candidates(name):
+                if candidate in self.quantized_layers:
+                    return self.quantized_layers[candidate].get("weight_scale_encoding")
+            name = name.rpartition(".")[0]
+        return None
 
     def _resolve_quant_algo(self, prefix: str) -> Optional[str]:
         for candidate in self._quantized_layer_prefix_candidates(prefix):

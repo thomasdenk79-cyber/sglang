@@ -97,6 +97,7 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from sglang.srt.layers.quantization.nvfp4_csf import decode_csf_weight_scales
 from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_padding
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_loader.utils import (
@@ -1105,6 +1106,13 @@ class DefaultModelLoader(BaseModelLoader):
             and quant_config.get_name() == "modelopt_fp4"
             and not quant_config.is_checkpoint_nvfp4_serialized
         )
+        if (
+            isinstance(quant_config, ModelOptMixedPrecisionConfig)
+            and quant_config.has_csf_scales
+        ):
+            weights = decode_csf_weight_scales(
+                weights, scale_encoding_of=quant_config.scale_encoding_of
+            )
         is_mxfp8 = quant_config is not None and quant_config.get_name() == "mxfp8"
         if is_mxfp8:
             weights = (
