@@ -25,6 +25,7 @@ from sglang.srt.models.qwen3_5_mtp import (
     Qwen3_5ForCausalLMMTP,
     _is_mtp_checkpoint_weight,
     _mtp_quant_config,
+    is_mtp_draft_weight,
 )
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_model, get_parallel, get_spec

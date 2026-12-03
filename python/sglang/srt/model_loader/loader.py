@@ -114,6 +114,8 @@ DEFAULT_GPU_MEMORY_FRACTION_FOR_CALIBRATION = (
 from sglang.srt.environ import envs
 from sglang.srt.model_loader.weight_utils import (
     CheckpointFilePrefetchHandle,
+    safetensors_files_holding,
+    safetensors_files_in_index,
     SafetensorsReadStats,
     _prefetch_all_checkpoints,
     buffered_multi_thread_safetensors_weights_iterator,
