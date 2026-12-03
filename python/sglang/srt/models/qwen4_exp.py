@@ -1978,7 +1978,9 @@ class Qwen4ExpPLELayer(nn.Module):
             offloaded_embedding = self.ple_embedding.ngram_embedding
             offloaded_embedding.gather(lookup_ids, out=output_view)
             embeddings = offloaded_embedding.reduce(prefetched)
-            embeddings = embeddings * offloaded_embedding.weight_scale
+            # NVFP4 gathers already applied block + global scales (see forward path).
+            if not getattr(offloaded_embedding, "_ple_nvfp4", False):
+                embeddings = embeddings * offloaded_embedding.weight_scale
             embeddings = self.ple_embedding._finish_embedding_lookup(
                 embeddings,
                 semantic_tokens,
