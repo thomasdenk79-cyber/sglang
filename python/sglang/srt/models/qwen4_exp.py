@@ -3075,6 +3075,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                             f"Expected 1.0, got {loaded_weight.item()} in skipped {name}"
                         )
                         continue
+                    if name.endswith(".weight_scale"):
+                        scale_inv_name = name.replace(".weight_scale", ".weight_scale_inv")
+                        if scale_inv_name in params_dict:
+                            name = scale_inv_name
                     if name in params_dict:
                         param = params_dict[name]
                         weight_loader = getattr(
