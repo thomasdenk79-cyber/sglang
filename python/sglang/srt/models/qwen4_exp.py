@@ -81,6 +81,11 @@ from sglang.srt.models.qwen3_5 import (
     Qwen3_5LinearDecoderLayer,
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
+from sglang.srt.models.qwen4_exp_ple_table import (
+    PLE_FILE_PREFETCH_MIN_ROWS,
+    advise_rows_willneed,
+    allocate_ple_host_table,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.vt_policy import validate_environment
 from sglang.srt.utils import logger
@@ -1425,8 +1430,6 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             host_scale = allocate_ple_host_table(
                 shape=source_scale.shape,
                 dtype=source_scale.dtype,
-                backend=backend,
-                table_dir=table_dir,
                 tag=(
                     f"scale-rows{self.shard_indices.org_vocab_start_index}"
                     f"-{self.shard_indices.org_vocab_end_index}"
