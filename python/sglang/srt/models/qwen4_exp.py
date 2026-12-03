@@ -2982,6 +2982,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 if "visual" in name or "mlp.experts" in name:
                     continue
                 mapped_name = name.replace(weight_name, param_name)
+                scale_inv_name = mapped_name.replace(".weight_scale", ".weight_scale_inv")
+                if mapped_name not in params_dict and scale_inv_name in params_dict:
+                    mapped_name = scale_inv_name
                 if mapped_name not in params_dict:
                     continue
                 param = params_dict[mapped_name]
