@@ -1013,6 +1013,54 @@ def _gather_ple_embedding_from_pinned_kernel(
     )
 
 
+@triton.jit
+def _gather_ple_nvfp4_embedding_kernel(
+    codes_ptr,
+    scale_ptr,
+    global_scale_ptr,
+    ids_ptr,
+    output_ptr,
+    embedding_dim,
+    tp_vocab_start,
+    tp_vocab_end,
+    BLOCK_D: tl.constexpr,
+):
+    row_id = tl.program_id(0)
+    global_idx = tl.load(ids_ptr + row_id)
+    in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
+    local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
+    offsets = tl.arange(0, BLOCK_D)
+    mask = offsets < embedding_dim
+    codes_ptr = codes_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+    scale_ptr = scale_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
+    packed = tl.load(
+        codes_ptr + local_idx * (embedding_dim // 2) + offsets // 2,
+        mask=mask,
+        other=0,
+    )
+    codes = (packed >> ((offsets % 2) * 4)) & 0xF
+    exp = (codes >> 1) & 0x3
+    mant = codes & 1
+    magnitude = tl.where(
+        exp == 0,
+        mant.to(tl.float32) * 0.5,
+        tl.exp2(exp.to(tl.float32) - 1.0) * (1.0 + mant.to(tl.float32) * 0.5),
+    )
+    values = tl.where(codes < 8, magnitude, -magnitude)
+    block_scales = tl.load(
+        scale_ptr + local_idx * (embedding_dim // 16) + offsets // 16,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    global_scale = tl.load(global_scale_ptr).to(tl.float32)
+    decoded = (values * block_scales * global_scale).to(tl.bfloat16)
+    tl.store(
+        output_ptr + row_id * embedding_dim + offsets,
+        tl.where(in_range, decoded, 0.0),
+        mask=mask,
+    )
+
+
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     """Host PLE table (pinned or mmap), gathered directly through UVA on NPU.
 
@@ -1191,16 +1239,33 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 if mapping is not None
                 else table.data_ptr()
             )
-            _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
-                weight_ptr,
-                ids,
-                output,
-                embedding_dim=self.embedding_dim,
-                tp_vocab_start=vocab_start,
-                tp_vocab_end=vocab_end,
-                is_fp8=self.weight.dtype == torch.float8_e4m3fn,
-                BLOCK_D=self._block_d,
-            )
+            if self._ple_nvfp4:
+                weight_scale_2 = self.weight_scale_2
+                if weight_scale_2.device != input_ids.device:
+                    weight_scale_2 = weight_scale_2.to(input_ids.device)
+                    self.weight_scale_2 = weight_scale_2
+                _gather_ple_nvfp4_embedding_kernel[(flat_ids.numel(),)](
+                    table.data_ptr(),
+                    self.weight_scale.data_ptr(),
+                    weight_scale_2,
+                    ids,
+                    output,
+                    embedding_dim=self.embedding_dim,
+                    tp_vocab_start=vocab_start,
+                    tp_vocab_end=vocab_end,
+                    BLOCK_D=self._block_d,
+                )
+            else:
+                _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
+                    weight_ptr,
+                    ids,
+                    output,
+                    embedding_dim=self.embedding_dim,
+                    tp_vocab_start=vocab_start,
+                    tp_vocab_end=vocab_end,
+                    is_fp8=self.weight.dtype == torch.float8_e4m3fn,
+                    BLOCK_D=self._block_d,
+                )
         return output
 
     def _gathers_on_host(self, flat_ids: torch.Tensor) -> bool:
