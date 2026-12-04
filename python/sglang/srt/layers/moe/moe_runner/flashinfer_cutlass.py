@@ -456,7 +456,7 @@ def _run_flashinfer_cutlass(
     if _DONOR_SM120_SWIGLU and quant_info.quant_type == "fp4":
         gates = {
             "gated_silu": runner_config.is_gated and runner_config.activation == "silu",
-            "tp_ep_1": quant_info.moe_ep_size == quant_info.moe_tp_size == 1,
+            "tp_ep_1": runner_config.moe_ep_size == runner_config.moe_tp_size == 1,
             "no_tier": quant_info.expert_tier is None,
             "no_x_sf": x_sf is None,
             "no_alltoall": not enable_alltoall,

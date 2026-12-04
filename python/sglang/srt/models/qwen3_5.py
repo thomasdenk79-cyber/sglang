@@ -60,7 +60,7 @@ from sglang.srt.configs.qwen3_5 import (
 )
 
 # Distributed
-from sglang.srt.distributed import get_pp_indices
+from sglang.srt.distributed import get_group_rank_size, get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
@@ -1267,16 +1267,30 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 if use_strided_prefill_z
                 else fused_qkvzba_split_reshape_cat_contiguous
             )
-            mixed_qkv, z, b, a = split_fn(
-                projected_states_qkvz,
-                projected_states_ba,
-                num_k_heads_tp,
-                num_v_heads_tp,
-                self.head_k_dim,
-                self.head_v_dim,
-                out_a=None if ab_out is None else ab_out[0],
-                out_b=None if ab_out is None else ab_out[1],
-            )
+            if use_strided_prefill_z:
+                mixed_qkv, z, b, a = split_fn(
+                    projected_states_qkvz,
+                    projected_states_ba,
+                    num_k_heads_tp,
+                    num_v_heads_tp,
+                    self.head_k_dim,
+                    self.head_v_dim,
+                )
+                if ab_out is not None:
+                    ab_out[0].copy_(a)
+                    ab_out[1].copy_(b)
+                    a, b = ab_out[0], ab_out[1]
+            else:
+                mixed_qkv, z, b, a = split_fn(
+                    projected_states_qkvz,
+                    projected_states_ba,
+                    num_k_heads_tp,
+                    num_v_heads_tp,
+                    self.head_k_dim,
+                    self.head_v_dim,
+                    out_a=None if ab_out is None else ab_out[0],
+                    out_b=None if ab_out is None else ab_out[1],
+                )
         else:
             query, key, value, z, b, a = self.fix_query_key_value_ordering(
                 projected_states_qkvz, projected_states_ba
@@ -1389,8 +1403,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if apply_norm is None:
             return None
         g = self.head_v_dim
+        _, tp_size = get_group_rank_size(self.out_proj.tp_group)
         if (
-            self.out_proj.tp_size != 1
+            tp_size != 1
             or getattr(self.out_proj, "use_decode_attn_tp", False)
             or self.out_proj.bias is not None
             or self.norm.group_size is not None

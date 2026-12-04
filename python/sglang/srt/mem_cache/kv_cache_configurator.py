@@ -438,6 +438,7 @@ class KVCacheConfigurator:
     kv_shard_size: int = field(init=False)
     kv_shard_spec: Optional[PageShardSpec] = field(init=False)
     kv_shard_group: Optional[GroupCoordinator] = field(init=False)
+    _none_mode_sizes: Optional[Any] = field(init=False, default=None)
     draft_owns_its_depth: bool = field(init=False)
     draft_swa_full_capacity: bool = field(init=False)
     modelslim_cache_layout: Optional[Any] = field(init=False, default=None)

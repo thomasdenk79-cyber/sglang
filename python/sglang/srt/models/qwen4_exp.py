@@ -3444,32 +3444,6 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                         else None
                     ),
                 )
-            residual = None
-            aux_hidden_states = []
-            for i in range(self.start_layer, self.end_layer):
-                layer = self.layers[i]
-                if i + 1 < self.end_layer:
-                    next_ple = getattr(self.layers[i + 1], "ple", None)
-                    if next_ple is not None and next_ple is not ple_side:
-                        next_ple.start_prefetch(ple_batch, forward_batch)
-                if _RND_PLE_TEST is not None and getattr(layer, "ple", None) is not None:
-                    _RND_PLE_TEST.pin(hidden_states, residual)
-                with get_global_expert_distribution_recorder().with_current_layer(i):
-                    hidden_states, residual = layer(
-                        positions=positions,
-                        hidden_states=hidden_states,
-                        residual=residual,
-                        forward_batch=forward_batch,
-                        ple_batch=ple_batch,
-                        captured_last_layer_outputs=(
-                            aux_hidden_states
-                            if getattr(layer, "_is_layer_to_capture", False)
-                            else None
-                        ),
-                    )
-                if _RND_PLE_TEST is not None and getattr(layer, "ple", None) is not None:
-                    _RND_PLE_TEST.keep("h1", hidden_states, residual)
-
             prepared_norm = norms.output
 
         if ple_side is not None and ple_side._rnd_side_state is not None:

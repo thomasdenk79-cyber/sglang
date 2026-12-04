@@ -2851,7 +2851,7 @@ multimodal_breakable_cuda_graph_supported_model_archs = [
     "PaddleOCRVLForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
-    "Qwen4ExpForConditionalGeneration",
+    # Qwen4-Exp: HyperBoost disables breakable prefill graphs (58 shapes OOM with 1.4M NVFP4 KV).
     "MuseGlimmerForConditionalGeneration",
     "Qwen3VLForConditionalGeneration",
     "Qwen3VLMoeForConditionalGeneration",

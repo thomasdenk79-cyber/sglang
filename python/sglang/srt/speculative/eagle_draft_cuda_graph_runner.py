@@ -918,8 +918,10 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         # Prepare per-step draft attention metadata (kv_indptr / kv_indices for
         # each speculative step).  The glue-graph optimisation is not applied
         # here — see __init__ comment for why.
+        metadata = dict(vars(forward_batch))
+        metadata["num_padding"] = bs - raw_bs
         self.draft_attn_backend.init_forward_metadata_out_graph(
-            SimpleNamespace(**vars(forward_batch), num_padding=bs - raw_bs)
+            SimpleNamespace(**metadata)
         )
         self.raw_bs = raw_bs
         self.bs = bs

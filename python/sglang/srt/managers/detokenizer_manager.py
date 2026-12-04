@@ -16,6 +16,7 @@
 """DetokenizerManager is a process that detokenizes the token ids."""
 
 import logging
+import os
 import signal
 import traceback
 from collections import defaultdict
