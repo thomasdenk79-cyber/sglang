@@ -135,7 +135,6 @@ class GroupedGemmaRMSNorm(nn.Module):
             )
         if (
             self._jit_group_size is not None
-            and torch.cuda.get_device_capability(x.device)[0] < 12
             and x.is_cuda
             and x.dtype in (torch.bfloat16, torch.float16)
         ):
