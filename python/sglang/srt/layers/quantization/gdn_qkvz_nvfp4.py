@@ -31,7 +31,7 @@ def checksum(tensors):
 
 
 def pack_layers(owners, dequantize, quantize, *, shape=SHAPE, count=LAYERS, device="cuda"):
-    """Validate every projection before allocating any packed weights."""
+    """Yield one validated packed projection at a time, without retaining a batch list."""
     n, k = shape
     if len(owners) != count or len({owner.layer_id for owner in owners}) != count:
         raise ValueError(f"expected {count} distinct GDN layers, found {len(owners)} entries")
@@ -45,7 +45,6 @@ def pack_layers(owners, dequantize, quantize, *, shape=SHAPE, count=LAYERS, devi
         if scale is None or scale.numel() != n or scale.device != w.device:
             raise ValueError(f"layer {owner.layer_id}: expected {n} channel scales on weight device")
 
-    pending = []
     with torch.no_grad():
         for owner in owners:
             proj = owner.in_proj_qkvz
@@ -54,8 +53,7 @@ def pack_layers(owners, dequantize, quantize, *, shape=SHAPE, count=LAYERS, devi
             del bf
             if sum(t.numel() * t.element_size() for t in packed) != n * (k // 2 + k // 16) + 4:
                 raise ValueError(f"layer {owner.layer_id}: unexpected packed size")
-            pending.append(packed)
-    return pending
+            yield owner, packed
 
 
 def dispatch(packed, mode, bias, x, out, out2, split_n, kernel, max_m=16):
@@ -156,14 +154,35 @@ def prepare(runner, enabled, check):
         NVFP4_GEMV_MAX_M, quantize_nvfp4, w4a16_nvfp4_gemv,
     )
 
+    packed_layers = 0
     try:
-        packed = pack_layers(owners, per_tensor_dequantize, quantize_nvfp4)
-    except (ValueError, torch.OutOfMemoryError) as exc:
-        LOG.warning("GDN qkvz stays FP8: %s", exc)
-    else:
-        for owner, tensors in zip(owners, packed):
+        for owner, tensors in pack_layers(
+            owners, per_tensor_dequantize, quantize_nvfp4
+        ):
             if check:
                 emit("pack", layer=owner.layer_id, **checksum(tensors))
-            owner._nvfp4_split = partial(split, tensors, w4a16_nvfp4_gemv, NVFP4_GEMV_MAX_M, counts)
+            owner._nvfp4_split = partial(
+                split, tensors, w4a16_nvfp4_gemv, NVFP4_GEMV_MAX_M, counts
+            )
+            # The MXFP8 projection is no longer reachable after the packed
+            # dispatch is installed. Remove it before packing the next layer so
+            # the conversion never retains both complete representations and
+            # KV sizing observes the net weight saving.
+            del owner.in_proj_qkvz.weight
+            del owner.in_proj_qkvz.weight_scale
+            del tensors
+            packed_layers += 1
+    except (ValueError, torch.OutOfMemoryError) as exc:
+        if packed_layers:
+            LOG.warning(
+                "GDN qkvz NVFP4 conversion stopped after %d/%d layers: %s",
+                packed_layers,
+                len(owners),
+                exc,
+            )
+        else:
+            LOG.warning("GDN qkvz stays FP8: %s", exc)
     finally:
+        # Drop the generator's last locals before returning storage to CUDA;
+        # this must complete before the caller sizes the KV pool.
         torch.cuda.empty_cache()
