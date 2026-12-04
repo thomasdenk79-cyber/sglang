@@ -46,6 +46,7 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
         nvfp4_split = MagicMock(return_value=nvfp4) if nvfp4 is not None else None
         weight = torch.empty(8, 4, dtype=torch.bfloat16)
         module = SimpleNamespace(
+            hidden_size=8,
             key_dim=1,
             value_dim=1,
             num_v_heads=1,
@@ -105,8 +106,8 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
             module.attn_tp_size = 1
             module._fused_in_proj_weight = None
             module._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
-            module.in_proj_qkvz.weight = torch.empty(2, 4)
-            module.in_proj_ba.weight = torch.empty(2, 4, dtype=torch.bfloat16)
+            module.in_proj_qkvz.weight = torch.empty(8, 4)
+            module.in_proj_ba.weight = torch.empty(2, 8, dtype=torch.bfloat16)
             module.in_proj_qkvz.bias = None
             module.in_proj_ba.bias = None
             self.assertTrue(Qwen3_5GatedDeltaNet._direct_layout_ok(module))
@@ -121,8 +122,8 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
         module.attn_tp_size = 2
         module._fused_in_proj_weight = None
         module._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
-        module.in_proj_qkvz.weight = torch.empty(2, 4)
-        module.in_proj_ba.weight = torch.empty(2, 4, dtype=torch.bfloat16)
+        module.in_proj_qkvz.weight = torch.empty(8, 4)
+        module.in_proj_ba.weight = torch.empty(2, 8, dtype=torch.bfloat16)
         module.in_proj_qkvz.bias = None
         module.in_proj_ba.bias = None
         with (
@@ -144,6 +145,76 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
         self.assertIn("layer=7", logs.output[0])
         self.assertIn("attention_tp_one,ba_triton_gemv", logs.output[0])
         split.assert_not_called()
+
+    def test_static_gate_accepts_qwen4_fp8_transposed_layout(self):
+        module, split, _ = self._module()
+        module._direct_layout_ok_cached = None
+        module.hidden_size = 2560
+        module.key_dim = 2048
+        module.value_dim = 6144
+        module.num_k_heads = 16
+        module.num_v_heads = 48
+        module.attn_tp_size = 1
+        module._fused_in_proj_weight = None
+        module._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
+        module.in_proj_qkvz.weight = torch.empty(2560, 16384)
+        module.in_proj_ba.weight = torch.empty(96, 2560, dtype=torch.bfloat16)
+        module.in_proj_qkvz.bias = None
+        module.in_proj_ba.bias = None
+        with (
+            patch.object(qwen3_5, "_is_cuda", True),
+            patch.object(qwen3_5, "_is_npu", False),
+            patch.object(qwen3_5, "_is_cpu", False),
+            patch.object(qwen3_5, "_use_aiter", False),
+            patch.object(qwen3_5, "_GDN_BA_TRITON_GEMV", True),
+            patch.object(qwen3_5, "_GDN_FUSED_QKVZBA_RATIOS", (3,)),
+        ):
+            self.assertTrue(Qwen3_5GatedDeltaNet._direct_layout_ok(module))
+        self.assertIs(module._direct_layout_split, split)
+
+    def test_static_gate_rejects_wrong_qkvz_logical_input_width(self):
+        module, _, _ = self._module()
+        module._direct_layout_ok_cached = None
+        module.num_k_heads = 1
+        module.attn_tp_size = 1
+        module._fused_in_proj_weight = None
+        module._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
+        module.in_proj_qkvz.weight = torch.empty(7, 4)
+        module.in_proj_ba.weight = torch.empty(2, 8, dtype=torch.bfloat16)
+        module.in_proj_qkvz.bias = None
+        module.in_proj_ba.bias = None
+        with (
+            patch.object(qwen3_5, "_is_cuda", True),
+            patch.object(qwen3_5, "_is_npu", False),
+            patch.object(qwen3_5, "_is_cpu", False),
+            patch.object(qwen3_5, "_use_aiter", False),
+            patch.object(qwen3_5, "_GDN_BA_TRITON_GEMV", True),
+            patch.object(qwen3_5, "_GDN_FUSED_QKVZBA_RATIOS", (1,)),
+        ):
+            self.assertFalse(Qwen3_5GatedDeltaNet._direct_layout_ok(module))
+        self.assertEqual(self.stats["static_reasons"], {"qkvz_input_width": 1})
+
+    def test_static_gate_rejects_wrong_qkvz_logical_output_width(self):
+        module, _, _ = self._module()
+        module._direct_layout_ok_cached = None
+        module.num_k_heads = 1
+        module.attn_tp_size = 1
+        module._fused_in_proj_weight = None
+        module._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
+        module.in_proj_qkvz.weight = torch.empty(8, 5)
+        module.in_proj_ba.weight = torch.empty(2, 8, dtype=torch.bfloat16)
+        module.in_proj_qkvz.bias = None
+        module.in_proj_ba.bias = None
+        with (
+            patch.object(qwen3_5, "_is_cuda", True),
+            patch.object(qwen3_5, "_is_npu", False),
+            patch.object(qwen3_5, "_is_cpu", False),
+            patch.object(qwen3_5, "_use_aiter", False),
+            patch.object(qwen3_5, "_GDN_BA_TRITON_GEMV", True),
+            patch.object(qwen3_5, "_GDN_FUSED_QKVZBA_RATIOS", (1,)),
+        ):
+            self.assertFalse(Qwen3_5GatedDeltaNet._direct_layout_ok(module))
+        self.assertEqual(self.stats["static_reasons"], {"qkvz_output_width": 1})
 
     def test_static_gate_avoids_diagnostic_checks_when_cached(self):
         module, _, _ = self._module(static=False)

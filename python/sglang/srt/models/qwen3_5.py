@@ -1184,7 +1184,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 ("qkvz_no_bias", getattr(self.in_proj_qkvz, "bias", None) is None),
                 (
                     "qkvz_input_width",
-                    self.in_proj_qkvz.weight.shape[-1]
+                    self.in_proj_qkvz.weight.shape[0] == self.hidden_size,
+                ),
+                (
+                    "qkvz_output_width",
+                    self.in_proj_qkvz.weight.shape[1]
                     == 2 * self.key_dim + 2 * self.value_dim,
                 ),
             )
@@ -1221,7 +1225,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 and getattr(self.in_proj_qkvz.quant_method, "apply_into_split", None)
                 is not None
                 and getattr(self.in_proj_qkvz, "bias", None) is None
-                and self.in_proj_qkvz.weight.shape[-1]
+                and self.in_proj_qkvz.weight.shape[0] == self.hidden_size
+                and self.in_proj_qkvz.weight.shape[1]
                 == 2 * self.key_dim + 2 * self.value_dim
             )
         self._direct_layout_ok_cached = ok
