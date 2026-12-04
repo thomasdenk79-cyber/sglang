@@ -1661,8 +1661,12 @@ class Fp8LinearMethod(LinearMethodBase):
                     tuple(x.shape),
                     layer.weight.dtype,
                     tuple(layer.weight.shape),
-                    tuple(layer.weight_scale.shape),
-                    layer.weight_scale.numel(),
+                    tuple(getattr(layer, "weight_scale", ()).shape)
+                    if hasattr(layer, "weight_scale")
+                    else None,
+                    getattr(layer, "weight_scale", ()).numel()
+                    if hasattr(layer, "weight_scale")
+                    else 0,
                     _W8A16_GEMV_MAX_M,
                 )
             return False
