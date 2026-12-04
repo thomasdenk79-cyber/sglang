@@ -458,6 +458,10 @@ def _run_flashinfer_cutlass(
             "gated_silu": runner_config.is_gated and runner_config.activation == "silu",
             "tp_ep_1": runner_config.moe_ep_size == runner_config.moe_tp_size == 1,
             "no_tier": quant_info.expert_tier is None,
+            # The fused kernel implements plain SiLU-gated SwiGLU only.
+            "no_swiglu_params": quant_info.swiglu_alpha is None
+            and quant_info.swiglu_beta is None
+            and quant_info.swiglu_limit is None,
             "no_x_sf": x_sf is None,
             "no_alltoall": not enable_alltoall,
             "no_oea": not oea_kwargs,
