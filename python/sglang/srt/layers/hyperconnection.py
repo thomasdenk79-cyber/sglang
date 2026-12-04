@@ -63,6 +63,30 @@ def _hc_layer_apply_fused() -> bool:
     return bool(envs.SGLANG_HC_LAYER_APPLY_FUSED.get())
 
 
+def _combine_fused_supported(*args) -> bool:
+    from sglang.srt.layers.hc_combine_fused_triton import hc_combine_fused_supported
+
+    return hc_combine_fused_supported(*args)
+
+
+def _combine_fused(*args) -> torch.Tensor:
+    from sglang.srt.layers.hc_combine_fused_triton import hc_combine_fused
+
+    return hc_combine_fused(*args)
+
+
+def _combine_split(*args) -> torch.Tensor:
+    from sglang.kernels.ops.elementwise.hc_combine import hc_combine_split
+
+    return hc_combine_split(*args)
+
+
+def _combine_single(*args) -> torch.Tensor:
+    from sglang.kernels.ops.elementwise.hc_combine import hc_combine
+
+    return hc_combine(*args)
+
+
 def _hc_gate_early_mode() -> int:
     """R1: where the combine gate runs. See `HCGateEarly` in `srt.environ`.
 
@@ -206,6 +230,36 @@ class HyperConnectionBase(nn.Module):
             *residual.shape[:-1], self.hc_count * self.hidden_size
         )
         return combined_output
+
+
+def _dispatch_hc_combine(
+    layer,
+    block_output: torch.Tensor,
+    hyper_input: torch.Tensor,
+    hyper_input_normed: torch.Tensor,
+    inject_weight: torch.Tensor,
+) -> torch.Tensor:
+    """Dispatch HC combine while preserving the eager/JIT fallback contract."""
+    operands = (block_output, hyper_input, hyper_input_normed, inject_weight)
+    data_operands = (*operands[:3], inject_weight.data)
+    jit_ok = (
+        layer._jit_combine_ok
+        and block_output.is_cuda
+        and block_output.dtype in (torch.bfloat16, torch.float16)
+        and hyper_input.dtype == block_output.dtype
+        and hyper_input_normed.dtype == block_output.dtype
+        and inject_weight.dtype == block_output.dtype
+    )
+    if jit_ok:
+        data_args = (*data_operands, layer.hc_count, layer.hidden_size)
+        if layer._fused_combine_ok and _combine_fused_supported(*data_args):
+            return _combine_fused(*data_args)
+        if layer._split_combine_ok and block_output.shape[0] <= 32:
+            return _combine_split(*data_args)
+        return _combine_single(*operands, layer.hc_count, layer.hidden_size)
+    return layer._combine_compute(*operands, layer.hc_count, layer.hidden_size).to(
+        layer.params_dtype
+    )
 
 
 class GatedResidual(HyperConnectionBase):
@@ -365,7 +419,9 @@ class GatedResidual(HyperConnectionBase):
             # The one-launch Triton combine only needs a chunking of the row that
             # fits its grid barrier; the per-call row count decides that, so the
             # rest of the check lives in hc_combine_fused_supported.
-            self._fused_combine_ok = _HC_COMBINE_FUSED and torch.cuda.is_available()
+            self._fused_combine_ok = (
+                _HC_COMBINE_FUSED and not _is_npu and torch.cuda.is_available()
+            )
             # R1 (SGLANG_HC_GATE_EARLY): partials for the mode-2 path, which
             # reuses the split gate kernel's 8-slot layout. Allocated once here
             # so a CUDA-graph capture never takes it from a graph-private pool.
@@ -1044,67 +1100,13 @@ class GatedResidual(HyperConnectionBase):
                 self.hidden_size,
             ).to(self.params_dtype)
 
-        if (
-            self._jit_combine_ok
-            and block_output.is_cuda
-            and block_output.dtype in (torch.bfloat16, torch.float16)
-            and hyper_input.dtype == block_output.dtype
-            and hyper_input_normed.dtype == block_output.dtype
-            and self.block_inject_weight.weight.dtype == block_output.dtype
-        ):
-            if self._fused_combine_ok:
-                from sglang.srt.layers.hc_combine_fused_triton import (
-                    hc_combine_fused,
-                    hc_combine_fused_supported,
-                )
-
-                if hc_combine_fused_supported(
-                    block_output,
-                    hyper_input,
-                    hyper_input_normed,
-                    self.block_inject_weight.weight.data,
-                    self.hc_count,
-                    self.hidden_size,
-                ):
-                    return hc_combine_fused(
-                        block_output,
-                        hyper_input,
-                        hyper_input_normed,
-                        self.block_inject_weight.weight.data,
-                        self.hc_count,
-                        self.hidden_size,
-                    )
-            if self._split_combine_ok and block_output.shape[0] <= 32:
-                from sglang.kernels.ops.elementwise.hc_combine import hc_combine_split
-
-                return hc_combine_split(
-                    block_output,
-                    hyper_input,
-                    hyper_input_normed,
-                    self.block_inject_weight.weight.data,
-                    self.hc_count,
-                    self.hidden_size,
-                )
-            from sglang.kernels.ops.elementwise.hc_combine import hc_combine
-
-            return hc_combine(
-                block_output,
-                hyper_input,
-                hyper_input_normed,
-                self.block_inject_weight.weight,
-                self.hc_count,
-                self.hidden_size,
-            )
-
-        updated_residuals = self._combine_compute(
+        return _dispatch_hc_combine(
+            self,
             block_output,
             hyper_input,
             hyper_input_normed,
             self.block_inject_weight.weight,
-            self.hc_count,
-            self.hidden_size,
-        ).to(self.params_dtype)
-        return updated_residuals
+        )
 
     def combine_then_mix(
         self,
