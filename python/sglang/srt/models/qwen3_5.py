@@ -189,6 +189,7 @@ logger = logging.getLogger(__name__)
 _GDN_DIRECT_LAYOUT_STATS = {
     "static_ok": 0,
     "static_reject": 0,
+    "static_reasons": {},
     "shape_ok": 0,
     "shape_reject": 0,
     "nvfp4_hits": 0,
@@ -1140,29 +1141,89 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         ok = getattr(self, "_direct_layout_ok_cached", None)
         if ok is not None:
             return ok
-        ok = (
-            _is_cuda
-            and not _is_npu
-            and not _is_cpu
-            and not _use_aiter
-            and self._fused_in_proj_weight is None
-            and not self._fused_input_proj_cpu_enabled.value
-            and self.num_k_heads > 0
-            and self.num_v_heads % self.num_k_heads == 0
-            and self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
-            and self.attn_tp_size == 1
-            # b/a: the Triton skinny BF16 GEMV, which takes out=/out2=.
-            and _GDN_BA_TRITON_GEMV
-            and self.in_proj_ba.weight.dtype == torch.bfloat16
-            and getattr(self.in_proj_ba, "bias", None) is None
-            and self.in_proj_ba.weight.shape[0] == 2 * self.num_v_heads
-            # q/k/v/z: the W8A16 Triton GEMV behind Fp8LinearMethod.
-            and getattr(self.in_proj_qkvz.quant_method, "apply_into_split", None)
-            is not None
-            and getattr(self.in_proj_qkvz, "bias", None) is None
-            and self.in_proj_qkvz.weight.shape[-1]
-            == 2 * self.key_dim + 2 * self.value_dim
-        )
+
+        def checks() -> tuple[tuple[str, bool], ...]:
+            return (
+                ("cuda", _is_cuda),
+                ("not_npu", not _is_npu),
+                ("not_cpu", not _is_cpu),
+                ("not_aiter", not _use_aiter),
+                ("no_fused_weight", self._fused_in_proj_weight is None),
+                (
+                    "no_cpu_fused_projection",
+                    not self._fused_input_proj_cpu_enabled.value,
+                ),
+                ("positive_k_heads", self.num_k_heads > 0),
+                (
+                    "head_count_ratio_divisible",
+                    self.num_k_heads > 0
+                    and self.num_v_heads % self.num_k_heads == 0,
+                ),
+                (
+                    "head_count_ratio_supported",
+                    self.num_k_heads > 0
+                    and self.num_v_heads % self.num_k_heads == 0
+                    and self.num_v_heads // self.num_k_heads
+                    in _GDN_FUSED_QKVZBA_RATIOS,
+                ),
+                ("attention_tp_one", self.attn_tp_size == 1),
+                # b/a: the Triton skinny BF16 GEMV, which takes out=/out2=.
+                ("ba_triton_gemv", _GDN_BA_TRITON_GEMV),
+                ("ba_weight_bfloat16", self.in_proj_ba.weight.dtype == torch.bfloat16),
+                ("ba_no_bias", getattr(self.in_proj_ba, "bias", None) is None),
+                (
+                    "ba_output_width",
+                    self.in_proj_ba.weight.shape[0] == 2 * self.num_v_heads,
+                ),
+                # q/k/v/z: the W8A16 Triton GEMV behind Fp8LinearMethod.
+                (
+                    "qkvz_apply_into_split",
+                    getattr(self.in_proj_qkvz.quant_method, "apply_into_split", None)
+                    is not None,
+                ),
+                ("qkvz_no_bias", getattr(self.in_proj_qkvz, "bias", None) is None),
+                (
+                    "qkvz_input_width",
+                    self.in_proj_qkvz.weight.shape[-1]
+                    == 2 * self.key_dim + 2 * self.value_dim,
+                ),
+            )
+
+        if _GDN_PROJ_DIRECT_LAYOUT_CHECK:
+            check_results = checks()
+            reasons = tuple(name for name, passed in check_results if not passed)
+            ok = not reasons
+            for name in reasons:
+                static_reasons = _GDN_DIRECT_LAYOUT_STATS["static_reasons"]
+                static_reasons[name] = static_reasons.get(name, 0) + 1
+            if reasons:
+                logger.info(
+                    "GDN projection direct-layout static guard failed layer=%s reasons=%s",
+                    getattr(self, "layer_id", "unknown"),
+                    ",".join(reasons),
+                )
+        else:
+            ok = (
+                _is_cuda
+                and not _is_npu
+                and not _is_cpu
+                and not _use_aiter
+                and self._fused_in_proj_weight is None
+                and not self._fused_input_proj_cpu_enabled.value
+                and self.num_k_heads > 0
+                and self.num_v_heads % self.num_k_heads == 0
+                and self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
+                and self.attn_tp_size == 1
+                and _GDN_BA_TRITON_GEMV
+                and self.in_proj_ba.weight.dtype == torch.bfloat16
+                and getattr(self.in_proj_ba, "bias", None) is None
+                and self.in_proj_ba.weight.shape[0] == 2 * self.num_v_heads
+                and getattr(self.in_proj_qkvz.quant_method, "apply_into_split", None)
+                is not None
+                and getattr(self.in_proj_qkvz, "bias", None) is None
+                and self.in_proj_qkvz.weight.shape[-1]
+                == 2 * self.key_dim + 2 * self.value_dim
+            )
         self._direct_layout_ok_cached = ok
         # The quant method and weights are finalized before forward starts. Cache
         # the bound method as part of this static gate to avoid a per-forward

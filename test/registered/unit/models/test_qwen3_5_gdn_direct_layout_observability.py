@@ -14,6 +14,7 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
         self.stats = {
             "static_ok": 0,
             "static_reject": 0,
+            "static_reasons": {},
             "shape_ok": 0,
             "shape_reject": 0,
             "nvfp4_hits": 0,
@@ -111,6 +112,44 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
             self.assertTrue(Qwen3_5GatedDeltaNet._direct_layout_ok(module))
         self.assertIs(module._direct_layout_split, split)
         self.assertEqual(self.stats["static_ok"], 1)
+
+    def test_static_reject_records_named_reasons_once_per_layer(self):
+        module, split, _ = self._module()
+        module._direct_layout_ok_cached = None
+        module.layer_id = 7
+        module.num_k_heads = 1
+        module.attn_tp_size = 2
+        module._fused_in_proj_weight = None
+        module._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
+        module.in_proj_qkvz.weight = torch.empty(2, 4)
+        module.in_proj_ba.weight = torch.empty(2, 4, dtype=torch.bfloat16)
+        module.in_proj_qkvz.bias = None
+        module.in_proj_ba.bias = None
+        with (
+            patch.object(qwen3_5, "_is_cuda", True),
+            patch.object(qwen3_5, "_is_npu", False),
+            patch.object(qwen3_5, "_is_cpu", False),
+            patch.object(qwen3_5, "_use_aiter", False),
+            patch.object(qwen3_5, "_GDN_BA_TRITON_GEMV", False),
+            patch.object(qwen3_5, "_GDN_FUSED_QKVZBA_RATIOS", (1,)),
+            self.assertLogs(qwen3_5.logger, level="INFO") as logs,
+        ):
+            self.assertFalse(Qwen3_5GatedDeltaNet._direct_layout_ok(module))
+            self.assertFalse(Qwen3_5GatedDeltaNet._direct_layout_ok(module))
+        self.assertEqual(
+            self.stats["static_reasons"],
+            {"attention_tp_one": 1, "ba_triton_gemv": 1},
+        )
+        self.assertEqual(self.stats["static_reject"], 1)
+        self.assertIn("layer=7", logs.output[0])
+        self.assertIn("attention_tp_one,ba_triton_gemv", logs.output[0])
+        split.assert_not_called()
+
+    def test_static_gate_avoids_diagnostic_checks_when_cached(self):
+        module, _, _ = self._module(static=False)
+        with patch.object(qwen3_5, "logger"):
+            self.assertFalse(Qwen3_5GatedDeltaNet._direct_layout_ok(module))
+        self.assertEqual(self.stats["static_reasons"], {})
 
     def test_fp8_success_uses_cached_split_writer(self):
         module, split, _ = self._module(nvfp4=None)
