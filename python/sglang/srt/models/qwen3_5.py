@@ -1201,10 +1201,23 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 static_reasons = _GDN_DIRECT_LAYOUT_STATS["static_reasons"]
                 static_reasons[name] = static_reasons.get(name, 0) + 1
             if reasons:
+                weight = self.in_proj_qkvz.weight
+                quant_method = self.in_proj_qkvz.quant_method
                 logger.info(
-                    "GDN projection direct-layout static guard failed layer=%s reasons=%s",
+                    "GDN projection direct-layout static guard failed layer=%s "
+                    "reasons=%s actual_shape=%s weight_stride=%s hidden_size=%s "
+                    "key_dim=%s value_dim=%s num_k_heads=%s num_v_heads=%s "
+                    "quant_method_class=%s",
                     getattr(self, "layer_id", "unknown"),
                     ",".join(reasons),
+                    tuple(weight.shape),
+                    tuple(weight.stride()),
+                    self.hidden_size,
+                    self.key_dim,
+                    self.value_dim,
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    type(quant_method).__name__,
                 )
         else:
             ok = (

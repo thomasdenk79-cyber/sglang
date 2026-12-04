@@ -144,6 +144,14 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
         self.assertEqual(self.stats["static_reject"], 1)
         self.assertIn("layer=7", logs.output[0])
         self.assertIn("attention_tp_one,ba_triton_gemv", logs.output[0])
+        self.assertIn("actual_shape=(8, 4)", logs.output[0])
+        self.assertIn("hidden_size=8", logs.output[0])
+        self.assertIn("key_dim=1", logs.output[0])
+        self.assertIn("value_dim=1", logs.output[0])
+        self.assertIn("num_k_heads=1", logs.output[0])
+        self.assertIn("num_v_heads=1", logs.output[0])
+        self.assertIn("quant_method_class=SimpleNamespace", logs.output[0])
+        self.assertIn("weight_stride=(4, 1)", logs.output[0])
         split.assert_not_called()
 
     def test_static_gate_accepts_qwen4_fp8_transposed_layout(self):
@@ -221,6 +229,30 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
         with patch.object(qwen3_5, "logger"):
             self.assertFalse(Qwen3_5GatedDeltaNet._direct_layout_ok(module))
         self.assertEqual(self.stats["static_reasons"], {})
+
+    def test_static_guard_check_off_avoids_diagnostic_metadata_access(self):
+        module, _, _ = self._module()
+        module._direct_layout_ok_cached = None
+        module.num_k_heads = 1
+        module.attn_tp_size = 1
+        module._fused_in_proj_weight = None
+        module._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
+        module.in_proj_qkvz.weight = torch.empty(7, 4)
+        module.in_proj_ba.weight = torch.empty(2, 8, dtype=torch.bfloat16)
+        module.in_proj_qkvz.bias = None
+        module.in_proj_ba.bias = None
+        with (
+            patch.object(qwen3_5, "_GDN_PROJ_DIRECT_LAYOUT_CHECK", False),
+            patch.object(qwen3_5, "_is_cuda", True),
+            patch.object(qwen3_5, "_is_npu", False),
+            patch.object(qwen3_5, "_is_cpu", False),
+            patch.object(qwen3_5, "_use_aiter", False),
+            patch.object(qwen3_5, "_GDN_BA_TRITON_GEMV", True),
+            patch.object(qwen3_5, "_GDN_FUSED_QKVZBA_RATIOS", (1,)),
+            patch.object(qwen3_5, "logger") as logger,
+        ):
+            self.assertFalse(Qwen3_5GatedDeltaNet._direct_layout_ok(module))
+        logger.info.assert_not_called()
 
     def test_fp8_success_uses_cached_split_writer(self):
         module, split, _ = self._module(nvfp4=None)
