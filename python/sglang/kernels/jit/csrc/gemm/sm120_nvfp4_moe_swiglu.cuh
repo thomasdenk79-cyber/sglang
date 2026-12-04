@@ -629,9 +629,9 @@ struct Sm120Nvfp4MoeSwiglu {
 
     const DLDevice device = dev.unwrap();
     const auto main_kernel = k::persistent_main<E, TopK, H, I>;
-    // Occupancy depends only on the kernel; the SM count is cached per device.
-    static const uint32_t blocks_per_sm = runtime::get_blocks_per_sm(main_kernel, k::kThreads, k::kMainSmem);
-    const uint32_t grid = runtime::get_sm_count(device.device_id) * blocks_per_sm;
+    // One resident CTA per SM avoids queue-atomic contention on small M=16
+    // verify shapes; each CTA keeps consuming tiles from the shared queue.
+    const uint32_t grid = runtime::get_sm_count(device.device_id);
     const uint32_t prologue_grid =
         1 + static_cast<uint32_t>((T * (H / 8) + k::kPrologueThreads - 1) / k::kPrologueThreads);
     LaunchKernel(prologue_grid, k::kPrologueThreads, device)(k::prologue<E, TopK, H, I>, p);

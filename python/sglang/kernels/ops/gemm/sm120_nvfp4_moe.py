@@ -218,6 +218,16 @@ def try_nvfp4_moe_swiglu(
     if before_launch is not None:
         before_launch()
     return nvfp4_moe_swiglu(
-        x, w13, scales[1], w2, scales[4], scales[2], scales[5],
-        scales[0], scales[3], ids, routing, out=out,
+        x,
+        w13,
+        scales[1],
+        w2,
+        scales[4],
+        scales[2],
+        scales[5],
+        scales[0],
+        scales[3],
+        ids,
+        routing,
+        out=out,
     )

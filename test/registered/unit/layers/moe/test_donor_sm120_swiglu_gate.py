@@ -53,6 +53,34 @@ class DonorSm120GateTest(unittest.TestCase):
             )
             run.assert_not_called()
 
+    def test_runtime_kernel_normalizes_topk_layout(self):
+        from sglang.kernels.ops.gemm import sm120_nvfp4_moe as k
+
+        module = mock.Mock()
+        with mock.patch.object(k, "_swiglu_module", return_value=module):
+            x = torch.zeros((1, 256), dtype=torch.bfloat16)
+            weight = torch.zeros((32, 256, 128), dtype=torch.uint8)
+            scales = [torch.zeros(1)] * 4
+            k.nvfp4_moe_swiglu(
+                x,
+                weight,
+                scales[0],
+                weight,
+                scales[1],
+                scales[2],
+                scales[3],
+                scales[0],
+                scales[1],
+                torch.zeros((1, 1), dtype=torch.int64).t(),
+                torch.zeros((1, 1), dtype=torch.float64).t(),
+            )
+
+        run_args = module.run.call_args.args
+        self.assertEqual(run_args[9].dtype, torch.int32)
+        self.assertTrue(run_args[9].is_contiguous())
+        self.assertEqual(run_args[10].dtype, torch.float32)
+        self.assertTrue(run_args[10].is_contiguous())
+
 
 if __name__ == "__main__":
     unittest.main()
