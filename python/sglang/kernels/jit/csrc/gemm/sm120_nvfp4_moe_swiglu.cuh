@@ -25,20 +25,29 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
+// Optional benchmark candidate. The launcher only defines this as 5 for the
+// explicit SGLANG_SM120_NSTG2=5 opt-in; all other builds retain U1's default.
+#ifndef SGLANG_SM120_NSTG2
+#define SGLANG_SM120_NSTG2 4
+#endif
+
 namespace sglang {
 namespace nvfp4_swiglu_moe {
 
 constexpr int kRows = 128;            // weight rows per tile
 constexpr int kSeg = kRows / 2;       // GEMM1 tile = kSeg up rows + kSeg gate rows
 constexpr int kWarpRows = kRows / 4;  // weight rows per warp
-constexpr int kUnit = 32;             // tokens per unit
+constexpr int kUnit = 32;             // tokens per unit (U1 fixed)
 constexpr int kThreads = 128;
-constexpr int kStages = 2;         // GEMM1 pipeline stages (GEMM2 uses twice as many half-size ones)
+constexpr int kStages = 2;            // GEMM1 pipeline stages
+constexpr int kNStg2 = SGLANG_SM120_NSTG2;  // GEMM2 pipeline stages (default 4; opt-in 5)
 constexpr int kStage1 = 128;       // bytes of every row per GEMM1 stage
 constexpr int kStage2 = 64;        // bytes of every row per GEMM2 stage
 constexpr int kOutLd = kRows + 8;  // bf16 elements per row of the epilogue tile
 constexpr int kPrologueThreads = 1024;
 constexpr int kStagedIds = 5120;  // routing ids staged in shared memory when T * TopK fits
+
+static_assert(kNStg2 == 4 || kNStg2 == 5, "SGLANG_SM120_NSTG2 must be 4 or 5");
 
 template <int KS>
 constexpr int stage_bytes() {
@@ -46,8 +55,10 @@ constexpr int stage_bytes() {
 }
 constexpr int kSlot = stage_bytes<kStage1>();
 static_assert(stage_bytes<kStage2>() <= kSlot / 2, "GEMM2 stage must fit half a GEMM1 stage");
-constexpr int kMainSmem = kStages * kSlot;
+// GEMM2 stages are half-size; the 5-stage candidate needs 62.5 KiB total.
+constexpr int kMainSmem = (kStages * kSlot > kNStg2 * (kSlot / 2)) ? (kStages * kSlot) : (kNStg2 * (kSlot / 2));
 static_assert(kUnit * kOutLd * 2 <= kMainSmem, "epilogue tile must fit the stage buffers");
+static_assert(kNStg2 * (kSlot / 2) <= kMainSmem, "GEMM2 stage buffers exceed the shared-memory budget");
 
 template <int E, int TopK, int H, int I>
 struct Shape {
@@ -501,7 +512,7 @@ __global__ void __launch_bounds__(kThreads) persistent_main(Params p) {
       tc.seg0 = sub * kRows, tc.seg1 = sub * kRows + kSeg;
       tc.wbase = p.w2 + static_cast<size_t>(e) * H * S::K2B;
       tc.sfbase = p.w2_sf + static_cast<size_t>(e) * H * S::KP2;
-      mainloop<E, TopK, H, I, 2 * kStages, kStage2, kSlot / 2, false>(acc, smem, p, tc);
+      mainloop<E, TopK, H, I, kNStg2, kStage2, kSlot / 2, false>(acc, smem, p, tc);
     }
     __syncthreads();  // stage buffers are free: reuse them for the epilogue tile
 
@@ -629,8 +640,12 @@ struct Sm120Nvfp4MoeSwiglu {
 
     const DLDevice device = dev.unwrap();
     const auto main_kernel = k::persistent_main<E, TopK, H, I>;
-    // One resident CTA per SM avoids queue-atomic contention on small M=16
-    // verify shapes; each CTA keeps consuming tiles from the shared queue.
+    // U1 launches one resident CTA per SM. The 5-stage benchmark candidate
+    // alone opts into the larger dynamic shared-memory carveout required to run.
+    if constexpr (k::kNStg2 == 5) {
+      host::RuntimeDeviceCheck(::cudaFuncSetAttribute(
+          main_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(k::kMainSmem)));
+    }
     const uint32_t grid = runtime::get_sm_count(device.device_id);
     const uint32_t prologue_grid =
         1 + static_cast<uint32_t>((T * (H / 8) + k::kPrologueThreads - 1) / k::kPrologueThreads);

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -112,6 +113,9 @@ def _transpose_module(rows: int, cols: int):
 
 
 SWIGLU_MAX_TOKENS = 512
+# Keep U1's kUnit=32 and only opt into the F08 NSTG2=5 candidate explicitly.
+SM120_NSTG2 = 5 if os.environ.get("SGLANG_SM120_NSTG2") == "5" else 4
+SM120_SWIGLU_CFLAGS = ["-DSGLANG_SM120_NSTG2=5"] if SM120_NSTG2 == 5 else []
 
 
 @cache_once
@@ -122,7 +126,7 @@ def _swiglu_module(num_experts: int, top_k: int, hidden: int, inter: int):
         *args,
         cuda_files=["gemm/sm120_nvfp4_moe_swiglu.cuh"],
         cuda_wrappers=[("run", f"sglang::Sm120Nvfp4MoeSwiglu<{args}>::run")],
-        extra_cuda_cflags=["-O3", "--use_fast_math"],
+        extra_cuda_cflags=["-O3", "--use_fast_math", *SM120_SWIGLU_CFLAGS],
         extra_dependencies=["cutlass"],
     )
 
