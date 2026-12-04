@@ -8,6 +8,8 @@ small quant_info payload and route through ``MoeRunner``.
 
 from __future__ import annotations
 
+import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -36,6 +38,33 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import is_flashinfer_available
 from sglang.srt.utils.device import is_sm120
 from sglang.srt.utils.triton_utils import next_power_of_2
+
+_DONOR_SM120_SWIGLU = os.environ.get("SGLANG_DONOR_SM120_SWIGLU") == "1"
+_DONOR_SM120_TRACE = os.environ.get("SGLANG_DONOR_SM120_TRACE") == "1"
+_DONOR_SM120_TRACED: set[tuple[int, bool, str]] = set()
+logger = logging.getLogger(__name__)
+
+
+def _try_donor_sm120(*args, **kwargs) -> Optional[torch.Tensor]:
+    global _DONOR_SM120_SWIGLU
+    try:
+        from sglang.kernels.ops.gemm.sm120_nvfp4_moe import try_nvfp4_moe_swiglu
+
+        return try_nvfp4_moe_swiglu(*args, **kwargs)
+    except Exception as exc:
+        _DONOR_SM120_SWIGLU = False
+        logger.warning("SM120 SwiGLU unavailable, falling back to CUTLASS: %r", exc)
+        return None
+
+
+def _trace_donor_sm120(rows: int, route: str) -> None:
+    if not _DONOR_SM120_TRACE or len(_DONOR_SM120_TRACED) >= 96:
+        return
+    key = (rows, torch.cuda.is_current_stream_capturing(), route)
+    if key not in _DONOR_SM120_TRACED:
+        _DONOR_SM120_TRACED.add(key)
+        logger.info("SM120 SwiGLU route=%s rows=%d capture=%s", route, key[0], key[1])
+
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
@@ -352,6 +381,38 @@ def _run_flashinfer_cutlass(
                 dtype=output_dtype,
                 device=x.device,
             )
+
+    if _DONOR_SM120_SWIGLU and quant_info.quant_type == "fp4":
+        supported = (
+            runner_config.is_gated
+            and runner_config.activation == "silu"
+            and runner_config.moe_ep_size == runner_config.moe_tp_size == 1
+            and x_sf is None
+            and not enable_alltoall
+            and not envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
+            and not envs.FLASHINFER_NVFP4_4OVER6.get()
+            and os.environ.get("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
+            and os.environ.get("TRTLLM_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
+            and is_sm120()
+        )
+        if supported:
+            from flashinfer.autotuner import AutoTuner
+
+            if not AutoTuner.get().is_tuning_mode:
+                result = _try_donor_sm120(
+                    x,
+                    quant_info.w13_weight,
+                    quant_info.w2_weight,
+                    quant_info.quant_scales,
+                    topk_ids,
+                    topk_weights,
+                    output_dtype=output_dtype,
+                    out=output,
+                )
+                if result is not None:
+                    _trace_donor_sm120(x.shape[0], "fused")
+                    return result
+                _trace_donor_sm120(x.shape[0], "cutlass:shape")
 
     w13_weight = quant_info.w13_weight
     w2_weight = quant_info.w2_weight
