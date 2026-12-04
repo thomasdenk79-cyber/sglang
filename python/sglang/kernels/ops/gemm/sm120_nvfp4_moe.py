@@ -152,7 +152,7 @@ def _swiglu_workspace_sizes(
     return u8, i32
 
 
-def nvfp4_moe_swiglu(
+def _nvfp4_moe_swiglu_chunk(
     x: torch.Tensor,
     w13: torch.Tensor,
     w13_scale: torch.Tensor,
@@ -164,15 +164,13 @@ def nvfp4_moe_swiglu(
     input_scale2: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
-    out: Optional[torch.Tensor] = None,
+    out: torch.Tensor,
 ) -> torch.Tensor:
-    """Use CUTLASS-compatible [up, gate] weights and the unfused finalize."""
+    """Launch one bounded SM120 SwiGLU chunk into ``out``."""
     num_tokens, hidden = x.shape
     num_experts, inter = w13.shape[0], w13.shape[1] // 2
     top_k = topk_ids.shape[1]
     module = _swiglu_module(num_experts, top_k, hidden, inter)
-    if out is None:
-        out = torch.empty_like(x)
     u8, i32 = _swiglu_workspace_sizes(num_tokens, num_experts, top_k, hidden, inter)
     module.run(
         x,
@@ -194,6 +192,42 @@ def nvfp4_moe_swiglu(
     return out
 
 
+def nvfp4_moe_swiglu(
+    x: torch.Tensor,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    alpha1: torch.Tensor,
+    alpha2: torch.Tensor,
+    input_scale1: torch.Tensor,
+    input_scale2: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Use CUTLASS-compatible [up, gate] weights and the row-local finalize."""
+    if out is None:
+        out = torch.empty_like(x)
+    for start in range(0, x.shape[0], SWIGLU_MAX_TOKENS):
+        stop = min(start + SWIGLU_MAX_TOKENS, x.shape[0])
+        _nvfp4_moe_swiglu_chunk(
+            x[start:stop],
+            w13,
+            w13_scale,
+            w2,
+            w2_scale,
+            alpha1,
+            alpha2,
+            input_scale1,
+            input_scale2,
+            topk_ids[start:stop],
+            topk_weights[start:stop],
+            out[start:stop],
+        )
+    return out
+
+
 def try_nvfp4_moe_swiglu(
     x, w13, w2, scales, ids, routing, *, output_dtype, out=None, before_launch=None
 ) -> Optional[torch.Tensor]:
@@ -201,7 +235,7 @@ def try_nvfp4_moe_swiglu(
     w13, w2 = w13.view(torch.uint8), w2.view(torch.uint8)
     if not (
         x.ndim == 2
-        and 1 <= x.shape[0] <= SWIGLU_MAX_TOKENS
+        and x.shape[0] >= 1
         and x.dtype == output_dtype == torch.bfloat16
         and x.is_contiguous()
         and w13.dim() == 3
@@ -212,7 +246,10 @@ def try_nvfp4_moe_swiglu(
         and w2.shape == (w13.shape[0], x.shape[1], w13.shape[1] // 4)
         and scales[0].numel() == 1
         and scales[3].numel() == 1
-        and (out is None or out.is_contiguous())
+        and ids.ndim == 2
+        and ids.shape[0] == x.shape[0]
+        and routing.shape == ids.shape
+        and (out is None or (out.shape == x.shape and out.dtype == output_dtype and out.is_contiguous()))
     ):
         return None
     if before_launch is not None:
