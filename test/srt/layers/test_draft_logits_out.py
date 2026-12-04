@@ -12,6 +12,7 @@ Run:  python test/srt/layers/test_draft_logits_out.py
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -90,6 +91,72 @@ class TestDirectLogitsBufferGate(unittest.TestCase):
         md = _MD(self.buf)
         got = p._copy_logits_to_buffer(self.buf, md, use_buffer=True)
         self.assertIs(got, self.buf)
+
+
+class TestBf16GemvChunked(unittest.TestCase):
+    def test_single_chunk_uses_original_arguments_once(self):
+        from sglang.srt.layers.quantization import w8a16_gemv as gemv
+
+        x = torch.empty(7, 3, dtype=torch.bfloat16)
+        w = torch.empty(5, 3, dtype=torch.bfloat16)
+        out = torch.empty(7, 5, dtype=torch.bfloat16)
+        sentinel = object()
+        with patch.object(gemv, "bf16_gemv", return_value=sentinel) as run:
+            result = gemv.bf16_gemv_chunked(x, w, cfg="cfg", out=out, max_m=7)
+
+        self.assertIs(result, sentinel)
+        run.assert_called_once_with(x, w, cfg="cfg", out=out, out2=None, split_n=0)
+
+    def test_large_split_result_writes_exact_row_slices(self):
+        from sglang.srt.layers.quantization import w8a16_gemv as gemv
+
+        x = torch.empty(35, 3, dtype=torch.bfloat16)
+        w = torch.empty(6, 3, dtype=torch.bfloat16)
+        b = torch.empty(35, 2, dtype=torch.bfloat16)
+        a = torch.empty(35, 4, dtype=torch.bfloat16)
+        calls = []
+
+        def record(chunk_x, chunk_w, **kwargs):
+            calls.append((chunk_x, chunk_w, kwargs))
+            return kwargs["out"], kwargs["out2"]
+
+        with patch.object(gemv, "bf16_gemv", side_effect=record):
+            result = gemv.bf16_gemv_chunked(
+                x, w, out=b, out2=a, split_n=2, max_m=16
+            )
+
+        self.assertEqual(result, (b, a))
+        self.assertEqual([call[0].shape[0] for call in calls], [16, 16, 3])
+        self.assertEqual([call[2]["split_n"] for call in calls], [2, 2, 2])
+        for index, lo in enumerate((0, 16, 32)):
+            kwargs = calls[index][2]
+            self.assertEqual(kwargs["out"].shape, b[lo : lo + 16].shape)
+            self.assertEqual(kwargs["out2"].shape, a[lo : lo + 16].shape)
+            self.assertEqual(
+                kwargs["out"].data_ptr(), b[lo : lo + 16].data_ptr()
+            )
+            self.assertEqual(
+                kwargs["out2"].data_ptr(), a[lo : lo + 16].data_ptr()
+            )
+
+    def test_default_limit_chunks_allocated_output_in_place(self):
+        from sglang.srt.layers.quantization import w8a16_gemv as gemv
+
+        x = torch.empty(5, 3, dtype=torch.bfloat16)
+        w = torch.empty(4, 3, dtype=torch.bfloat16)
+        with (
+            patch.object(gemv, "_m_limit", return_value=2),
+            patch.object(gemv, "bf16_gemv") as run,
+        ):
+            out = gemv.bf16_gemv_chunked(x, w)
+
+        self.assertEqual(tuple(out.shape), (5, 4))
+        self.assertEqual(run.call_count, 3)
+        for index, call in enumerate(run.call_args_list):
+            lo = index * 2
+            self.assertEqual(call.args[0].shape, x[lo : lo + 2].shape)
+            self.assertEqual(call.kwargs["out"].data_ptr(), out[lo : lo + 2].data_ptr())
+            self.assertIsNone(call.kwargs["out2"])
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")

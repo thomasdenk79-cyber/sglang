@@ -85,9 +85,17 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
 
     def test_wide_rows_reach_nvfp4_direct_writer(self):
         module, split, nvfp4_split = self._module(nvfp4=True)
-        with patch("sglang.srt.layers.quantization.w8a16_gemv.bf16_gemv"):
-            result = self._call(module, torch.empty(35, 4, dtype=torch.bfloat16))
+        hidden = torch.empty(35, 4, dtype=torch.bfloat16)
+        with patch(
+            "sglang.srt.layers.quantization.w8a16_gemv.bf16_gemv_chunked"
+        ) as run_ba:
+            result = self._call(module, hidden)
         self.assertIsNotNone(result)
+        run_ba.assert_called_once()
+        self.assertIs(run_ba.call_args.args[0], hidden)
+        self.assertEqual(run_ba.call_args.kwargs["out"].shape, (35, 1))
+        self.assertEqual(run_ba.call_args.kwargs["out2"].shape, (35, 1))
+        self.assertEqual(run_ba.call_args.kwargs["split_n"], 1)
         nvfp4_split.assert_called_once()
         split.assert_not_called()
         self.assertEqual(self.stats["shape_reject"], 0)
@@ -264,7 +272,7 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
 
     def test_fp8_success_uses_cached_split_writer(self):
         module, split, _ = self._module(nvfp4=None)
-        with patch("sglang.srt.layers.quantization.w8a16_gemv.bf16_gemv"):
+        with patch("sglang.srt.layers.quantization.w8a16_gemv.bf16_gemv_chunked"):
             result = self._call(module, torch.empty(2, 4, dtype=torch.bfloat16))
         self.assertIsNotNone(result)
         split.assert_called_once()
@@ -275,7 +283,7 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
 
     def test_nvfp4_success_precedes_fp8(self):
         module, split, nvfp4_split = self._module(nvfp4=True)
-        with patch("sglang.srt.layers.quantization.w8a16_gemv.bf16_gemv"):
+        with patch("sglang.srt.layers.quantization.w8a16_gemv.bf16_gemv_chunked"):
             result = self._call(module, torch.empty(2, 4, dtype=torch.bfloat16))
         self.assertIsNotNone(result)
         nvfp4_split.assert_called_once()
@@ -284,7 +292,7 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
 
     def test_writer_reject_falls_back_and_records_reason(self):
         module, _, _ = self._module(split_result=False, nvfp4=None)
-        with patch("sglang.srt.layers.quantization.w8a16_gemv.bf16_gemv"):
+        with patch("sglang.srt.layers.quantization.w8a16_gemv.bf16_gemv_chunked"):
             self.assertIsNone(
                 self._call(module, torch.empty(2, 4, dtype=torch.bfloat16))
             )
@@ -296,7 +304,7 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
         with (
             patch.object(qwen3_5, "_is_cuda", True),
             patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
-            patch("sglang.srt.layers.quantization.w8a16_gemv.bf16_gemv"),
+            patch("sglang.srt.layers.quantization.w8a16_gemv.bf16_gemv_chunked"),
         ):
             self._call(module, torch.empty(1, 4, dtype=torch.bfloat16))
             self._call(module, torch.empty(1, 4, dtype=torch.bfloat16))

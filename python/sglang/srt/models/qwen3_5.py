@@ -1352,10 +1352,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         # b/a first when it goes to the alt stream: the qkvz launch on the main
         # stream is the long pole, exactly as in `_forward_input_proj`.
-        from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv
+        from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv_chunked
 
         def _run_ba():
-            bf16_gemv(
+            bf16_gemv_chunked(
                 hidden_states,
                 self.in_proj_ba.weight,
                 out=b,

@@ -889,6 +889,46 @@ def bf16_gemv(
     return y if y2 is None else (y, y2)
 
 
+def bf16_gemv_chunked(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    cfg=None,
+    out: Optional[torch.Tensor] = None,
+    out2: Optional[torch.Tensor] = None,
+    split_n: int = 0,
+    max_m: Optional[int] = None,
+):
+    """BF16 GEMV for any M, chunking rows to the launch size supported by ``bf16_gemv``.
+
+    Caller-owned ``out``/``out2`` destinations are preserved. Chunks write
+    directly into row slices, so no full result allocation or copy is needed.
+    """
+    M, K = x.shape
+    N = w.shape[0]
+    assert w.shape[1] == K
+    if max_m is None:
+        max_m = _m_limit()
+    if max_m <= 0:
+        raise ValueError(f"bf16 gemv chunk max_m must be positive; got {max_m}")
+    if M <= max_m:
+        return bf16_gemv(
+            x, w, cfg=cfg, out=out, out2=out2, split_n=split_n
+        )
+
+    y, y2, split_n = _split_dests(out, out2, split_n, M, N, x.device)
+    for lo in range(0, M, max_m):
+        hi = min(lo + max_m, M)
+        bf16_gemv(
+            x[lo:hi],
+            w,
+            cfg=cfg,
+            out=y[lo:hi],
+            out2=None if y2 is None else y2[lo:hi],
+            split_n=split_n,
+        )
+    return y if y2 is None else (y, y2)
+
+
 @triton.jit
 def _bf16_gemv_rows_kernel(
     x_ptr,
