@@ -876,10 +876,13 @@ def _tree_accept(
     from sglang.srt.speculative.spec_utils import (
         SIMULATE_ACC_LEN,
         SIMULATE_ACC_TOKEN_MODE,
+        require_sparse_rs_batch,
+        sparse_rs_batch_eligible,
         generate_simulated_accept_index,
         generate_simulated_accept_index_device,
     )
 
+    require_sparse_rs_batch(sampling_info)
     device = batch.device
     bs = len(batch.seq_lens)
     predict_shape = list(next_token_logits.shape)[:-1]
@@ -1013,6 +1016,60 @@ def _tree_accept(
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
             )
+    elif sparse_rs_batch_eligible(sampling_info):
+        from sglang.kernels.ops.speculative.sparse_rs import (
+            chain_speculative_sampling_sparse,
+        )
+        from sglang.srt.speculative.uno_utils import _build_sparse_target_support
+
+        if (
+            verify_input.draft_support_probs is None
+            or verify_input.draft_support_tokens is None
+        ):
+            raise RuntimeError("Eligible sparse RS batch is missing draft support")
+        target_top_k = int(sampling_info.top_ks.max().item())
+        target_ids, target_probs = _build_sparse_target_support(
+            next_token_logits=next_token_logits,
+            sampling_info=sampling_info,
+            batch_size=bs,
+            forward_width=verify_input.draft_token_num,
+            max_top_k=target_top_k,
+        )
+        if sampling_info.facts.need_min_p:
+            expanded_min_ps = torch.repeat_interleave(
+                sampling_info.min_ps, verify_input.draft_token_num
+            ).view(bs, verify_input.draft_token_num, 1)
+            target_probs = min_p_renorm_prob(
+                target_probs.view(-1, target_top_k),
+                expanded_min_ps.flatten(0, 1),
+            ).view(bs, verify_input.draft_token_num, target_top_k)
+        target_width = target_probs.shape[-1]
+        padded_target_width = 1 << (target_width - 1).bit_length()
+        if padded_target_width != target_width:
+            pad = padded_target_width - target_width
+            target_probs = torch.nn.functional.pad(target_probs, (0, pad))
+            target_ids = torch.nn.functional.pad(target_ids, (0, pad), value=-1)
+        coins, coins_for_final_sampling = _verify_coins(
+            sampling_info=sampling_info,
+            seq_lens=batch.seq_lens,
+            draft_token_num=verify_input.draft_token_num,
+            candidates=candidates,
+            device=device,
+        )
+        chain_speculative_sampling_sparse(
+            predicts=predict,
+            accept_index=accept_index,
+            accept_token_num=num_correct_drafts,
+            candidates=candidates,
+            retrive_index=verify_input.retrieve_index,
+            uniform_samples=coins,
+            uniform_samples_for_final_sampling=coins_for_final_sampling,
+            target_probs=target_probs,
+            target_index=target_ids,
+            draft_support_probs=verify_input.draft_support_probs,
+            draft_support_tokens=verify_input.draft_support_tokens,
+            vocab_size=next_token_logits.shape[-1],
+        )
     elif sparse:
         from sglang.srt.speculative.uno_utils import (
             sample_uno_tree_target_tokens,

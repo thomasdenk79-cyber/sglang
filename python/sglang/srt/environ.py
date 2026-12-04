@@ -1961,6 +1961,9 @@ class Envs:
     SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # Sparse draft proposal and chain rejection sampling; off by default.
+    SGLANG_OPT_SPEC_SPARSE_RS = EnvBool(False)
+    SGLANG_RS_DRAFT_TOPK = EnvInt(64)
     # A sampled verify result (predict, accept_index, num_correct_drafts) is one int32
     # buffer, broadcast to the TP group once.
     SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST = EnvBool(

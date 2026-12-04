@@ -5,6 +5,7 @@ from typing import Callable, List, Optional
 
 import torch
 
+from sglang.kernels.ops.speculative.sparse_rs import rs_draft_proposal_sparse
 from sglang.kernels.ops.speculative.topk1 import (
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
@@ -116,7 +117,11 @@ from sglang.srt.speculative.spec_utils import (
     draft_tp_context,
     get_plan_stream,
     load_token_map,
+    RS_DRAFT_TOPK,
+    SPEC_SPARSE_RS,
     renorm_draft_probs,
+    require_sparse_rs_batch,
+    sparse_rs_batch_eligible,
     sample_draft_proposal,
     scatter_draft_probs_to_target_vocab,
     select_top_k_tokens,
@@ -213,6 +218,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.topk = get_spec().speculative_eagle_topk
         if get_spec().speculative_use_rejection_sampling:
             assert self.topk == 1, "Chain speculative sampling supports only topk=1"
+        if SPEC_SPARSE_RS:
+            if not get_spec().speculative_use_rejection_sampling:
+                raise ValueError("SGLANG_OPT_SPEC_SPARSE_RS requires rejection sampling")
+            if RS_DRAFT_TOPK <= 0:
+                raise ValueError("SGLANG_OPT_SPEC_SPARSE_RS requires SGLANG_RS_DRAFT_TOPK > 0")
+            if server_args.enable_multi_layer_eagle:
+                raise ValueError("SGLANG_OPT_SPEC_SPARSE_RS supports only single-layer EAGLE/MTP")
+            if get_exec().deterministic.enable_deterministic_inference:
+                raise ValueError("SGLANG_OPT_SPEC_SPARSE_RS does not support deterministic inference")
+            if get_schedule().launches_before_result:
+                raise ValueError("SGLANG_OPT_SPEC_SPARSE_RS does not support overlap")
         # Decided in alloc_memory_pool, once init_lm_head has fixed the draft logits width.
         self.use_fused_draft_sample = False
         self.speculative_num_steps = get_spec().speculative_num_steps
@@ -220,6 +236,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.speculative_algorithm = SpeculativeAlgorithm.from_string(
             get_spec().speculative_algorithm
         )
+        if SPEC_SPARSE_RS and self.speculative_algorithm not in (
+            SpeculativeAlgorithm.EAGLE,
+            SpeculativeAlgorithm.EAGLE3,
+        ):
+            raise ValueError("SGLANG_OPT_SPEC_SPARSE_RS supports only EAGLE/EAGLE3")
 
         self._rebuild_topk1_chain_buffers()
 
@@ -560,7 +581,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.cuda_graph_runner = None
         self.cuda_graph_runner_for_draft_extend = None
 
-        if _is_cpu or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
+        if (
+            _is_cpu
+            or SPEC_SPARSE_RS
+            or check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+        ):
             return
 
         if get_model().model_impl == "mindspore":
@@ -799,12 +824,22 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             else contextlib.nullcontext()
         )
 
+        draft_support_probs = draft_support_tokens = None
         with canary_outside_ctx:
             # Run draft
             if can_run_decode_cuda_graph:
-                parent_list, top_scores_index, draft_tokens, draft_probs = (
-                    self.cuda_graph_runner.execute(forward_batch)
+                draft_result = self._unpack_draft_result(
+                    self.cuda_graph_runner.execute(forward_batch),
+                    forward_batch.sampling_info,
                 )
+                (
+                    parent_list,
+                    top_scores_index,
+                    draft_tokens,
+                    draft_probs,
+                    draft_support_probs,
+                    draft_support_tokens,
+                ) = draft_result
                 if draft_probs is not None:
                     # draft_probs is the one graph output read after the target
                     # forward rather than by it, and it points into the graph's
@@ -821,11 +856,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     # `draft_forward` only does sample in this case.
                     self.draft_attn_backend.init_forward_metadata(forward_batch)
                     forward_batch.mark_forward_metadata_ready()
-                parent_list, top_scores_index, draft_tokens, draft_probs = (
+                (
+                    parent_list,
+                    top_scores_index,
+                    draft_tokens,
+                    draft_probs,
+                    draft_support_probs,
+                    draft_support_tokens,
+                ) = self._unpack_draft_result(
                     self.draft_forward(
                         forward_batch,
                         greedy=forward_batch.sampling_info.facts.all_greedy,
-                    )
+                    ),
+                    forward_batch.sampling_info,
                 )
 
         verify_input = build_eagle_verify_input(
@@ -841,6 +884,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             num_draft_tokens=self.speculative_num_draft_tokens,
             tree_mask_mode=self.tree_mask_mode,
             device=self.device,
+            draft_support_probs=draft_support_probs,
+            draft_support_tokens=draft_support_tokens,
         )
         if iteration_ids is not None:
             # Verify and draft extend write the window the draft planned.
@@ -853,11 +898,22 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return verify_input, parent_list, top_scores_index
         return verify_input
 
+    @staticmethod
+    def _unpack_draft_result(result, sampling_info):
+        if sparse_rs_batch_eligible(sampling_info):
+            if len(result) != 6 or result[4] is None or result[5] is None:
+                raise RuntimeError("Eligible sparse RS batch did not produce support")
+            return result
+        if len(result) != 4:
+            raise RuntimeError("Dense RS batch produced sparse-only outputs")
+        return result + (None, None)
+
     def draft_forward(self, forward_batch: ForwardBatch, *, greedy: bool):
         # Parse args
         spec_info: EagleDraftInput = forward_batch.spec_info
         if forward_batch.forward_mode.is_idle():
             return self._draft_forward_idle(forward_batch, spec_info)
+        require_sparse_rs_batch(forward_batch.sampling_info)
 
         out_cache_loc = forward_batch.out_cache_loc
         topk_p, topk_index, hidden_states = (
@@ -868,7 +924,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         maybe_detect_nan(topk_p, "draft_forward: NaN in initial topk_p from spec_info")
 
-        if self.hot_token_id is not None:
+        sparse_rs = sparse_rs_batch_eligible(forward_batch.sampling_info)
+        if self.hot_token_id is not None and not sparse_rs:
             topk_index = self.hot_token_id[topk_index]
 
         out_cache_loc = per_step_draft_out_cache_loc(
@@ -884,10 +941,25 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         parents_list: List[torch.Tensor] = []
         # Verify commits argmax for an all-greedy batch and never reads the
         # draft distribution, so skip building it.
-        needs_draft_probs = get_spec().speculative_use_rejection_sampling and not greedy
+        needs_draft_probs = (
+            get_spec().speculative_use_rejection_sampling and not greedy and not sparse_rs
+        )
         draft_probs_list: Optional[List[torch.Tensor]] = None
         if needs_draft_probs:
             draft_probs_list = [spec_info.draft_probs]
+        draft_support_probs = draft_support_tokens = None
+        if sparse_rs:
+            support_size = min(RS_DRAFT_TOPK, self.draft_probs_vocab_size)
+            draft_support_probs = torch.empty(
+                (topk_index.shape[0], self.speculative_num_steps, support_size),
+                dtype=torch.float32,
+                device=topk_index.device,
+            )
+            draft_support_tokens = torch.empty_like(
+                draft_support_probs, dtype=torch.int64
+            )
+            draft_support_probs[:, 0].copy_(spec_info.draft_support_probs)
+            draft_support_tokens[:, 0].copy_(spec_info.draft_support_tokens)
 
         topk1_chain_fits = (
             self.topk == 1
@@ -902,6 +974,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and (_is_cuda or _is_hip)
             and self.hot_token_id is None
             and not needs_draft_probs
+            and not sparse_rs
         ):
             draft_tokens_topk1 = torch.empty(
                 (topk_index.shape[0], self.speculative_num_steps),
@@ -979,7 +1052,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 maybe_detect_inf(
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
-                if needs_draft_probs:
+                if sparse_rs:
+                    (
+                        draft_support_probs[:, i + 1],
+                        draft_support_tokens[:, i + 1],
+                        topk_p,
+                        topk_index,
+                    ) = self._rs_sparse_proposal(
+                        logits_output.next_token_logits, forward_batch.sampling_info
+                    )
+                    forward_batch.positions.add_(1)
+                elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
                         forward_batch.sampling_info.temperatures,
@@ -1023,13 +1106,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.positions.add_(1)
                 if self.draft_runner.model_config.model_is_mrope and mrope is None:
                     forward_batch.mrope_positions.add_(1)
+                proposal_vocab_size = (
+                    self.target_vocab_size
+                    if sparse_rs
+                    else logits_output.next_token_logits.shape[-1]
+                )
                 maybe_detect_oob(
                     topk_index,
                     0,
-                    logits_output.next_token_logits.shape[-1],
+                    proposal_vocab_size,
                     f"draft_forward step {i}: topk_index OOB vs vocab_size={logits_output.next_token_logits.shape[-1]}",
                 )
-                if self.hot_token_id is not None:
+                if self.hot_token_id is not None and not sparse_rs:
                     topk_index = self.hot_token_id[topk_index]
                 hidden_states = logits_output.hidden_states
         forward_batch.draft_step_fold = captured_fold
@@ -1049,7 +1137,26 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             )
 
         draft_probs = self._build_verify_draft_probs(draft_probs_list, draft_tokens)
-        return parent_list, top_scores_index, draft_tokens, draft_probs
+        dense_result = (parent_list, top_scores_index, draft_tokens, draft_probs)
+        if not sparse_rs:
+            return dense_result
+        return dense_result + (draft_support_probs, draft_support_tokens)
+
+    def _rs_sparse_proposal(self, logits: torch.Tensor, sampling_info):
+        if sampling_info.sampling_seeds is not None:
+            raise ValueError(
+                "Sparse rejection sampling does not support deterministic seeds"
+            )
+        return rs_draft_proposal_sparse(
+            next_token_logits=logits,
+            temperatures=sampling_info.temperatures,
+            top_ks=sampling_info.top_ks,
+            top_ps=sampling_info.top_ps,
+            min_ps=sampling_info.min_ps if sampling_info.facts.need_min_p else None,
+            uniforms=torch.rand((logits.shape[0],), device=logits.device),
+            hot_token_id=self.hot_token_id,
+            k=RS_DRAFT_TOPK,
+        )
 
     def _build_verify_draft_probs(
         self,
@@ -1138,6 +1245,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             iteration_ids: The target prefill's plan; the draft writes the same
                 slots.
         """
+        require_sparse_rs_batch(batch.sampling_info)
         self.draft_runtime.note_draft_extend()
         if self.can_split_prefill_draft_extend and should_split_prefill_draft_extend(
             batch,
@@ -1336,7 +1444,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Assemble the next-iter draft spec_info from the extend output.
         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-        if use_rejection_sampling:
+        draft_support_probs = draft_support_tokens = None
+        if use_rejection_sampling and sparse_rs_batch_eligible(batch.sampling_info):
+            (
+                draft_support_probs,
+                draft_support_tokens,
+                topk_p,
+                topk_index,
+            ) = self._rs_sparse_proposal(
+                logits_output.next_token_logits, batch.sampling_info
+            )
+            probs = None
+        elif use_rejection_sampling:
             probs, topk_p, topk_index = sample_draft_proposal(
                 logits_output.next_token_logits,
                 batch.sampling_info.temperatures,
@@ -1355,6 +1474,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             topk_p=topk_p,
             topk_index=topk_index,
             draft_probs=probs if use_rejection_sampling else None,
+            draft_support_probs=draft_support_probs,
+            draft_support_tokens=draft_support_tokens,
             hidden_states=logits_output.hidden_states,
             bonus_tokens=next_token_ids,
             num_tokens_per_req=1,
@@ -1393,6 +1514,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         *,
         iteration_ids: Optional[IterationIds] = None,
     ):
+        require_sparse_rs_batch(batch.sampling_info)
         self.draft_runtime.note_draft_extend()
         # Cast to int64 before entering plan stream to avoid cross-stream
         # synchronization issues with .to() inside the plan stream context.
@@ -1554,12 +1676,29 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
             return None, ret_topk_p, ret_topk_index
 
-        ret_draft_probs, ret_topk_p, ret_topk_index = self.draft_runtime.extend_tokens(
-            runner=self.cuda_graph_runner_for_draft_extend,
-            batch=batch,
-            stock=stock_extend_tokens,
-            active=can_run_decode_cuda_graph,
-        )
+        if sparse_rs_batch_eligible(batch.sampling_info):
+            if can_run_decode_cuda_graph:
+                raise ValueError(
+                    "Sparse rejection sampling is not supported by the captured "
+                    "draft-extend path"
+                )
+            (
+                ret_support_probs,
+                ret_support_tokens,
+                ret_topk_p,
+                ret_topk_index,
+            ) = self._rs_sparse_proposal(
+                draft_logits_output.next_token_logits, batch.sampling_info
+            )
+            ret_draft_probs = None
+        else:
+            ret_support_probs = ret_support_tokens = None
+            ret_draft_probs, ret_topk_p, ret_topk_index = self.draft_runtime.extend_tokens(
+                runner=self.cuda_graph_runner_for_draft_extend,
+                batch=batch,
+                stock=stock_extend_tokens,
+                active=can_run_decode_cuda_graph,
+            )
         ret_hidden_states = draft_logits_output.hidden_states
 
         # Construct the return values
@@ -1575,6 +1714,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         if get_spec().speculative_use_rejection_sampling:
             next_draft_input.draft_probs = ret_draft_probs
+            next_draft_input.draft_support_probs = ret_support_probs
+            next_draft_input.draft_support_tokens = ret_support_tokens
         if self.seed_dsa_topk_from_draft_extend:
             next_draft_input.dsa_topk_indices = dsa_seed_topk_indices
         next_draft_input.cuda_graph_compatible = not (

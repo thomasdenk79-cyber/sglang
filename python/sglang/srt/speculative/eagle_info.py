@@ -34,6 +34,8 @@ class EagleVerifyInput(SpecInput):
     # Stacked per-step draft proposal distribution q, shape (bs, num_steps,
     # vocab); only set under rejection sampling. Consumed by the verify kernel.
     draft_probs: torch.Tensor = None
+    draft_support_probs: Optional[torch.Tensor] = None
+    draft_support_tokens: Optional[torch.Tensor] = None
     prepared_out_cache_loc: Optional[torch.Tensor] = None
     prepared_mrope_positions: Optional[torch.Tensor] = None
     # The iteration's plan when the draft planned the verify window
@@ -179,6 +181,8 @@ class EagleDraftInput(SpecInput):
     # Draft proposal q from draft-extend, only set under rejection sampling:
     # (b, vocab) single-layer; (b, num_steps, vocab) multi-layer chain.
     draft_probs: torch.Tensor = None
+    draft_support_probs: Optional[torch.Tensor] = None
+    draft_support_tokens: Optional[torch.Tensor] = None
     # shape: (b, hidden_size) - one hidden per req, consumed by `draft` forward.
     # None when the spec algorithm's draft doesn't read hidden_states
     # (e.g., STANDALONE — vanilla LLM draft).
@@ -222,6 +226,13 @@ class EagleDraftInput(SpecInput):
     ) -> None:
         if self.draft_probs is not None:
             self.draft_probs = pad_tensor_to_size(self.draft_probs, batch_size)
+        if self.draft_support_probs is not None:
+            self.draft_support_probs = pad_tensor_to_size(
+                self.draft_support_probs, batch_size
+            )
+            self.draft_support_tokens = pad_tensor_to_size(
+                self.draft_support_tokens, batch_size
+            )
 
     @classmethod
     def create_idle_input(
@@ -263,6 +274,9 @@ class EagleDraftInput(SpecInput):
         self.topk_index = self.topk_index[new_indices]
         if self.draft_probs is not None:
             self.draft_probs = self.draft_probs[new_indices]
+        if self.draft_support_probs is not None:
+            self.draft_support_probs = self.draft_support_probs[new_indices]
+            self.draft_support_tokens = self.draft_support_tokens[new_indices]
         if self.hidden_states is not None:
             self.hidden_states = self.hidden_states[new_indices]
         self.bonus_tokens = self.bonus_tokens[new_indices]
@@ -302,6 +316,8 @@ class EagleDraftInput(SpecInput):
             self.topk_p = spec_info.topk_p
             self.topk_index = spec_info.topk_index
             self.draft_probs = spec_info.draft_probs
+            self.draft_support_probs = spec_info.draft_support_probs
+            self.draft_support_tokens = spec_info.draft_support_tokens
             self.dsa_topk_indices = spec_info.dsa_topk_indices
             return
         if len(spec_info.topk_index) == 0:
@@ -326,6 +342,16 @@ class EagleDraftInput(SpecInput):
             self.dsa_topk_indices = None
         if self.draft_probs is not None and spec_info.draft_probs is not None:
             self.draft_probs = torch.cat([self.draft_probs, spec_info.draft_probs])
+        if (
+            self.draft_support_probs is not None
+            and spec_info.draft_support_probs is not None
+        ):
+            self.draft_support_probs = torch.cat(
+                [self.draft_support_probs, spec_info.draft_support_probs]
+            )
+            self.draft_support_tokens = torch.cat(
+                [self.draft_support_tokens, spec_info.draft_support_tokens]
+            )
 
 
 @dataclass

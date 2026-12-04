@@ -299,6 +299,46 @@ def sample_draft_proposal(
     return probs, topk_p, topk_index
 
 
+RS_DRAFT_TOPK = envs.SGLANG_RS_DRAFT_TOPK.get()
+SPEC_SPARSE_RS = envs.SGLANG_OPT_SPEC_SPARSE_RS.get()
+
+
+def sparse_rs_batch_eligible(sampling_info) -> bool:
+    """Fail closed unless every row has the contract implemented by sparse RS."""
+    if not SPEC_SPARSE_RS or sampling_info.top_ks is None:
+        return False
+    facts = sampling_info.facts
+    if (
+        facts.all_greedy
+        or facts.any_greedy
+        or facts.edits_logits
+        or facts.seeded
+        or facts.max_top_k is None
+        or not facts.max_top_k <= 128
+        or sampling_info.top_ks.numel() == 0
+    ):
+        return False
+    # Graph replay is disabled for sparse RS, so this eager-only device-to-host
+    # assertion is acceptable and closes the gap if a caller supplies inconsistent
+    # aggregate SamplingFacts alongside mixed per-row top-k values.
+    return bool(((sampling_info.top_ks > 1) & (sampling_info.top_ks <= 128)).all())
+
+
+def require_sparse_rs_batch(sampling_info) -> bool:
+    """Return sparse-RS eligibility while allowing safe dense greedy fallback."""
+    if not SPEC_SPARSE_RS:
+        return False
+    if sparse_rs_batch_eligible(sampling_info):
+        return True
+    facts = sampling_info.facts
+    if facts.all_greedy:
+        return False
+    raise RuntimeError(
+        "SGLANG_OPT_SPEC_SPARSE_RS only supports all-non-greedy batches "
+        "with finite positive top_k in [2, 128] and no seeded/logit edits"
+    )
+
+
 def scatter_draft_probs_to_target_vocab(
     draft_probs: torch.Tensor,
     hot_token_id: torch.Tensor,
