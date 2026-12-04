@@ -221,6 +221,46 @@ def test_nvfp4_slice_dispatch(monkeypatch):
         assert calls == expected
 
 
+@pytest.mark.parametrize("M", [35, 128])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+def test_nvfp4_split_arbitrary_m_slices(monkeypatch, M, out_dtype):
+    vv = SimpleNamespace(NVFP4_GEMV_MAX_M=16)
+    vv._m_limit = lambda: 16
+    calls = []
+
+    def record(x, wq, bs, gs, **kwargs):
+        calls.append((x, wq, bs, gs, kwargs))
+
+    vv.w4a16_nvfp4_gemv = record
+    # Deliberately omit dequantize_nvfp4: the split method must depend only on GEMV.
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.quantization.w4a16_nvfp4_gemv", vv)
+    split_ok = method(QUANT / "nvfp4_dense.py", "NVFP4DenseLinearMethod", "_split_ok")
+    apply = method(QUANT / "nvfp4_dense.py", "NVFP4DenseLinearMethod", "apply_into_split")
+
+    class View(CudaView):
+        def __getitem__(self, s):
+            return View(self.tensor[s])
+
+    class Method:
+        _split_ok = staticmethod(split_ok)
+
+    layer = SimpleNamespace(nvfp4_wq=torch.empty(19, 256),
+                            nvfp4_bs=torch.empty(19, 32), nvfp4_gscale=torch.ones(1))
+    x = View(torch.empty(M, 512, dtype=torch.bfloat16))
+    out = View(torch.empty(M, 7, dtype=out_dtype))
+    out2 = View(torch.empty(M, 12, dtype=out_dtype))
+
+    assert apply(Method(), layer, x, out, out2, 7)
+    assert [call[0].shape[0] for call in calls] == [16] * (M // 16) + ([M % 16] if M % 16 else [])
+    for index, (chunk_x, wq, bs, gs, kwargs) in enumerate(calls):
+        lo = index * 16
+        assert chunk_x.data_ptr() == x[lo:lo + 16].data_ptr()
+        assert wq is layer.nvfp4_wq and bs is layer.nvfp4_bs and gs is layer.nvfp4_gscale
+        assert kwargs["split_n"] == 7
+        assert kwargs["out"].data_ptr() == out[lo:lo + 16].data_ptr()
+        assert kwargs["out2"].data_ptr() == out2[lo:lo + 16].data_ptr()
+
+
 @pytest.mark.parametrize("kind", ["fp8", "nvfp4"])
 def test_invalid_limit_fails_at_kernel_import(monkeypatch, kind):
     monkeypatch.setenv("SGLANG_FP8_W8A16_GEMV_MAX_M", "16")
