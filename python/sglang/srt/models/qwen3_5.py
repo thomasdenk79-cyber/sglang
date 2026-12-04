@@ -1329,8 +1329,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             shape_reason = "dtype"
         elif hidden_states.shape[0] == 0:
             shape_reason = "empty_rows"
-        elif hidden_states.shape[0] > 16:
-            shape_reason = "rows_gt_16"
         if shape_reason is not None:
             if _GDN_PROJ_DIRECT_LAYOUT_CHECK and not capturing:
                 _GDN_DIRECT_LAYOUT_STATS["shape_reject"] += 1

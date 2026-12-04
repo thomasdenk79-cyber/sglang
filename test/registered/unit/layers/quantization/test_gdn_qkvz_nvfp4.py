@@ -140,6 +140,7 @@ class TestGdnQkvzNvfp4(unittest.TestCase):
                 {
                     "sglang.srt.layers.quantization.w4a16_nvfp4_gemv": SimpleNamespace(
                         NVFP4_GEMV_MAX_M=16,
+                        FP4_SCALE_BLOCK=16,
                         quantize_nvfp4=Mock(),
                         w4a16_nvfp4_gemv=gemv,
                     )
@@ -151,6 +152,11 @@ class TestGdnQkvzNvfp4(unittest.TestCase):
         self.assertIs(pack.call_args.args[1], dequantize_projection)
         self.assertIsNotNone(owner._nvfp4_split)
         self.assertTrue(owner._nvfp4_prepared)
+        self.assertIs(owner.in_proj_qkvz.weight, packed[0][0])
+        self.assertFalse(hasattr(owner.in_proj_qkvz, "weight_scale_inv"))
+        self.assertIs(owner.in_proj_qkvz.nvfp4_wq, packed[0][0])
+        self.assertTrue(owner._direct_layout_ok_cached)
+        self.assertIsNotNone(owner._direct_layout_split)
 
 
 if __name__ == "__main__":

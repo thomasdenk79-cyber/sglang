@@ -103,14 +103,6 @@ def pack_layers(owners, dequantize, quantize, *, shape=SHAPE, count=LAYERS, devi
     return pending
 
 
-def dispatch(packed, mode, bias, x, out, out2, split_n, kernel, max_m=16):
-    if (packed is None or bias is not None or not 0 < len(x) <= min(16, max_m) or mode is None
-            or not (mode.is_decode() or mode.is_target_verify())):
-        return False
-    kernel(x, *packed, out=out, out2=out2, split_n=split_n)
-    return True
-
-
 def forward_mode(batch):
     from sglang.srt.model_executor.forward_context import get_forward_context, has_forward_context
 
@@ -163,9 +155,12 @@ class RouteCounts:
             self.report(key)
 
 
-def split(packed, kernel, max_m, counts, batch, proj, x, out, out2, split_n):
-    written = dispatch(packed, forward_mode(batch), getattr(proj, "bias", None),
-                       x, out, out2, split_n, kernel, max_m)
+def split(method, counts, batch, proj, x, out, out2, split_n):
+    if forward_mode(batch) is None:
+        return False
+    written = method.apply_into_split(
+        proj, x, out, out2, split_n, getattr(proj, "bias", None)
+    )
     if written and counts is not None:
         counts.hits += 1
     return written
@@ -196,18 +191,45 @@ def prepare(runner, enabled, check):
     if not enabled:
         return
 
-    from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import (
-        NVFP4_GEMV_MAX_M, quantize_nvfp4, w4a16_nvfp4_gemv,
-    )
+    from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import quantize_nvfp4
 
     try:
         packed = pack_layers(owners, dequantize_projection, quantize_nvfp4)
     except (ValueError, torch.OutOfMemoryError) as exc:
         LOG.warning("GDN qkvz stays FP8: %s", exc)
     else:
+        from sglang.srt.layers.quantization.nvfp4_dense import NVFP4DenseLinearMethod
+
+        prepared = []
         for owner, tensors in zip(owners, packed):
             if check:
                 emit("pack", layer=owner.layer_id, **checksum(tensors))
-            owner._nvfp4_split = partial(split, tensors, w4a16_nvfp4_gemv, NVFP4_GEMV_MAX_M, counts)
+            method = NVFP4DenseLinearMethod(f"GDN layer {owner.layer_id}")
+            prepared.append(
+                (
+                    owner,
+                    tensors,
+                    method,
+                    partial(split, method, counts),
+                    method.apply_into_split,
+                )
+            )
+        # Packing and all Python-side preparation completed for every layer before
+        # the first MXFP8 parameter is released. A packing failure therefore keeps
+        # the complete original fallback available.
+        for owner, tensors, method, nvfp4_split, direct_split in prepared:
+            proj = owner.in_proj_qkvz
+            NVFP4DenseLinearMethod.attach(proj, *tensors)
+            proj.quant_method = method
+            owner._nvfp4_split = nvfp4_split
+            owner._direct_layout_split = direct_split
+            del proj.weight
+            del proj.weight_scale_inv
+            # Keep the packed codes at the conventional .weight attribute, as a
+            # plain tensor rather than a Parameter, for diagnostics/debug tooling.
+            proj.weight = tensors[0]
+            # Static metadata is shape-only and is cached before the large
+            # parameters are released.
+            owner._direct_layout_ok_cached = True
     finally:
         torch.cuda.empty_cache()

@@ -75,7 +75,6 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
             (torch.empty(3, dtype=torch.bfloat16), "shape_rank"),
             (torch.empty(1, 4), "shape_dtype"),
             (torch.empty(0, 4, dtype=torch.bfloat16), "shape_empty_rows"),
-            (torch.empty(17, 4, dtype=torch.bfloat16), "shape_rows_gt_16"),
         )
         for hidden, reason in cases:
             with self.subTest(reason=reason):
@@ -83,6 +82,15 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
                 self.assertIsNone(self._call(module, hidden))
                 self.assertIn(reason, self.stats["fallback"])
         self.assertEqual(self.stats["shape_reject"], len(cases))
+
+    def test_wide_rows_reach_nvfp4_direct_writer(self):
+        module, split, nvfp4_split = self._module(nvfp4=True)
+        with patch("sglang.srt.layers.quantization.w8a16_gemv.bf16_gemv"):
+            result = self._call(module, torch.empty(35, 4, dtype=torch.bfloat16))
+        self.assertIsNotNone(result)
+        nvfp4_split.assert_called_once()
+        split.assert_not_called()
+        self.assertEqual(self.stats["shape_reject"], 0)
 
     def test_static_reject_is_counted(self):
         module, _, _ = self._module(static=False)

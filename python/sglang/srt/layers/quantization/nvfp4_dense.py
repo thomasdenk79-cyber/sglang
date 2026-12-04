@@ -202,6 +202,9 @@ class NVFP4DenseLinearMethod:
 
     @staticmethod
     def attach(layer, wq, bs, gscale) -> None:
+        # Do not register these as persistent buffers: these are runtime-derived
+        # representations, not checkpoint state. Plain attributes also let the
+        # caller replace the original parameter storage atomically.
         layer.nvfp4_wq = wq
         layer.nvfp4_bs = bs
         layer.nvfp4_gscale = gscale
@@ -230,6 +233,30 @@ class NVFP4DenseLinearMethod:
             y = y + bias
         return y
 
+    @staticmethod
+    def _split_ok(layer, x, out, out2, split_n) -> bool:
+        from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import _m_limit
+
+        wq = getattr(layer, "nvfp4_wq", None)
+        M, N = x.shape[0], 0 if wq is None else wq.shape[0]
+        return (
+            wq is not None
+            and x.dim() == 2
+            and x.dtype == torch.bfloat16
+            and x.is_cuda
+            and x.stride(1) == 1
+            and _m_limit() > 0
+            and 0 < split_n < N
+            and tuple(out.shape) == (M, split_n)
+            and tuple(out2.shape) == (M, N - split_n)
+            and out.dtype in (torch.bfloat16, torch.float32)
+            and out2.dtype == out.dtype
+            and out.device == x.device
+            and out2.device == x.device
+            and out.stride(1) == 1
+            and out2.stride(1) == 1
+        )
+
     def apply_into(
         self, layer, x: torch.Tensor, out: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
@@ -249,6 +276,45 @@ class NVFP4DenseLinearMethod:
         return w4a16_nvfp4_gemv(
             x, layer.nvfp4_wq, layer.nvfp4_bs, layer.nvfp4_gscale, out=out
         )
+
+    def apply_into_split(self, layer, x, out, out2, split_n, bias=None) -> bool:
+        """Write arbitrary-M NVFP4 projections into contiguous qkv and z buffers."""
+        from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import (
+            _m_limit,
+            dequantize_nvfp4,
+            w4a16_nvfp4_gemv,
+        )
+
+        if bias is not None or not self._split_ok(layer, x, out, out2, split_n):
+            return False
+        wq, bs, gs = layer.nvfp4_wq, layer.nvfp4_bs, layer.nvfp4_gscale
+        if x.shape[0] <= _CHUNK_M_MAX:
+            chunk_m = _m_limit()
+            for m0 in range(0, x.shape[0], chunk_m):
+                m1 = min(x.shape[0], m0 + chunk_m)
+                w4a16_nvfp4_gemv(
+                    x[m0:m1], wq, bs, gs,
+                    out=out[m0:m1], out2=out2[m0:m1], split_n=split_n,
+                )
+            return True
+
+        # Wide prefill/extend uses one bounded BF16 weight chunk at a time and writes
+        # directly into the caller's qkv/z destinations. Avoid both the full [N,K]
+        # expansion and re-reading the packed weight once per <=16-token slice.
+        for r0 in range(0, wq.shape[0], _FALLBACK_ROW_CHUNK):
+            r1 = min(wq.shape[0], r0 + _FALLBACK_ROW_CHUNK)
+            w = dequantize_nvfp4(wq[r0:r1], bs[r0:r1], gs).to(torch.bfloat16)
+            lo, hi = max(r0, 0), min(r1, split_n)
+            if lo < hi:
+                torch.mm(x, w[lo - r0:hi - r0].t(), out=out[:, lo:hi])
+            lo, hi = max(r0, split_n), r1
+            if lo < hi:
+                torch.mm(
+                    x, w[lo - r0:hi - r0].t(),
+                    out=out2[:, lo - split_n:hi - split_n],
+                )
+            del w
+        return True
 
     def _wide_m(self, layer, x: torch.Tensor) -> torch.Tensor:
         """The M > NVFP4_GEMV_MAX_M path the decode GEMV cannot serve.
