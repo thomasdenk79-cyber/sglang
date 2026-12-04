@@ -2680,6 +2680,7 @@ class Qwen4ExpLayerExtensionMixin:
                 ffn_combine=self._ffn_combine,
                 # The PLE embedding is computed for every row.
                 attn_reads_every_row=_has_ple(layer_id, config),
+                attn_fused=self._attn_combine_then_mix,
             ).residual_ops(),
             linear_attention=linear_attention,
         )
@@ -2716,6 +2717,22 @@ class Qwen4ExpLayerExtensionMixin:
     def _attn_mix(self, residual: torch.Tensor):
         """The attention stage's read. A PLE layer's embedding is this layer's
         own contribution to the streams and joins them before the read."""
+        if isinstance(residual, _PendingHCCombine):
+            pending = residual
+            if self.ple is None:
+                return pending.hc.combine_then_mix(
+                    pending.block_output,
+                    pending.residuals,
+                    self.attn_hyper_connection,
+                    shared_output=pending.shared_output,
+                    shared_gate=pending.shared_gate,
+                    fused_attr="_layer_apply_fused",
+                    gate_stream=self._attn_gate_stream_now,
+                )
+            # A PLE query reads the combined streams, so materialize before the
+            # embedding. The producer's defer guard excludes PLE, with this as a
+            # safety fallback for handoff/layout variations.
+            residual = pending.materialize()
         if self.ple is not None:
             residual = self._add_ple_embedding(residual)
         prepared_norm = (
@@ -2745,22 +2762,52 @@ class Qwen4ExpLayerExtensionMixin:
         prepared_norm = self._hc_norms.ffn_input if self._hc_norms is not None else None
         return self.mlp_hyper_connection.mix(residual, prepared_norm=prepared_norm)
 
+    def _attn_combine_then_mix(self, hidden_states, residuals):
+        """Fuse the attention apply and FFN mix when the live flags permit it."""
+        if self._hc_norms is not None or getattr(
+            self.mlp, "_pending_shared_join", None
+        ) is not None:
+            # Prepared next-norm state and the shared-expert join retain their
+            # established combine paths at this seam.
+            return None
+        if not (
+            get_parallel().attn_tp_size == 1
+            and (
+                _HC_FUSED
+                or getattr(self.attn_hyper_connection, "_apply_mix_fused", False)
+            )
+        ):
+            return None
+        return self.attn_hyper_connection.combine_then_mix(
+            hidden_states, residuals, self.mlp_hyper_connection
+        )
+
     def _ffn_combine(self, hidden_states, residuals):
         # SGLANG_SHARED_GATE_EARLY: the MoE left `routed` in hidden_states and
         # deferred `gate * shared` to this combine's apply stage.
         pending = getattr(self.mlp, "_pending_shared_join", None)
+        shared_output, shared_gate = pending if pending is not None else (None, None)
         if pending is not None:
             self.mlp._pending_shared_join = None
-            shared_output, shared_gate = pending
-            return self.mlp_hyper_connection.combine(
-                hidden_states, residuals, shared_output, shared_gate
+        hc = self.mlp_hyper_connection
+        if (
+            pending is None
+            and self._hc_defer_to_next_layer
+            and getattr(hc, "_layer_apply_fused", False)
+            and get_parallel().attn_tp_size == 1
+            and len(residuals) > 2
+            and residuals[2] is not None
+            and 0 < hidden_states.shape[0] <= 16
+        ):
+            return _PendingHCCombine(
+                hc, hidden_states, residuals, shared_output, shared_gate
             )
+        if shared_output is not None:
+            return hc.combine(hidden_states, residuals, shared_output, shared_gate)
         if self._hc_norms is None:
-            return self.mlp_hyper_connection.combine(hidden_states, residuals)
-        hidden_states, self._hc_norms.output = (
-            self.mlp_hyper_connection.combine_and_normalize(
-                hidden_states, residuals, self._hc_norms.next_norm
-            )
+            return hc.combine(hidden_states, residuals)
+        hidden_states, self._hc_norms.output = hc.combine_and_normalize(
+            hidden_states, residuals, self._hc_norms.next_norm
         )
         return hidden_states
 

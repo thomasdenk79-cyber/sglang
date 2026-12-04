@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_declared_decoder_boundary as fixture
 import torch
@@ -9,7 +9,11 @@ from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual.gated import GatedResidualState
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.models.qwen4_exp import _build_qwen4_exp_stages
+from sglang.srt.models.qwen4_exp import (
+    Qwen4ExpLayerExtensionMixin,
+    _build_qwen4_exp_stages,
+    _PendingHCCombine,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -253,6 +257,199 @@ class TestGatedResidualOps(CustomTestCase):
         )
         written = ops.ffn_update.update(torch.full((2, HIDDEN), 7.0), residual)
         self.assertEqual(written.shape, (2, WIDE))
+
+    def test_attention_combine_then_mix_dispatches_and_carries_next_coefficients(self):
+        fused_residual = torch.full((2, WIDE), 3.0)
+        fused_normed = torch.full((2, WIDE), 4.0)
+        fused_partials = torch.full((2, HC_COUNT), 5.0)
+        fused = Mock(
+            return_value=(self.output, (fused_residual, fused_normed, fused_partials))
+        )
+        state = GatedResidualState(
+            _expand, _mix(1), _mix(2), Mock(), Mock(), attn_fused=fused
+        )
+        ops = state.residual_ops()
+
+        got_input, got_residual = ops.ffn_readout.update_and_read(
+            ops.attn_update, self.output, torch.full((2, WIDE), 1.0), None
+        )
+
+        fused.assert_called_once()
+        state.attn_combine.assert_not_called()
+        torch.testing.assert_close(got_input, self.output)
+        torch.testing.assert_close(got_residual, fused_residual)
+        torch.testing.assert_close(state.normed, fused_normed)
+        torch.testing.assert_close(state.gate_partials, fused_partials)
+
+    def test_attention_fusion_fallback_still_combines_and_mixes(self):
+        state = GatedResidualState(
+            _expand,
+            _mix(1),
+            _mix(2),
+            _combine,
+            _combine,
+            attn_fused=Mock(return_value=None),
+        )
+        ops = state.residual_ops()
+        residual = _expand(self.hidden)
+        state.normed = _normalize(residual, 1)
+        state.gate_partials = None
+
+        carried = (residual, state.normed, state.gate_partials)
+        expected_residual = _combine(self.output, carried)
+        expected_input, _ = _mix(2)(expected_residual)
+
+        got_input, got_residual = ops.ffn_readout.update_and_read(
+            ops.attn_update, self.output, residual, None
+        )
+
+        state.attn_fused.assert_called_once_with(self.output, residual)
+        torch.testing.assert_close(got_residual, expected_residual)
+        torch.testing.assert_close(got_input, expected_input)
+
+    def test_layer_combine_defer_guards_and_next_layer_consume(self):
+        block_output = torch.full((2, HIDDEN), 6.0)
+        residual = torch.full((2, WIDE), 2.0)
+        residuals = (residual, residual, torch.full((2, HC_COUNT), 1.0))
+        hc = SimpleNamespace(
+            _layer_apply_fused=True, combine=Mock(return_value=residual)
+        )
+        next_hc = SimpleNamespace()
+        hc.combine_then_mix = Mock(return_value=(self.output, residuals))
+        layer = SimpleNamespace(
+            _hc_defer_to_next_layer=True,
+            mlp_hyper_connection=hc,
+            mlp=SimpleNamespace(_pending_shared_join=None),
+            _hc_norms=None,
+        )
+
+        with patch("sglang.srt.models.qwen4_exp.get_parallel") as parallel:
+            parallel.return_value.attn_tp_size = 1
+            pending = Qwen4ExpLayerExtensionMixin._ffn_combine(
+                layer, block_output, residuals
+            )
+        self.assertIsInstance(pending, _PendingHCCombine)
+        hc.combine.assert_not_called()
+
+        consumer = SimpleNamespace(
+            ple=None,
+            attn_hyper_connection=next_hc,
+            _hc_norms=None,
+            _attn_gate_stream_now="stream",
+            _add_ple_embedding=Mock(),
+        )
+        result = Qwen4ExpLayerExtensionMixin._attn_mix(consumer, pending)
+        hc.combine_then_mix.assert_called_once_with(
+            block_output,
+            residuals,
+            next_hc,
+            shared_output=None,
+            shared_gate=None,
+            fused_attr="_layer_apply_fused",
+            gate_stream="stream",
+        )
+        self.assertIs(result, hc.combine_then_mix.return_value)
+
+    def test_layer_combine_guards_fall_back_without_missing_combine(self):
+        cases = (
+            (False, True, 1, 2),
+            (True, False, 1, 2),
+            (True, True, 2, 2),
+            (True, True, 1, 0),
+            (True, True, 1, 17),
+        )
+        for defer, fused, tp, rows in cases:
+            with self.subTest(defer=defer, fused=fused, tp=tp, rows=rows):
+                output = torch.full((rows, HIDDEN), 6.0)
+                local_residuals = (
+                    torch.full((rows, WIDE), 2.0),
+                    torch.full((rows, WIDE), 2.0),
+                    torch.full((rows, HC_COUNT), 1.0),
+                )
+                hc = SimpleNamespace(
+                    _layer_apply_fused=fused,
+                    combine=Mock(return_value=output),
+                    combine_and_normalize=Mock(),
+                )
+                layer = SimpleNamespace(
+                    _hc_defer_to_next_layer=defer,
+                    mlp_hyper_connection=hc,
+                    mlp=SimpleNamespace(_pending_shared_join=None),
+                    _hc_norms=None,
+                )
+                with patch("sglang.srt.models.qwen4_exp.get_parallel") as parallel:
+                    parallel.return_value.attn_tp_size = tp
+                    result = Qwen4ExpLayerExtensionMixin._ffn_combine(
+                        layer, output, local_residuals
+                    )
+                self.assertIs(result, output)
+                hc.combine.assert_called_once()
+
+    def test_layer_combine_missing_gate_partials_and_shared_join_fall_back(self):
+        output = torch.full((2, HIDDEN), 6.0)
+        residual = torch.full((2, WIDE), 2.0)
+        shared_output = torch.full_like(output, 3.0)
+        shared_gate = torch.ones((2, 1), dtype=torch.float32)
+        for residuals, pending_join in (
+            ((residual, residual, None), None),
+            (
+                (residual, residual, torch.ones((2, HC_COUNT))),
+                (shared_output, shared_gate),
+            ),
+        ):
+            with self.subTest(shared=pending_join is not None):
+                expected = residual + 1
+                hc = SimpleNamespace(
+                    _layer_apply_fused=True,
+                    combine=Mock(return_value=expected),
+                )
+                mlp = SimpleNamespace(_pending_shared_join=pending_join)
+                layer = SimpleNamespace(
+                    _hc_defer_to_next_layer=True,
+                    mlp_hyper_connection=hc,
+                    mlp=mlp,
+                    _hc_norms=None,
+                )
+                with patch("sglang.srt.models.qwen4_exp.get_parallel") as parallel:
+                    parallel.return_value.attn_tp_size = 1
+                    result = Qwen4ExpLayerExtensionMixin._ffn_combine(
+                        layer, output, residuals
+                    )
+                self.assertIs(result, expected)
+                expected_args = (output, residuals)
+                if pending_join is not None:
+                    expected_args += pending_join
+                hc.combine.assert_called_once_with(*expected_args)
+                if pending_join is not None:
+                    self.assertIsNone(mlp._pending_shared_join)
+
+    def test_ple_pending_combine_materializes_before_mix(self):
+        materialized = torch.full((2, WIDE), 7.0)
+        hc = SimpleNamespace(combine=Mock(return_value=materialized))
+        pending = _PendingHCCombine(
+            hc,
+            self.output,
+            (self.output, self.output, self.output),
+            None,
+            None,
+        )
+        attn_hc = SimpleNamespace(
+            mix=Mock(return_value=(self.output, (materialized, materialized, None)))
+        )
+        consumer = SimpleNamespace(
+            ple=object(),
+            attn_hyper_connection=attn_hc,
+            _add_ple_embedding=Mock(return_value=materialized + 1),
+            _hc_norms=None,
+            _attn_gate_stream_now=None,
+        )
+
+        result = Qwen4ExpLayerExtensionMixin._attn_mix(consumer, pending)
+
+        hc.combine.assert_called_once()
+        consumer._add_ple_embedding.assert_called_once_with(materialized)
+        attn_hc.mix.assert_called_once()
+        self.assertIs(result, attn_hc.mix.return_value)
 
     def test_attn_tp_slice_moves_the_carried_value_with_the_streams(self):
         state = _state()

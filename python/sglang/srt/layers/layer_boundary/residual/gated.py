@@ -55,6 +55,7 @@ class GatedResidualState:
     attn_combine: Callable
     ffn_combine: Callable
     attn_reads_every_row: bool = False
+    attn_fused: Optional[Callable] = None
     # Produced by a stage's read and consumed by that same stage's write-back.
     normed: Optional[torch.Tensor] = None
     gate_partials: Optional[torch.Tensor] = None
@@ -73,8 +74,19 @@ class GatedResidualState:
         return self._read(self.attn_mix, residual, out_norm)
 
     def update_and_read_ffn_input(self, hidden_states, residual, out_norm=None):
+        fused = self.attn_combine_then_mix(hidden_states, residual, out_norm)
+        if fused is not None:
+            mixed, residuals = fused
+            residual, self.normed, self.gate_partials = residuals
+            return mixed, residual
         residual = self.apply_attn_combine(hidden_states, residual)
         return self._read(self.ffn_mix, residual, out_norm)
+
+    def attn_combine_then_mix(self, hidden_states, residual, out_norm):
+        if out_norm is not None:
+            return None
+        callback = getattr(self, "attn_fused", None)
+        return callback(hidden_states, residual) if callback is not None else None
 
     def apply_attn_combine(self, hidden_states, residual):
         return self.attn_combine(
@@ -125,6 +137,7 @@ class GatedResidualState:
             attn_combine=None,
             ffn_combine=None,
             attn_reads_every_row=attn_reads_every_row,
+            attn_fused=None,
         )
         return residual_facts(state.residual_ops())
 
