@@ -16,11 +16,12 @@
 # ==============================================================================
 """Inference-only Qwen3.5 model and Qwen3.5 MoE model compatible with HuggingFace weights."""
 
+import atexit
 import logging
+import os as _os
 from typing import Iterable, Optional, Set, Tuple, Union
 
 import torch
-import os as _os
 
 _GDN_BA_TRITON_GEMV = _os.environ.get("SGLANG_GDN_BA_TRITON_GEMV", "0") == "1"
 # R5: the GDN projections write mixed_qkv/z and b/a in the consumer layout, so
@@ -29,6 +30,12 @@ _GDN_BA_TRITON_GEMV = _os.environ.get("SGLANG_GDN_BA_TRITON_GEMV", "0") == "1"
 # per-layer stash copies disappear. Both are output-destination changes only --
 # same GEMV, same accumulation order, same scales, same bf16 rounding.
 _GDN_PROJ_DIRECT_LAYOUT = _os.environ.get("SGLANG_GDN_PROJ_DIRECT_LAYOUT", "0") == "1"
+_GDN_PROJ_DIRECT_LAYOUT_CHECK = (
+    _os.environ.get("SGLANG_GDN_PROJ_DIRECT_LAYOUT_CHECK", "0") == "1"
+)
+_GDN_PROJ_DIRECT_LAYOUT_TRACE_ONCE = (
+    _os.environ.get("SGLANG_GDN_PROJ_DIRECT_LAYOUT_TRACE_ONCE", "0") == "1"
+)
 _GDN_AB_STASH_DIRECT = _os.environ.get("SGLANG_GDN_AB_STASH_DIRECT", "0") == "1"
 # H1-B: the GDN gated RMSNorm over the attention output is 192 one-warp CTAs
 # (~1.9 us) whose only consumer is the out_proj GEMV, which re-reads the same
@@ -174,6 +181,98 @@ from sglang.srt.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Eager-only direct-layout accounting. CUDA graph replay does not execute Python,
+# so graph capture uses the bounded, one-shot trace below instead of pretending
+# these integers are replay counters. The all-disabled hot path is one branch
+# test; no tensors, synchronization, or allocations are introduced.
+_GDN_DIRECT_LAYOUT_STATS = {
+    "static_ok": 0,
+    "static_reject": 0,
+    "shape_ok": 0,
+    "shape_reject": 0,
+    "nvfp4_hits": 0,
+    "fp8_hits": 0,
+    "write_reject": 0,
+    "fallback": {},
+    "forward_modes": {},
+    "rows": {},
+    "eager": 0,
+    "capture": 0,
+    "capture_traces": 0,
+}
+_GDN_DIRECT_LAYOUT_TRACE_KEYS: set[tuple[str, str, str]] = set()
+_GDN_DIRECT_LAYOUT_STATS_INTERVAL = 1024
+_GDN_DIRECT_LAYOUT_STATS_NEXT = _GDN_DIRECT_LAYOUT_STATS_INTERVAL
+
+
+def _gdn_forward_mode_name(forward_batch) -> str:
+    mode = getattr(forward_batch, "forward_mode", None)
+    name = getattr(mode, "name", None)
+    return str(name).lower() if name is not None else str(mode).lower()
+
+
+def log_gdn_proj_direct_layout_stats(reason: str = "interval") -> dict:
+    """Log and return a shallow snapshot of eager direct-layout counters."""
+    if not _GDN_PROJ_DIRECT_LAYOUT_CHECK:
+        return {}
+    snapshot = {
+        key: dict(value) if isinstance(value, dict) else value
+        for key, value in _GDN_DIRECT_LAYOUT_STATS.items()
+    }
+    logger.info(
+        "GDN projection direct-layout stats reason=%s enabled=%s scope=eager_python_only "
+        "stats=%s",
+        reason,
+        _GDN_PROJ_DIRECT_LAYOUT,
+        snapshot,
+    )
+    return snapshot
+
+
+def _gdn_direct_layout_record_start(mode: str, rows: int, *, capturing: bool) -> None:
+    global _GDN_DIRECT_LAYOUT_STATS_NEXT
+    stats = _GDN_DIRECT_LAYOUT_STATS
+    stats["capture" if capturing else "eager"] += 1
+    if not capturing:
+        stats["forward_modes"][mode] = stats["forward_modes"].get(mode, 0) + 1
+        stats["rows"][rows] = stats["rows"].get(rows, 0) + 1
+        if stats["eager"] >= _GDN_DIRECT_LAYOUT_STATS_NEXT:
+            _GDN_DIRECT_LAYOUT_STATS_NEXT += _GDN_DIRECT_LAYOUT_STATS_INTERVAL
+            log_gdn_proj_direct_layout_stats()
+
+
+def _gdn_direct_layout_record_fallback(reason: str) -> None:
+    fallbacks = _GDN_DIRECT_LAYOUT_STATS["fallback"]
+    fallbacks[reason] = fallbacks.get(reason, 0) + 1
+
+
+def _gdn_direct_layout_trace(mode: str, backend: str, result: str) -> None:
+    if not _GDN_PROJ_DIRECT_LAYOUT_TRACE_ONCE:
+        return
+    key = (mode, backend, result)
+    if key in _GDN_DIRECT_LAYOUT_TRACE_KEYS:
+        return
+    _GDN_DIRECT_LAYOUT_TRACE_KEYS.add(key)
+    logger.info(
+        "GDN projection direct-layout trace mode=%s backend=%s result=%s "
+        "scope=python_branch_capture_or_eager_not_replay_count",
+        mode,
+        backend,
+        result,
+    )
+    _GDN_DIRECT_LAYOUT_STATS["capture_traces"] += 1
+
+
+if _GDN_PROJ_DIRECT_LAYOUT_CHECK:
+    logger.info(
+        "GDN projection direct-layout check enabled=%s trace_once=%s "
+        "scope=eager_python_only_graph_capture_trace",
+        _GDN_PROJ_DIRECT_LAYOUT,
+        _GDN_PROJ_DIRECT_LAYOUT_TRACE_ONCE,
+    )
+    atexit.register(log_gdn_proj_direct_layout_stats, "final")
+
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 _is_cpu = is_cpu()
@@ -1065,6 +1164,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             == 2 * self.key_dim + 2 * self.value_dim
         )
         self._direct_layout_ok_cached = ok
+        # The quant method and weights are finalized before forward starts. Cache
+        # the bound method as part of this static gate to avoid a per-forward
+        # quant_method attribute walk on the decode hot path.
+        self._direct_layout_split = (
+            getattr(self.in_proj_qkvz.quant_method, "apply_into_split", None)
+            if ok
+            else None
+        )
+        if _GDN_PROJ_DIRECT_LAYOUT_CHECK:
+            _GDN_DIRECT_LAYOUT_STATS["static_ok" if ok else "static_reject"] += 1
         return ok
 
     def _gdn_ab_stash_out(self, forward_batch: ForwardBatch, num_tokens: int):
@@ -1120,16 +1229,38 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def _forward_input_proj_direct(self, hidden_states: torch.Tensor, ab_out, forward_batch=None):
         """Project straight into (mixed_qkv, z, b, a); None if not applicable."""
-        if not self._direct_layout_ok():
-            return None
-        if (
-            hidden_states.dim() != 2
-            or hidden_states.dtype != torch.bfloat16
-            or hidden_states.shape[0] > 16
-            or hidden_states.shape[0] == 0
-        ):
-            return None
         num_tokens = hidden_states.shape[0]
+        if _GDN_PROJ_DIRECT_LAYOUT_CHECK or _GDN_PROJ_DIRECT_LAYOUT_TRACE_ONCE:
+            mode = _gdn_forward_mode_name(forward_batch)
+            capturing = torch.cuda.is_current_stream_capturing() if _is_cuda else False
+            if _GDN_PROJ_DIRECT_LAYOUT_CHECK:
+                _gdn_direct_layout_record_start(mode, num_tokens, capturing=capturing)
+        else:
+            mode, capturing = "disabled", False
+        if not self._direct_layout_ok():
+            if _GDN_PROJ_DIRECT_LAYOUT_CHECK:
+                _gdn_direct_layout_record_fallback("static_guard")
+            if _GDN_PROJ_DIRECT_LAYOUT_TRACE_ONCE:
+                _gdn_direct_layout_trace(mode, "static", "fallback")
+            return None
+        shape_reason = None
+        if hidden_states.dim() != 2:
+            shape_reason = "rank"
+        elif hidden_states.dtype != torch.bfloat16:
+            shape_reason = "dtype"
+        elif hidden_states.shape[0] == 0:
+            shape_reason = "empty_rows"
+        elif hidden_states.shape[0] > 16:
+            shape_reason = "rows_gt_16"
+        if shape_reason is not None:
+            if _GDN_PROJ_DIRECT_LAYOUT_CHECK and not capturing:
+                _GDN_DIRECT_LAYOUT_STATS["shape_reject"] += 1
+                _gdn_direct_layout_record_fallback(f"shape_{shape_reason}")
+            if _GDN_PROJ_DIRECT_LAYOUT_TRACE_ONCE:
+                _gdn_direct_layout_trace(mode, "shape", f"fallback:{shape_reason}")
+            return None
+        if _GDN_PROJ_DIRECT_LAYOUT_CHECK and not capturing:
+            _GDN_DIRECT_LAYOUT_STATS["shape_ok"] += 1
         qkv_dim = 2 * self.key_dim + self.value_dim
         dev, dt = hidden_states.device, hidden_states.dtype
         mixed_qkv = torch.empty((num_tokens, qkv_dim), dtype=dt, device=dev)
@@ -1157,17 +1288,35 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         def _run_qkvz() -> bool:
             z_flat = z.view(num_tokens, -1)
-            if self._nvfp4_split is not None and self._nvfp4_split(
+            nvfp4_split = self._nvfp4_split
+            if nvfp4_split is not None and nvfp4_split(
                 forward_batch, self.in_proj_qkvz, hidden_states, mixed_qkv, z_flat, qkv_dim
             ):
+                if _GDN_PROJ_DIRECT_LAYOUT_CHECK and not capturing:
+                    _GDN_DIRECT_LAYOUT_STATS["nvfp4_hits"] += 1
+                if _GDN_PROJ_DIRECT_LAYOUT_TRACE_ONCE:
+                    _gdn_direct_layout_trace(mode, "nvfp4", "direct")
                 return True
-            return self.in_proj_qkvz.quant_method.apply_into_split(
+            split = self._direct_layout_split
+            written = split(
                 self.in_proj_qkvz,
                 hidden_states,
                 mixed_qkv,
                 z_flat,
                 qkv_dim,
             )
+            if written:
+                if _GDN_PROJ_DIRECT_LAYOUT_CHECK and not capturing:
+                    _GDN_DIRECT_LAYOUT_STATS["fp8_hits"] += 1
+                if _GDN_PROJ_DIRECT_LAYOUT_TRACE_ONCE:
+                    _gdn_direct_layout_trace(mode, "fp8", "direct")
+            else:
+                if _GDN_PROJ_DIRECT_LAYOUT_CHECK and not capturing:
+                    _GDN_DIRECT_LAYOUT_STATS["write_reject"] += 1
+                    _gdn_direct_layout_record_fallback("split_apply_rejected")
+                if _GDN_PROJ_DIRECT_LAYOUT_TRACE_ONCE:
+                    _gdn_direct_layout_trace(mode, "fp8", "fallback:write_reject")
+            return written
 
         if self._direct_use_alt(num_tokens) and _GDN_FRONT_OVERLAP:
             # Measured: b/a's 3 CTAs on the alt stream start ~26 us late, behind the
