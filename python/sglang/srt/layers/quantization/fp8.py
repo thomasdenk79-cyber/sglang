@@ -16,6 +16,7 @@ import torch.nn.functional as F
 import os as _os
 
 _W8A16_GEMV_ENABLED = _os.environ.get("SGLANG_FP8_W8A16_GEMV", "0") == "1"
+_W8A16_GEMV_CHECK = _os.environ.get("SGLANG_GDN_PROJ_DIRECT_LAYOUT_CHECK", "0") == "1"
 _W8A16_GEMV_MAX_M = int(_os.environ.get("SGLANG_FP8_W8A16_GEMV_MAX_M", "16"))
 if _W8A16_GEMV_MAX_M > 32:
     raise ValueError("SGLANG_FP8_W8A16_GEMV_MAX_M must be <= 32")
@@ -1641,24 +1642,63 @@ class Fp8LinearMethod(LinearMethodBase):
         slice copies. Returns False when this call cannot take the GEMV path
         (the caller must then fall back to `apply`).
         """
-        if bias is not None or not self._w8a16_gemv_ok(layer, x):
+        gemv_ok = self._w8a16_gemv_ok(layer, x)
+        if bias is not None or not gemv_ok:
+            if _W8A16_GEMV_CHECK:
+                logger.info(
+                    "GDN W8A16 split reject bias=%s gemv_ok=%s "
+                    "enabled=%s marlin=%s block_quant=%s mxfp8=%s M=%s "
+                    "x_dtype=%s x_shape=%s weight_dtype=%s weight_shape=%s "
+                    "scale_shape=%s scale_numel=%s max_m=%s",
+                    bias is not None,
+                    gemv_ok,
+                    _W8A16_GEMV_ENABLED,
+                    self.use_marlin,
+                    self.block_quant,
+                    self.use_mxfp8,
+                    x.shape[0],
+                    x.dtype,
+                    tuple(x.shape),
+                    layer.weight.dtype,
+                    tuple(layer.weight.shape),
+                    tuple(layer.weight_scale.shape),
+                    layer.weight_scale.numel(),
+                    _W8A16_GEMV_MAX_M,
+                )
             return False
         from sglang.srt.layers.quantization.w8a16_gemv import w8a16_gemv
 
         w = layer.weight.t()
         N = w.shape[0]
         M = x.shape[0]
-        if (
-            not (0 < split_n < N)
-            or tuple(out.shape) != (M, split_n)
-            or tuple(out2.shape) != (M, N - split_n)
-            or out.dtype is not torch.bfloat16
-            or out2.dtype is not torch.bfloat16
-            or out.device != x.device
-            or out2.device != x.device
-            or out.stride(1) != 1
-            or out2.stride(1) != 1
-        ):
+        shape_checks = {
+            "split_range": 0 < split_n < N,
+            "out_shape": tuple(out.shape) == (M, split_n),
+            "out2_shape": tuple(out2.shape) == (M, N - split_n),
+            "out_dtype": out.dtype is torch.bfloat16,
+            "out2_dtype": out2.dtype is torch.bfloat16,
+            "out_device": out.device == x.device,
+            "out2_device": out2.device == x.device,
+            "out_stride": out.stride(1) == 1,
+            "out2_stride": out2.stride(1) == 1,
+        }
+        if not all(shape_checks.values()):
+            if _W8A16_GEMV_CHECK:
+                logger.info(
+                    "GDN W8A16 split reject shape_failed=%s N=%s M=%s split_n=%s "
+                    "out_shape=%s out_dtype=%s out_stride=%s "
+                    "out2_shape=%s out2_dtype=%s out2_stride=%s",
+                    [name for name, ok in shape_checks.items() if not ok],
+                    N,
+                    M,
+                    split_n,
+                    tuple(out.shape),
+                    out.dtype,
+                    tuple(out.stride()),
+                    tuple(out2.shape),
+                    out2.dtype,
+                    tuple(out2.stride()),
+                )
             return False
         w8a16_gemv(x, w, layer.weight_scale, out=out, out2=out2, split_n=split_n)
         return True
