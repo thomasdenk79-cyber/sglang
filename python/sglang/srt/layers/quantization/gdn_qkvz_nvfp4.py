@@ -30,27 +30,72 @@ def checksum(tensors):
     return dict(bytes=size, sha256=digest.hexdigest())
 
 
+def _projection_mxfp8_scale(proj, n, k):
+    """Return the canonical MXFP8 scale for a processed logical [N, K] weight."""
+    scale = getattr(proj, "weight_scale_inv", None)
+    if scale is None:
+        raise ValueError("missing weight_scale_inv (MXFP8 does not use weight_scale)")
+    method = getattr(proj, "quant_method", None)
+    if not getattr(method, "block_quant", False):
+        raise ValueError("expected a block-quant MXFP8 method")
+    if not getattr(method, "use_mxfp8", False):
+        raise ValueError("quant method is not MXFP8")
+    backend = getattr(method, "mxfp8_dense_backend", None)
+    if hasattr(proj, "weight_scale_inv_shuffled") or (
+        backend is not None and backend.is_flashinfer_trtllm()
+    ):
+        raise ValueError("MXFP8 TRT-LLM backend stores a shuffled weight, not canonical [N,K]")
+    if tuple(scale.shape) != (n, k // 32) or scale.dtype != torch.uint8:
+        raise ValueError(
+            f"expected MXFP8 weight_scale_inv [{n},{k // 32}] uint8, "
+            f"got {tuple(scale.shape)} {scale.dtype}"
+        )
+    return scale
+
+
+def dequantize_projection(proj):
+    """Dequantize one processed logical [N, K] MXFP8 projection to BF16."""
+    from sglang.srt.layers.quantization.mxfp8_block_convert import (
+        dequant_mxfp8_2d_to_bf16,
+    )
+
+    weight = proj.weight
+    n, k = weight.shape
+    return dequant_mxfp8_2d_to_bf16(weight, _projection_mxfp8_scale(proj, n, k))
+
+
 def pack_layers(owners, dequantize, quantize, *, shape=SHAPE, count=LAYERS, device="cuda"):
-    """Validate every projection before allocating any packed weights."""
+    """Validate every processed logical [N, K] projection before allocating copies."""
     n, k = shape
     if len(owners) != count or len({owner.layer_id for owner in owners}) != count:
         raise ValueError(f"expected {count} distinct GDN layers, found {len(owners)} entries")
     for owner in owners:
         proj = owner.in_proj_qkvz
         w = getattr(proj, "weight", None)
-        scale = getattr(proj, "weight_scale", None)
-        if (w is None or tuple(w.shape) != (k, n) or w.dtype != torch.float8_e4m3fn
+        if (w is None or tuple(w.shape) != (n, k) or w.dtype != torch.float8_e4m3fn
                 or w.device.type != device):
-            raise ValueError(f"layer {owner.layer_id}: expected processed FP8 [{k},{n}] on {device}")
-        if scale is None or scale.numel() != n or scale.device != w.device:
-            raise ValueError(f"layer {owner.layer_id}: expected {n} channel scales on weight device")
+            raise ValueError(f"layer {owner.layer_id}: expected processed FP8 [{n},{k}] on {device}")
+        if getattr(w, "is_shuffled", False) or getattr(proj, "aiter_bpreshuffled", False):
+            raise ValueError(f"layer {owner.layer_id}: processed FP8 weight is backend-shuffled")
+        try:
+            scale = _projection_mxfp8_scale(proj, n, k)
+        except ValueError as exc:
+            method = getattr(proj, "quant_method", None)
+            raise ValueError(
+                f"layer {owner.layer_id}: {exc}; "
+                f"method={type(method).__name__} block_quant={getattr(method, 'block_quant', None)} "
+                f"use_mxfp8={getattr(method, 'use_mxfp8', None)} "
+                f"weight_block_size={getattr(method, 'weight_block_size', None)}"
+            ) from exc
+        if scale.device != w.device:
+            raise ValueError(f"layer {owner.layer_id}: weight_scale_inv is on a different device")
 
     pending = []
     with torch.no_grad():
         for owner in owners:
             proj = owner.in_proj_qkvz
-            bf = dequantize(proj.weight.t(), proj.weight_scale.reshape(n, 1)).to(torch.bfloat16)
-            packed = quantize(bf.contiguous(), row_chunk=128)
+            bf = dequantize(proj)
+            packed = quantize(bf, row_chunk=128)
             del bf
             if sum(t.numel() * t.element_size() for t in packed) != n * (k // 2 + k // 16) + 4:
                 raise ValueError(f"layer {owner.layer_id}: unexpected packed size")
@@ -151,13 +196,12 @@ def prepare(runner, enabled, check):
     if not enabled:
         return
 
-    from sglang.srt.layers.quantization.utils import per_tensor_dequantize
     from sglang.srt.layers.quantization.w4a16_nvfp4_gemv import (
         NVFP4_GEMV_MAX_M, quantize_nvfp4, w4a16_nvfp4_gemv,
     )
 
     try:
-        packed = pack_layers(owners, per_tensor_dequantize, quantize_nvfp4)
+        packed = pack_layers(owners, dequantize_projection, quantize_nvfp4)
     except (ValueError, torch.OutOfMemoryError) as exc:
         LOG.warning("GDN qkvz stays FP8: %s", exc)
     else:
