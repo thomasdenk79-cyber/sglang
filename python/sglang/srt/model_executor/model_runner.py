@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,8 +18,10 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import inspect
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Union
@@ -153,6 +157,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
+    forward_batch_context,
     forward_context,
     get_forward_context,
     has_forward_context,
@@ -348,6 +353,60 @@ def resolve_draft_attention_backend(
     return draft_attention_backend or get_spec().speculative_draft_attention_backend
 
 
+_boot_gc_trace_installed = False
+
+
+def _boot_gc_setup():
+    """At target load begin (draft loads skip this).
+
+    SGLANG_BOOT_GC_TRACE=1 logs every GC pass of >= 50 ms from here on (measuring only).
+    SGLANG_LOAD_GC_FREEZE=1 moves the objects alive now (imports, tokenizer, ...) to the
+    permanent generation, so the full passes and the explicit gc.collect() calls during the
+    load and the first graph capture walk only the newer objects. The graph capture's
+    freeze_gc() unfreezes everything on exit, so serving runs with the same GC as before.
+    """
+    global _boot_gc_trace_installed
+    if envs.SGLANG_BOOT_GC_TRACE.get() and not _boot_gc_trace_installed:
+        _boot_gc_trace_installed = True
+        started = {}
+        total = [0.0, 0]
+
+        def trace(phase, info):
+            if phase == "start":
+                started[0] = time.perf_counter()
+            elif 0 in started:
+                took = time.perf_counter() - started.pop(0)
+                if took >= 0.05:
+                    total[0] += took
+                    total[1] += 1
+                    logger.info(
+                        "Boot GC: gen=%s %.3f s collected=%s (passes >= 50 ms so far: %d, %.3f s)",
+                        info.get("generation"),
+                        took,
+                        info.get("collected"),
+                        total[1],
+                        total[0],
+                    )
+
+        gc.callbacks.append(trace)
+    import_gc_off = os.environ.get("SGLANG_IMPORT_GC_OFF", "0") == "1"
+    if envs.SGLANG_LOAD_GC_FREEZE.get() or import_gc_off:
+        # With the imports run with GC off, everything sits in gen0; freeze
+        # before turning GC back on, or the first young pass walks the whole heap.
+        before = gc.get_freeze_count()
+        tic = time.perf_counter()
+        gc.freeze()
+        logger.info(
+            "Load GC freeze: frozen objects %d -> %d (%.3f s)",
+            before,
+            gc.get_freeze_count(),
+            time.perf_counter() - tic,
+        )
+        if import_gc_off and not gc.isenabled():
+            gc.enable()
+            logger.info("Import GC off: back on at load begin")
+
+
 class ModelRunner:
     """ModelRunner runs the forward passes of the models."""
 
@@ -432,6 +491,10 @@ class ModelRunner:
         # draft runners, which serve adapters' target model unadapted.
         self.lora_manager: Optional[LoRAManager] = None
         self.device = get_device().device
+        if self.device == "cuda" and envs.SGLANG_CUTE_DSL_PERSIST.get():
+            from sglang.kernels.jit.cute_dsl_cache import enable_cute_dsl_cache
+
+            enable_cute_dsl_cache()
         self.draft_attention_backend = resolve_draft_attention_backend(
             draft_attention_backend=draft_attention_backend,
             is_draft_worker=is_draft_worker,
@@ -826,7 +889,17 @@ class ModelRunner:
         self.maybe_init_elastic_ep()
         self.init_token_oracle()
         self.sampler = create_sampler()
+        # With SGLANG_HICACHE_PREPIN_LATE=1 the arena's populate and
+        # register start after this runner's load, out of the weight read window;
+        # the pool init joins them as before (nothing pinned is allocated earlier).
+        prepin_late = os.environ.get("SGLANG_HICACHE_PREPIN_LATE", "0") == "1"
+        if self.device == "cuda":
+            from sglang.srt.mem_cache.pool_host.common import prepin_host_arena
+            if not prepin_late:
+                prepin_host_arena()
         self.load_model()
+        if self.device == "cuda" and prepin_late:
+            prepin_host_arena()
         if self.model_config.is_layer_types_hybrid_swa:
             check_layer_types_hybrid_swa_split(
                 model=self.model, model_config=self.model_config
@@ -1104,6 +1177,17 @@ class ModelRunner:
         if memory_pool_config is not None:
             self.memory_pool_config = memory_pool_config
 
+        if not self.is_draft_worker and (
+            envs.SGLANG_GDN_QKVZ_NVFP4.get() or envs.SGLANG_GDN_QKVZ_NVFP4_CHECK.get()
+        ):
+            from sglang.srt.layers.quantization.gdn_qkvz_nvfp4 import prepare
+
+            prepare(
+                self,
+                envs.SGLANG_GDN_QKVZ_NVFP4.get(),
+                envs.SGLANG_GDN_QKVZ_NVFP4_CHECK.get(),
+            )
+
         self.init_kv_cache_configurator(draft_parallel_layout)
         expert_slots = None
         if get_exec().moe.enable_paged_experts and (
@@ -1375,6 +1459,14 @@ class ModelRunner:
         )
         self.graph_memory_usage = capture.memory_usage
         self.graph_time_usage = capture.time_usage
+        # gdn_mtp_cache_mode=none: capture the per-bucket SSM-state recovery graphs
+        # now that target_verify capture above allocated the recovery stash at its
+        # final addresses. Self-guards (no-op in full mode / non-recovery paths).
+        self.maybe_capture_gdn_recovery_graphs(
+            attn_backend=self.attn_backend,
+            # Draft workers use an EagerRunner without capture_bs.
+            capture_bs=getattr(self.decode_cuda_graph_runner, "capture_bs", None),
+        )
 
         # Must match the joiner init's predicate exactly: a second post waits forever.
         if self._joiner_ready_is_deferred():
@@ -1386,6 +1478,28 @@ class ModelRunner:
             )
 
         prebuild_deepep_v2_buffer(model=self.model)
+
+    def maybe_capture_gdn_recovery_graphs(self, attn_backend, capture_bs):
+        """Capture per-bucket FlashInfer SSM-state recovery cuda graphs at warmup.
+
+        Called after each runtime state's decode/target_verify graphs are captured,
+        so the per-layer recovery stash is already allocated at its final addresses.
+        HybridLinearAttnBackend owns bucket padding and the eager fallback.
+        """
+        if self.device != "cuda" or self.is_draft_worker:
+            return
+        if self.server_args.gdn_mtp_cache_mode == "full":
+            return
+
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+        )
+
+        if not isinstance(attn_backend, HybridLinearAttnBackend):
+            return
+        if capture_bs is None:
+            return
+        attn_backend.capture_recovery_graphs(capture_bs)
 
     def init_routed_experts_capturer(self):
         if self.is_draft_worker:
@@ -1455,6 +1569,8 @@ class ModelRunner:
         logger.info(
             f"Load weight begin. avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
         )
+        if not self.is_draft_worker:
+            _boot_gc_setup()
 
         # This can reduce thread conflicts and speed up weight loading.
         if self.device != "cpu":
@@ -2150,6 +2266,14 @@ class ModelRunner:
             forward_batch.mamba_cow_src_indices is not None
             and len(forward_batch.mamba_cow_src_indices) > 0
         ):
+            # A HiCache load publishes the radix slot layerwise on its H->D
+            # stream.  Deferred COW reads the complete source slot at once, so
+            # it must wait for the final layer rather than racing ahead of the
+            # per-layer attention waits and copying an uninitialized source
+            # over the independently restored request slot.
+            wait_for_load = getattr(pool, "wait_for_hicache_load_complete", None)
+            if wait_for_load is not None:
+                wait_for_load()
             state = self.token_to_kv_pool_allocator.state
             if state.ckpt_pool is not None:
                 # int8 checkpoints: dequantize src int8 ckpt slot into the active bf16 dst.
@@ -2200,6 +2324,7 @@ class ModelRunner:
         with (
             get_model().override(shared_experts=self.model.shared_experts_config),
             ctx_mgr,
+            forward_batch_context(forward_batch),
         ):
             mode_check = (
                 forward_batch.forward_mode.is_cpu_graph

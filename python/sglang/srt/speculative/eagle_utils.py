@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import copy
@@ -21,6 +23,7 @@ from sglang.kernels.ops.speculative.verify_sampling import (
     tree_speculative_sampling_target_only,
 )
 from sglang.kernels.plugin_kernels.nvidia.spec import ShardedLogitsView
+from sglang.kernels.ops.speculative.topk1 import build_chain_tree_topk1
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     maybe_build_dsv4_verify_bundle,
@@ -49,6 +52,12 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.speculative.spec_utils import (
+    SPEC_MIN_P,
+    SPEC_SPARSE_RS,
+    SPEC_SPARSE_TOPK,
+    SPEC_SPARSE_VERIFY,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -72,6 +81,8 @@ _PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get()
 LocalKeysFn = Callable[[Any], Optional[torch.Tensor]]
 
 logger = logging.getLogger(__name__)
+RS_DUMP_DIR = envs.SGLANG_RS_DUMP_DIR.get()
+RS_BLOCK_VERIFY = envs.SGLANG_RS_BLOCK_VERIFY.get()
 
 
 def _fused_accept_enabled() -> bool:
@@ -304,8 +315,19 @@ def build_tree_kernel_efficient(
     tree_mask_mode: TreeMaskMode = TreeMaskMode.FULL_MASK,
     tree_mask_buf: Optional[torch.Tensor] = None,
     fill_prefix_mask: bool = True,
+    chain_topk1: bool = False,
 ):
-    draft_tokens = torch.cat((bonus_tokens.unsqueeze(1), draft_tokens), dim=1).flatten()
+    # SGLANG_OPT_DRAFT_TAIL, topk=1: the tree is a chain; one kernel builds it.
+    chain_topk1 = (
+        chain_topk1
+        and _is_cuda
+        and tree_mask_mode in (TreeMaskMode.FULL_MASK, TreeMaskMode.QLEN_ONLY)
+        and (tree_mask_buf is None or tree_mask_buf.dtype == torch.bool)
+    )
+    if not chain_topk1:
+        draft_tokens = torch.cat(
+            (bonus_tokens.unsqueeze(1), draft_tokens), dim=1
+        ).flatten()
 
     # seq_lens_sum == sum(seq_lens); seq_lens: sequence length without draft tokens
     bs = seq_lens.numel()
@@ -355,6 +377,30 @@ def build_tree_kernel_efficient(
         )
     else:
         raise NotImplementedError(f"Invalid tree mask: {tree_mask_mode=}")
+
+    if chain_topk1:
+        assert draft_tokens.shape[1] + 1 == num_verify_tokens
+        (
+            positions,
+            retrieve_index,
+            retrieve_next_token,
+            retrieve_next_sibling,
+            tokens,
+        ) = build_chain_tree_topk1(
+            bonus_tokens=bonus_tokens,
+            draft_tokens=draft_tokens,
+            seq_lens=seq_lens,
+            tree_mask=tree_mask,
+            full_mask=tree_mask_mode == TreeMaskMode.FULL_MASK,
+        )
+        return (
+            tree_mask,
+            positions,
+            retrieve_index,
+            retrieve_next_token,
+            retrieve_next_sibling,
+            tokens,
+        )
 
     # TODO: make them torch.empty and fuse them into `sgl_build_tree_kernel`
     retrieve_buf = torch.full(
@@ -792,6 +838,49 @@ def _sharded_sampling_applies(
     )
 
 
+def _sparse_verify_kp(batch: ScheduleBatch, sampling_info: SamplingBatchInfo) -> int:
+    """Support width of the sparse target-only verify for this batch, or 0 for
+    the dense verify. Reads top_k from the requests on the CPU (no sync)."""
+    if not SPEC_SPARSE_VERIFY or not sampling_info.facts.need_top_k:
+        return 0
+    if get_spec().speculative_use_rejection_sampling:
+        return 0
+    from sglang.kernels.ops.speculative.sparse_verify import sparse_verify_width
+
+    return sparse_verify_width(max(r.sampling_params.top_k for r in batch.reqs))
+
+
+def _sparse_rs_verify_kp(*, batch: ScheduleBatch, sampling_info: SamplingBatchInfo) -> int:
+    if not sampling_info.facts.need_top_k:
+        return 0
+    from sglang.kernels.ops.speculative.sparse_verify import sparse_verify_width
+
+    return sparse_verify_width(max(r.sampling_params.top_k for r in batch.reqs))
+
+
+def _cap_vt_chain_edges(
+    retrieve_next_token: torch.Tensor, vt_lens: Optional[torch.Tensor]
+) -> torch.Tensor:
+    """Cut outgoing chain links at device L without changing the verify tree.
+
+    Row L remains a target/bonus row, but its draft successor is not verified.
+    The draft policy supplies lengths in [0, num_verify_tokens - 1].
+    """
+    if vt_lens is None:
+        return retrieve_next_token
+    if (
+        retrieve_next_token.ndim != 2
+        or vt_lens.shape != retrieve_next_token.shape[:1]
+        or vt_lens.dtype != torch.int32
+        or vt_lens.device != retrieve_next_token.device
+    ):
+        raise ValueError("VT acceptance requires device int32 lengths of shape [bs].")
+    rows = torch.arange(
+        retrieve_next_token.shape[1], device=vt_lens.device, dtype=vt_lens.dtype
+    )
+    return torch.where(rows.unsqueeze(0) < vt_lens.unsqueeze(1), retrieve_next_token, -1)
+
+
 def eagle_sample(
     verify_input: EagleVerifyInput,
     batch: ScheduleBatch,
@@ -917,6 +1006,16 @@ def _tree_accept(
             # in its original order.
             next_token_logits = logits_output.gather_vocab_shard()
             vocab_shard = None
+    vt_lens = getattr(verify_input, "vt_lens", None)
+    retrieve_next_token = verify_input.retrieve_next_token
+    if vt_lens is not None:
+        if verify_input.tree_topk != 1:
+            raise ValueError("VT acceptance requires speculative_eagle_topk=1.")
+        if SIMULATE_ACC_LEN > 0:
+            raise ValueError("VT acceptance is incompatible with simulated acceptance.")
+        # Keep this cap local: attention still consumes the full tree; run_eagle_verify
+        # applies the same cap to the grammar bitmask tree.
+        retrieve_next_token = _cap_vt_chain_edges(retrieve_next_token, vt_lens)
     # The generic fused chain acceptance writes every verify output itself.
     chain = _chain_accept_applies(
         verify_input=verify_input,
@@ -926,6 +1025,8 @@ def _tree_accept(
         simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
         watermark=watermark,
     )
+    # The fused chain kernel walks the uncapped tree; VT takes the generic path.
+    chain = chain and vt_lens is None
     fused_verify = chain and (greedy or sparse or vocab_shard is not None)
     predict, accept_index, num_correct_drafts, verify_out = _verify_outputs(
         rows=math.prod(predict_shape),
@@ -966,7 +1067,7 @@ def _tree_accept(
                 accept_token_num=num_correct_drafts,  # mutable
                 candidates=candidates,
                 retrieve_index=verify_input.retrieve_index,
-                retrieve_next_token=verify_input.retrieve_next_token,
+                retrieve_next_token=retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
             )
@@ -1009,7 +1110,7 @@ def _tree_accept(
                 accept_token_num=num_correct_drafts,
                 candidates=candidates,
                 retrieve_index=verify_input.retrieve_index,
-                retrieve_next_token=verify_input.retrieve_next_token,
+                retrieve_next_token=retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
             )
@@ -1045,11 +1146,102 @@ def _tree_accept(
                 accept_token_num=num_correct_drafts,
                 candidates=candidates,
                 retrieve_index=verify_input.retrieve_index,
-                retrieve_next_token=verify_input.retrieve_next_token,
+                retrieve_next_token=retrieve_next_token,
                 retrieve_next_sibling=verify_input.retrieve_next_sibling,
                 target_predict=target_predict,
             )
 
+        tp_group = (
+            get_parallel().attn_tp_group
+            if is_dp_attention_enabled()
+            else get_parallel().tp_group
+        )
+        if tp_group.world_size > 1:
+            if verify_out is not None:
+                tp_group.broadcast(verify_out, src=0)
+            else:
+                tp_group.broadcast(predict, src=0)
+                tp_group.broadcast(accept_index, src=0)
+                tp_group.broadcast(num_correct_drafts, src=0)
+    elif sparse_kp := (
+        _sparse_rs_verify_kp(batch=batch, sampling_info=sampling_info)
+        if SPEC_SPARSE_RS else _sparse_verify_kp(batch, sampling_info)
+    ):
+        # Both sparse verifies use the dense target distribution up to rounding.
+        from sglang.kernels.ops.speculative.sparse_verify import (
+            sparse_target_probs,
+            tree_speculative_sampling_target_only_sparse,
+        )
+
+        num_draft = verify_input.draft_token_num
+        target_probs, target_index = sparse_target_probs(
+            logits=next_token_logits,
+            temperatures=sampling_info.temperatures,
+            top_ks=sampling_info.top_ks,
+            top_ps=sampling_info.top_ps,
+            min_ps=sampling_info.min_ps,
+            num_draft_tokens=num_draft,
+            kp=sparse_kp,
+            apply_top_p=sampling_info.facts.need_top_p,
+            apply_min_p=SPEC_MIN_P and sampling_info.facts.need_min_p,
+            use_flashinfer_topk=SPEC_SPARSE_TOPK,
+        )
+        maybe_detect_nan(target_probs, "sparse verify: target_probs")
+        coins, coins_for_final_sampling = _verify_coins(
+            sampling_info=sampling_info,
+            seq_lens=batch.seq_lens,
+            draft_token_num=num_draft,
+            candidates=candidates,
+            device=device,
+        )
+        if SPEC_SPARSE_RS:
+            from sglang.kernels.ops.speculative.sparse_rs import chain_speculative_sampling_sparse
+
+            chain_speculative_sampling_sparse(
+                predicts=predict, accept_index=accept_index, accept_token_num=num_correct_drafts,
+                candidates=candidates, retrive_index=verify_input.retrieve_index,
+                uniform_samples=coins, uniform_samples_for_final_sampling=coins_for_final_sampling,
+                target_probs=target_probs.view(bs, num_draft, sparse_kp),
+                target_index=target_index.view(bs, num_draft, sparse_kp),
+                draft_support_probs=verify_input.draft_support_probs,
+                draft_support_tokens=verify_input.draft_support_tokens,
+                vocab_size=next_token_logits.shape[-1],
+                **({"block_verify": RS_BLOCK_VERIFY} if RS_BLOCK_VERIFY else {}),
+                **({"vt_lens": vt_lens} if vt_lens is not None else {}),
+            )
+            if RS_DUMP_DIR:
+                from sglang.srt.speculative.rs_dump import record_verify
+
+                tp_group = get_parallel().attn_tp_group if is_dp_attention_enabled() else get_parallel().tp_group
+                if tp_group.world_size != 1:
+                    raise ValueError("SGLANG_RS_DUMP_DIR supports TP = 1 only")
+                record_verify(
+                    directory=RS_DUMP_DIR, reqs=batch.reqs, candidates=candidates,
+                    target_probs=target_probs.view(bs, num_draft, sparse_kp),
+                    target_index=target_index.view(bs, num_draft, sparse_kp),
+                    draft_support_probs=verify_input.draft_support_probs,
+                    draft_support_tokens=verify_input.draft_support_tokens,
+                    accept_len=num_correct_drafts, temperatures=sampling_info.temperatures,
+                    top_ks=sampling_info.top_ks, top_ps=sampling_info.top_ps,
+                    min_ps=sampling_info.min_ps,
+                )
+        else:
+            tree_speculative_sampling_target_only_sparse(
+                predicts=predict,  # mutable
+                accept_index=accept_index,  # mutable
+                accept_token_num=num_correct_drafts,  # mutable
+                candidates=candidates,
+                retrive_index=verify_input.retrieve_index,
+                retrive_next_token=retrieve_next_token,
+                retrive_next_sibling=verify_input.retrieve_next_sibling,
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=coins_for_final_sampling,
+                target_probs=target_probs.view(bs, num_draft, sparse_kp),
+                target_index=target_index.view(bs, num_draft, sparse_kp),
+                vocab_size=next_token_logits.shape[-1],
+                threshold_single=get_spec().speculative_accept_threshold_single,
+                threshold_acc=get_spec().speculative_accept_threshold_acc,
+            )
         tp_group = (
             get_parallel().attn_tp_group
             if is_dp_attention_enabled()
@@ -1096,6 +1288,17 @@ def _tree_accept(
             if use_rejection_sampling
             else torch.zeros_like(target_probs)
         )
+        if SPEC_SPARSE_RS:
+            draft_probs = torch.zeros(
+                (*verify_input.draft_support_probs.shape[:2], target_probs.shape[-1]),
+                dtype=torch.float32,
+                device=device,
+            )
+            draft_probs.scatter_add_(
+                dim=2,
+                index=verify_input.draft_support_tokens,
+                src=verify_input.draft_support_probs,
+            )
         # Defense-in-depth behind the spec_hook startup allowlist: validate
         # the actual kernel inputs before the Triton kernel.
         if use_rejection_sampling and (
@@ -1121,7 +1324,7 @@ def _tree_accept(
             candidates=candidates,
             # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
             retrive_index=verify_input.retrieve_index,
-            retrive_next_token=verify_input.retrieve_next_token,
+            retrive_next_token=retrieve_next_token,
             retrive_next_sibling=verify_input.retrieve_next_sibling,
             uniform_samples=coins,
             uniform_samples_for_final_sampling=coins_for_final_sampling,
@@ -1130,6 +1333,11 @@ def _tree_accept(
             threshold_single=get_spec().speculative_accept_threshold_single,
             threshold_acc=get_spec().speculative_accept_threshold_acc,
             deterministic=True,
+            **(
+                {"vt_lens": vt_lens}
+                if vt_lens is not None and use_rejection_sampling
+                else {}
+            ),
         )
         del (
             target_probs,

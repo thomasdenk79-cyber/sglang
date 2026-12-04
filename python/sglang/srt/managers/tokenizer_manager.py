@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -1211,7 +1213,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         obj, request, request_states
                     ):
                         yield response
-        except BaseException:
+        except BaseException as exc:
             # _init_req_state created a rid_to_state entry per (sub-)request up
             # front. The normal remover is the scheduler-response path
             # (_handle_batch_output), so a failure *before* a request reaches the
@@ -1221,6 +1223,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # cleanup.
             self._release_req_states_on_failure(request_states)
             raise
+
+    def _abort_unfinished_single(self, obj):
+        """Abort a dispatched single request whose consumer went away.
+
+        A client that closes a stream arrives here as GeneratorExit at the
+        response yield (or CancelledError while waiting). Dropping the state
+        alone leaves the scheduler generating up to max_new_tokens: the
+        StreamingResponse background abort task is skipped on ClientDisconnect
+        (Starlette 1.x with ASGI spec >= 2.4), and it would find no state to
+        abort anyway once the state is discarded. Finished and background
+        requests are left alone; other exceptions keep their old handling.
+        """
+        if getattr(obj, "background", False):
+            return
+        state = self.rid_to_state.get(obj.rid)
+        if state is not None and not state.finished:
+            self.abort_request(obj.rid)
 
     def _detect_input_format(
         self, texts: Union[str, List[str]], is_cross_encoder: bool

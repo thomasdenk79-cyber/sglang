@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 import asyncio
 import concurrent
 import concurrent.futures
@@ -250,10 +252,18 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     mm_tokens: Optional[MultimodalSpecialTokens] = None
 
     def __init__(
-        self, hf_config, server_args, _processor, transport_mode, *args, **kwargs
+        self,
+        hf_config,
+        server_args,
+        _processor,
+        transport_mode,
+        *args,
+        cpu_worker_start_method: Optional[str] = None,
+        **kwargs,
     ):
         self.server_args = server_args
         self.transport_mode = transport_mode
+        self._cpu_worker_start_method = cpu_worker_start_method
         self._feature_transport = MultimodalFeatureTransport(
             get_mm().mm_feature_transport,
             base_gpu_id=server_args.base_gpu_id,
@@ -411,7 +421,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         super().shutdown()
 
     def _create_cpu_executor(self) -> concurrent.futures.ProcessPoolExecutor:
-        start_method = (
+        start_method = getattr(self, "_cpu_worker_start_method", None) or (
             "spawn"
             if self._feature_transport.mm_feature_transport == "cuda_vmm"
             else "fork"

@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import logging
@@ -9,6 +11,7 @@ import torch
 
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
+from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
 from sglang.srt.mem_cache.pool_host.base import (
     HostKVCache,
     host_memory_preflight,
@@ -18,6 +21,7 @@ from sglang.srt.mem_cache.pool_host.base import (
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     get_allocator_from_storage,
+    host_copy_unit,
 )
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 
@@ -224,23 +228,27 @@ class MambaPoolHost(HostKVCache):
     def init_kv_buffer(self):
         _host_alloc = ALLOC_MEMORY_FUNCS[self._buffer_device.type]
 
-        def alloc_func(dims, *, dtype, device, pin_memory, allocator):
+        def alloc_func(dims, *, dtype, device, pin_memory, allocator, copy_unit=None):
             # conv-only linear attention has no ssm state: mmap can't map the
             # 0-element temporal buffer, so hand back a plain empty tensor.
             if np.prod(dims) == 0:
                 return torch.empty(dims, dtype=dtype, device=device)
-            return _host_alloc(
-                dims,
-                dtype=dtype,
-                device=device,
-                pin_memory=pin_memory,
-                allocator=allocator,
-                registration_granularity_bytes=(
-                    int(np.prod(dims[1:])) * dtype.itemsize
-                ),
-            )
+            with host_copy_unit(copy_unit):
+                return _host_alloc(
+                    dims,
+                    dtype=dtype,
+                    device=device,
+                    pin_memory=pin_memory,
+                    allocator=allocator,
+                    registration_granularity_bytes=(
+                        int(np.prod(dims[1:])) * dtype.itemsize
+                    ),
+                )
 
         if self.layout in ["page_first", "page_first_direct"]:
+            # Page_first temporal and conv transfers use
+            # UVA kernels. Slot-sibling memcpy copies one contiguous row at a time.
+            state_copy_unit = 0 if self.layout == "page_first" else None
             # page-first: (page_num, num_layers, 1, *shape) — per-page data is contiguous
             temporal_dims = (
                 self.size,
@@ -253,6 +261,7 @@ class MambaPoolHost(HostKVCache):
                 device=self.device,
                 pin_memory=self.pin_memory,
                 allocator=self.allocator,
+                copy_unit=state_copy_unit,
             )
             self.conv_buffer = []
             for conv_shape in self.conv_state_shapes:
@@ -264,6 +273,7 @@ class MambaPoolHost(HostKVCache):
                         device=self.device,
                         pin_memory=self.pin_memory,
                         allocator=self.allocator,
+                        copy_unit=state_copy_unit,
                     )
                 )
         else:
@@ -300,6 +310,8 @@ class MambaPoolHost(HostKVCache):
                 device=self.device,
                 pin_memory=self.pin_memory,
                 allocator=self.allocator,
+                # Rows move by host-side index copies, never one CUDA memcpy.
+                copy_unit=0,
             )
             for state in self.slot_state_device_tensors
         ]
@@ -330,6 +342,14 @@ class MambaPoolHost(HostKVCache):
     def get_hybrid_pool_buffer(self):
         # Expose all mamba host tensors that need Mooncake buffer registration.
         return [self.temporal_buffer, *self.conv_buffer, *self.slot_state_buffers]
+
+    def get_storage_component_names(self) -> list[str]:
+        names = []
+        if self.temporal_state_elem_size > 0:
+            names.append("temporal")
+        names.extend(f"conv_{i}" for i in range(len(self.conv_buffer)))
+        names.extend(f"slot_state_{i}" for i in range(len(self.slot_state_buffers)))
+        return names
 
     def _iter_page_tensors(self, index: int):
         if self.layout in ["page_first", "page_first_direct"]:
@@ -691,9 +711,20 @@ class MambaPoolHost(HostKVCache):
                 io_backend=io_backend,
             )
 
+    def load_slot_siblings_to_device(
+        self, device_pool, host_indices, device_indices, io_backend="kernel"
+    ) -> None:
+        """Fence the device slots before L2 overwrites them; the side states
+        themselves load with the per-layer transfer (_transfer_slot_states)."""
+        # L2 calls this once before its layer loop, including conv-only pools.
+        if _PB_TRIM5:
+            wait_for_pending_commit(device_pool)
+
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend="kernel"
     ):
+        if _PB_TRIM5:
+            wait_for_pending_commit(device_pool)
         temporal_layers = (
             self.temporal_device_layers
             if self.mtp_draft_buffer_infos
@@ -809,11 +840,6 @@ class MambaPoolHost(HostKVCache):
         Only page-first layouts are supported for mamba storage zero-copy because
         each page slot in temporal/conv buffers is directly addressable.
         """
-        if self.slot_state_device_tensors:
-            raise NotImplementedError(
-                "Mamba storage zero-copy does not carry registered slot side "
-                "states; use a whole-page storage backend."
-            )
         assert len(indices) % self.page_size == 0
         if self.layout not in ["page_first", "page_first_direct"]:
             raise ValueError(
@@ -826,6 +852,12 @@ class MambaPoolHost(HostKVCache):
         # Compute base pointers once; each page pointer is offset from these bases.
         temporal_base_ptr = self.temporal_buffer.data_ptr()
         conv_base_ptrs = [buf.data_ptr() for buf in self.conv_buffer]
+        # Side-state rows are slot-major, so a page is one contiguous slice.
+        sibling_base_ptrs = [buf.data_ptr() for buf in self.slot_state_buffers]
+        sibling_row_bytes = [
+            state[0].numel() * state.element_size()
+            for state in self.slot_state_device_tensors
+        ]
         # Component sizes are constant across pages, so precompute once as well.
         temporal_element_size = (
             self.page_size
@@ -841,6 +873,9 @@ class MambaPoolHost(HostKVCache):
                 * self.conv_state_elem_sizes[i]
             )
             for i in range(len(self.conv_state_shapes))
+        ]
+        sibling_element_sizes = [
+            self.page_size * row_bytes for row_bytes in sibling_row_bytes
         ]
 
         for i in range(0, len(indices), self.page_size):
@@ -868,13 +903,13 @@ class MambaPoolHost(HostKVCache):
                 )
                 ptr_list.append(conv_ptr)
                 element_size_list.append(conv_element_sizes[j])
+            for j, row_bytes in enumerate(sibling_row_bytes):
+                sibling_ptr = sibling_base_ptrs[j] + indices[i] * row_bytes
+                ptr_list.append(sibling_ptr)
+                element_size_list.append(sibling_element_sizes[j])
         return ptr_list, element_size_list
 
     def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:
-        if self.slot_state_device_tensors:
-            # Side-state rows are a second, differently-strided buffer: a page is
-            # no longer one contiguous slice, so no zero-copy claim is made.
-            return False
         if self.layout not in ["page_first", "page_first_direct"]:
             return False
         temporal_stride = (
@@ -891,5 +926,12 @@ class MambaPoolHost(HostKVCache):
             if buf.data_ptr() % page_size_bytes != 0:
                 return False
             if conv_stride % page_size_bytes != 0:
+                return False
+        for state, host_buffer in zip(
+            self.slot_state_device_tensors, self.slot_state_buffers
+        ):
+            if host_buffer.data_ptr() % page_size_bytes != 0:
+                return False
+            if (state[0].numel() * state.element_size()) % page_size_bytes != 0:
                 return False
         return True

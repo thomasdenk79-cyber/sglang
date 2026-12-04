@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -51,6 +53,21 @@ logger = logging.getLogger(__name__)
 _is_hip = is_hip()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 
+# The checkpoint names of the token embedding the draft loads its own copy of
+EMBED_TOKENS_CHECKPOINT_NAMES = (
+    "model.embed_tokens.weight",
+    "model.language_model.embed_tokens.weight",
+)
+
+
+def is_mtp_draft_weight(name: str) -> bool:
+    """Whether Qwen3_5ForCausalLMMTP.load_weights uses the checkpoint tensor NAME."""
+    return name in EMBED_TOKENS_CHECKPOINT_NAMES or "mtp" in name
+
+
+def _is_mtp_checkpoint_weight(name: str) -> bool:
+    return "mtp" in name and "rotary_emb.inv_freq" not in name
+
 
 def _mtp_quant_config(quant_config):
     """The quantization the MTP module itself is built with.
@@ -67,10 +84,46 @@ def _mtp_quant_config(quant_config):
         if any(name.startswith("mtp.") for name in quant_config.quantized_layers):
             return quant_config
         return None
+    if (
+        quant_config
+        and quant_config.get_name() == "modelopt_fp4"
+        and not getattr(quant_config, "is_checkpoint_nvfp4_serialized", True)
+    ):
+        # Non-serialized modelopt_fp4 (the in-model MTP draft built with
+        # --speculative-draft-model-quantization modelopt_fp4): mark the config
+        # so ModelOptFp4Config.get_quant_method can route the draft's dense
+        # projections to the opt-in `mtp_dense` FP8 category. The draft's
+        # module prefixes do not carry an "mtp" segment.
+        quant_config._qwen4_exp_mtp_draft = True
+        logger.info("mtp quant config: non-serialized modelopt_fp4 draft config")
     if quant_config and (
         quant_config.get_name() == "modelopt_fp4"
         and quant_config.is_checkpoint_nvfp4_serialized
     ):
+        # Qwen4-Exp opt-in: with the `mtp_dense` dense-FP8 category enabled,
+        # keep the ModelOpt config so the checkpoint's `mtp.*` exclusion routes
+        # the MTP dense projections through the FP8 (W8A16) path; experts and
+        # every other excluded MTP module stay unquantized.
+        try:
+            from sglang.srt.qwen4_exp_dense_fp8 import (
+                parse_qwen4_exp_dense_fp8_categories,
+            )
+            from sglang.srt.runtime_context import get_model
+
+            categories = parse_qwen4_exp_dense_fp8_categories(
+                get_model().qwen4_exp_dense_fp8
+            )
+        except Exception as exc:  # pragma: no cover - diagnostic
+            logger.info("mtp quant config: dense-FP8 categories unavailable (%r)", exc)
+            categories = frozenset()
+        logger.info(
+            "mtp quant config: checkpoint=%s categories=%s -> %s",
+            quant_config.get_name(),
+            sorted(categories),
+            "modelopt(mtp_dense)" if "mtp_dense" in categories else "None(bf16)",
+        )
+        if "mtp_dense" in categories:
+            return quant_config
         return None
     if is_npu() and get_spec().speculative_draft_model_quantization is None:
         return None
@@ -295,6 +348,11 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             input_ids, hidden_states, self.lm_head, forward_batch
         )
 
+    @staticmethod
+    def checkpoint_weight_name_filter(name: str) -> bool:
+        """Mirrors the "mtp" skip in load_weights (shard-filter hint)."""
+        return "mtp" in name
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ):
@@ -396,7 +454,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                 continue
 
             # Only process MTP branch weights
-            if "mtp" not in name:
+            if not _is_mtp_checkpoint_weight(name):
                 continue
 
             if name.startswith("mtp."):

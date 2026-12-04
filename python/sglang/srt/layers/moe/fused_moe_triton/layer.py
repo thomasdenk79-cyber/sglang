@@ -1,8 +1,11 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/a6221a144af772fd1a68fe7e627935dc53e81738/vllm/model_executor/layers/fused_moe/layer.py
 
 import logging
+import os
 from enum import Enum
 from functools import cached_property
 from typing import Dict, List, Optional, Tuple
@@ -75,6 +78,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_loader.h2d_stager import get_active_stager
 from sglang.srt.model_loader.weight_utils import narrow_padded_param_and_loaded_weight
 from sglang.srt.runtime_context import (
     get_exec,
@@ -201,6 +205,12 @@ def _weight_layout_method(layer):
     """The method whose weight layout the loaders follow: the method a wrapper loads for
     (``weight_load_method``, set by paged experts) or the layer's own quant method."""
     return getattr(layer, "weight_load_method", None) or layer.quant_method
+
+
+def _get_moe_stager():
+    if envs.SGLANG_MOE_STAGED_H2D.get():
+        return get_active_stager()
+    return None
 
 
 def _get_deepep_comm_group(a2a_backend):
@@ -835,18 +845,24 @@ class FusedMoE(torch.nn.Module):
         expert_id: int,
     ):
         param_data = param.data
+        stager = _get_moe_stager()
         # for per tensor weight quantization
         if shard_id in ("w1", "w3"):
             # We have to keep the weight scales of w1 and w3 because
             # we need to re-quantize w1/w3 weights after weight loading.
             idx = 0 if shard_id == "w1" else 1
             if self.moe_runner_config.is_gated:
-                param_data[expert_id][idx] = loaded_weight
+                if stager is None or not stager.copy(
+                    param_data[expert_id][idx], loaded_weight
+                ):
+                    param_data[expert_id][idx] = loaded_weight
             else:
-                param_data[expert_id] = loaded_weight
+                if stager is None or not stager.copy(param_data[expert_id], loaded_weight):
+                    param_data[expert_id] = loaded_weight
         # If we are in the row parallel case (down_proj)
         elif shard_id == "w2":
-            param_data[expert_id] = loaded_weight
+            if stager is None or not stager.copy(param_data[expert_id], loaded_weight):
+                param_data[expert_id] = loaded_weight
 
     def _load_model_weight_or_group_weight_scale(
         self,
@@ -982,8 +998,9 @@ class FusedMoE(torch.nn.Module):
             expert_data.narrow(
                 shard_dim, loaded_size, expert_data.shape[shard_dim] - loaded_size
             ).zero_()
-            expert_data.narrow(shard_dim, 0, loaded_size).copy_(loaded_weight)
-        else:
+            expert_data = expert_data.narrow(shard_dim, 0, loaded_size)
+        stager = _get_moe_stager()
+        if stager is None or not stager.copy(expert_data, loaded_weight):
             expert_data.copy_(loaded_weight)
 
     def _load_w2(
@@ -1072,8 +1089,9 @@ class FusedMoE(torch.nn.Module):
             expert_data.narrow(
                 shard_dim, loaded_size, expert_data.shape[shard_dim] - loaded_size
             ).zero_()
-            expert_data.narrow(shard_dim, 0, loaded_size).copy_(loaded_weight)
-        else:
+            expert_data = expert_data.narrow(shard_dim, 0, loaded_size)
+        stager = _get_moe_stager()
+        if stager is None or not stager.copy(expert_data, loaded_weight):
             expert_data.copy_(loaded_weight)
 
     def _maybe_load_bf16_shared_expert_as_fp4(
@@ -1238,7 +1256,9 @@ class FusedMoE(torch.nn.Module):
         param_data = param.data
 
         # Input scales can be loaded directly and should be equal.
-        param_data[expert_id] = loaded_weight
+        stager = _get_moe_stager()
+        if stager is None or not stager.copy(param_data[expert_id], loaded_weight):
+            param_data[expert_id] = loaded_weight
 
     def _load_g_idx(
         self,
@@ -1419,6 +1439,13 @@ class FusedMoE(torch.nn.Module):
         shard_id: str,
         expert_id: int,
     ) -> None:
+        if os.environ.get("SGLANG_EXPERT_TIER_K", "0") != "0":
+            from sglang.srt.layers.moe.expert_tier import integration
+            if integration.is_tier_layer(self):
+                expert_id = integration.loader_expert(self, param, expert_id)
+                if expert_id is None:
+                    return
+
         # Special case for GGUF weights
         if self._load_gguf_weight(param, loaded_weight, shard_id, expert_id):
             return
@@ -1518,14 +1545,19 @@ class FusedMoE(torch.nn.Module):
             if _is_hip and get_bool_env_var("SGLANG_INT4_WEIGHT"):
                 loaded_weight = loaded_weight * 2.0
 
-            # this is needed for compressed-tensors only
-            loaded_weight = loaded_weight.to(param.data.device)
+            stager = _get_moe_stager()
+            if stager is None:
+                loaded_weight = loaded_weight.to(param.data.device)
+
+            check_input_scales = (
+                "compressed" in method.__class__.__name__.lower()
+                or "w4afp8" in self.quant_config.get_name()
+            )
+            if stager is not None and check_input_scales:
+                loaded_weight = loaded_weight.to(param.data.device)
 
             if (
-                (
-                    "compressed" in method.__class__.__name__.lower()
-                    or "w4afp8" in self.quant_config.get_name()
-                )
+                check_input_scales
                 and (param.data[expert_id] != 1).any()
                 and ((param.data[expert_id] - loaded_weight).abs() > 1e-5).any()
             ):

@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -50,6 +52,7 @@ import msgspec
 import torch
 import uvloop
 
+from sglang._front_timing import front_phase
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     resolved_view,
@@ -212,6 +215,7 @@ def init_tokenizer_manager(
     # Launch tokenizer process
     TokenizerManagerClass = TokenizerManagerClass or TokenizerManager
     tokenizer_manager = TokenizerManagerClass(server_args, port_args)
+    front_phase("tokenizer_processor_done")
 
     # Initialize templates
     template_manager = TemplateManager()
@@ -253,6 +257,7 @@ def init_tokenizer_manager(
                 "template-detection", **{attr: None}
             )
 
+    front_phase("template_done")
     return tokenizer_manager, template_manager
 
 
@@ -808,6 +813,7 @@ class Engine(EngineScoreMixin, EngineBase):
                     pp_rank=pp_rank,
                     dist_init_method=dist_init_method,
                 )
+                front_phase("spawn_weight_cache_daemon", child_pid=proc.pid)
 
                 daemon_procs.append(proc)
 
@@ -966,6 +972,7 @@ class Engine(EngineScoreMixin, EngineBase):
                             numa_utils.configure_subprocess(server_args, gpu_id),
                         ):
                             proc.start()
+                            front_phase("spawn_scheduler", child_pid=proc.pid)
 
                     scheduler_procs.append(proc)
                     if envs.SGLANG_RUST_SERVER.get() and _rank_hosts_rust_listener(
@@ -997,6 +1004,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 # The controller passes the hook preload on to its schedulers.
                 with foundry_adapter.configure_subprocess(server_args):
                     proc.start()
+                    front_phase("spawn_data_parallel_controller", child_pid=proc.pid)
             finally:
                 for _, init_pipe in prelaunched_schedulers.values():
                     init_pipe.close()
@@ -1102,6 +1110,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 args=(server_args, port_args),
             )
             proc.start()
+            front_phase("spawn_detokenizer", child_pid=proc.pid)
             processes.append(proc)
             names.append("detokenizer")
             return processes, names
@@ -1117,6 +1126,7 @@ class Engine(EngineScoreMixin, EngineBase):
                     args=(server_args, port_args),
                 )
                 proc.start()
+                front_phase("spawn_detokenizer", child_pid=proc.pid)
                 processes.append(proc)
                 names.append(f"detokenizer_{i}")
                 worker_ipc_names.append(worker_ipc)
@@ -1129,6 +1139,7 @@ class Engine(EngineScoreMixin, EngineBase):
             kwargs={"enable_metrics": get_observability().enable_metrics},
         )
         router_proc.start()
+        front_phase("spawn_detokenizer_router", child_pid=router_proc.pid)
         processes.append(router_proc)
         names.append("detokenizer_router")
 
@@ -1196,6 +1207,7 @@ class Engine(EngineScoreMixin, EngineBase):
             Tuple of (tokenizer_manager, template_manager, port_args, scheduler_init_result, subprocess_watchdog, weight_cache_daemon_procs).
         """
         startup_tic = time.perf_counter()
+        front_phase("launcher_imports_done")
 
         # Configure global environment
         configure_logger(server_args)
@@ -1216,6 +1228,7 @@ class Engine(EngineScoreMixin, EngineBase):
         # Architecture defaults and template auto-detection must run before
         # publication; plugins may register parsers used by either path.
         resolve_auto_parsers(server_args)
+        front_phase("server_args_done")
 
         # This publish replaces whatever was published before it, so the
         # rollback below restores that rather than clearing the process: a
@@ -1271,6 +1284,10 @@ class Engine(EngineScoreMixin, EngineBase):
         scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
             server_args, port_args, run_scheduler_process_func, **launch_kwargs
         )
+        if os.environ.get("SGLANG_IMPORT_GC_OFF", "0") == "1":
+            # The launcher's imports ran with GC off; the first pass after this
+            # collects their garbage while the scheduler boots.
+            gc.enable()
         scheduler_init_result.engine_info_bootstrap_server = (
             engine_info_bootstrap_server
         )
@@ -1411,6 +1428,14 @@ class Engine(EngineScoreMixin, EngineBase):
             startup_complete = True
         finally:
             if not startup_complete and isinstance(tokenizer_manager, TokenizerManager):
+                if (
+                    envs.SGLANG_MM_PREWARM_POOL.get()
+                    and tokenizer_manager.mm_processor is not None
+                ):
+                    try:
+                        tokenizer_manager.mm_processor.shutdown()
+                    except Exception:
+                        logger.exception("Failed to stop the multimodal processor")
                 tokenizer_manager.cuda_vmm_feature_transport.shutdown()
 
         return (

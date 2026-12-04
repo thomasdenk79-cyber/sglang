@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import logging
@@ -52,6 +54,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     _cuda_host_unregister,
     get_allocator_from_storage,
     make_kernel_ptr_table,
+    host_copy_unit,
 )
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
@@ -424,22 +427,28 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.layout_dim = self.token_stride_size * self.layer_num
 
         alloc_func = ALLOC_MEMORY_FUNCS[self._transfer_device.type]
-        buffer = alloc_func(
-            dims,
-            dtype=self.dtype,
-            device=self.device,
-            pin_memory=self.pin_memory,
-            allocator=self.allocator,
-            registration_granularity_bytes=(
-                # page_unified's block carries both components, so its page is
-                # twice page_size * layout_dim.
-                self.page_unified_layout.bytes_per_page
-                if self.layout == "page_unified"
-                else self.page_size * self.layout_dim
-                if self.layout in ("page_first", "page_first_direct")
-                else None
-            ),
-        )
+        # Staged memcpy writes one page per copy. If each half is page-aligned,
+        # a prepin arena piece edge between pages is safe in K and V.
+        unit = None
+        if self.layout == "page_first" and self.size % self.page_size == 0:
+            unit = self.page_size * self.layout_dim
+        with host_copy_unit(unit):
+            buffer = alloc_func(
+                dims,
+                dtype=self.dtype,
+                device=self.device,
+                pin_memory=self.pin_memory,
+                allocator=self.allocator,
+                registration_granularity_bytes=(
+                    # page_unified's block carries both components, so its page is
+                    # twice page_size * layout_dim.
+                    self.page_unified_layout.bytes_per_page
+                    if self.layout == "page_unified"
+                    else self.page_size * self.layout_dim
+                    if self.layout in ("page_first", "page_first_direct")
+                    else None
+                ),
+            )
         return buffer
 
     def _init_write_back_staging_buffers(self, buffer_info, write_back_staging):

@@ -1,8 +1,11 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import gc
 import logging
 import math
+import os
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
@@ -19,6 +22,7 @@ from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.hybrid_arch import (
     hybrid_gdn_config,
     hybrid_kda_config,
+    kimi_linear_config,
     mambaish_config,
 )
 from sglang.srt.configs.model_config import (
@@ -46,6 +50,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import resolve_linear_attn_verify_backend
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
+    get_qsa_kv_cache_quant_method,
     resolve_kv_cache_quant,
 )
 from sglang.srt.mem_cache.allocation_sizing import (
@@ -87,6 +92,7 @@ from sglang.srt.mem_cache.memory_pool import (
     PageMajorMHATokenToKVPool,
     ReqToTokenPool,
     UnlimitedOCRV2KVPool,
+    conv_window_dedup_enabled,
     get_minimax_sparse_index_dtype,
     spec_intermediate_bytes_per_req,
 )
@@ -553,7 +559,15 @@ class KVCacheConfigurator:
         quant_name = resolve_kv_cache_quant(self.kv_cache_dtype_str)
         if quant_name is None:
             return None
-        quant_method = get_kv_cache_quant_method(
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+        # QSA pools are read only through the QSA backend's dequantizing gathers.
+        factory = (
+            get_qsa_kv_cache_quant_method
+            if is_qwen_qsa(self.model_config.hf_config)
+            else get_kv_cache_quant_method
+        )
+        quant_method = factory(
             quant_name,
             num_layers=num_layers,
             device=self.device,
@@ -1764,6 +1778,18 @@ class KVCacheConfigurator:
         max_num_reqs: int,
         req_to_token_row_width: int,
     ) -> ReqToTokenPool:
+        # DSPARK/DFLASH commit routes through the backend fold (KDA-only); a
+        # non-KDA model there would scatter a None intermediate_ssm and crash.
+        _algo = (get_spec().speculative_algorithm or "").upper()
+        if (
+            get_exec().mamba.enable_linear_replayssm_spec
+            and _algo in ("DSPARK", "DFLASH")
+            and kimi_linear_config(self.model_config) is None
+        ):
+            raise ValueError(
+                "--enable-linear-replayssm-spec with DSPARK/DFLASH requires a KDA "
+                "(kimi_linear) model; got a non-KDA model."
+            )
         req_to_token_pool = HybridReqToTokenPool(
             size=max_num_reqs,
             mamba_size=get_schedule().max_mamba_cache_size,
@@ -1963,6 +1989,7 @@ class KVCacheConfigurator:
             elif self.mambaish_config:
                 token_to_kv_pool = self._build_hybrid_linear_kv_pool(
                     max_total_num_tokens=sizes.max_total_num_tokens,
+                    max_running_requests=sizes.max_running_requests,
                     req_to_token_pool=req_to_token_pool,
                     state_pool=None if state is None else state.pool,
                     mha_pool_class=mha_pool_class,
@@ -2867,6 +2894,7 @@ class KVCacheConfigurator:
         self,
         *,
         max_total_num_tokens: int,
+        max_running_requests: int,
         req_to_token_pool: ReqToTokenPool,
         state_pool,
         mha_pool_class: type,
@@ -2989,6 +3017,14 @@ class KVCacheConfigurator:
             extra_args["use_mla"] = self.use_mla_backend
         else:
             pool_class = QSATokenToKVPool
+            if (
+                hasattr(quant_method, "ensure_global_scale_rows")
+                and full_attention_layer_ids
+            ):
+                # QSA NVFP4 KV: writes index the global scales by model layer id.
+                quant_method.ensure_global_scale_rows(
+                    max(full_attention_layer_ids) + 1
+                )
             qsa_ring_size = get_qsa_pending_ring_size(
                 qsa_profile.compress_ratio,
                 max_speculative_num_draft_tokens() or 1,
@@ -3632,6 +3668,40 @@ class KVCacheConfigurator:
             )
         return config
 
+    def _none_mode_intermediate_sizes(self, num_layers: int) -> tuple[int, int] | None:
+        if not (
+            envs.SGLANG_OPT_MAMBA_NONE_MODE_SIZING.get()
+            and get_exec().mamba.gdn_mtp_cache_mode == "none"
+            and self.hybrid_gdn_config is not None
+        ):
+            return None
+        params = self.mambaish_config.mamba2_cache_params
+        num_draft_tokens = max_speculative_num_draft_tokens()
+        assert num_draft_tokens is not None
+        dedup = (
+            not params.shape.disable_conv_window_dedup
+            and conv_window_dedup_enabled(
+                is_npu=self.device == "npu",
+                is_cpu=self.device == "cpu",
+                speculative_eagle_topk=get_spec().speculative_eagle_topk,
+                is_kda=params.is_kda,
+            )
+        )
+        window_len = params.shape.conv_kernel - 1
+        conv_dims = sum(math.prod(shape) // window_len for shape in params.shape.conv)
+        conv_columns = (
+            num_draft_tokens + window_len - 1 if dedup else num_draft_tokens * window_len
+        )
+        conv_bytes = num_layers * conv_dims * conv_columns * params.dtype.conv.itemsize
+        # FlashInfer recovery keeps post-conv q/k/v and two per-value-head gates.
+        recovery_bytes = (
+            num_layers
+            * num_draft_tokens
+            * (conv_dims + 2 * params.shape.temporal[0])
+            * self.model_dtype.itemsize
+        )
+        return conv_bytes + recovery_bytes, conv_bytes
+
     def _linear_lossless_verify_enabled(self) -> bool:
         """Whether GDN target-verify keeps (u, k, g) tuples instead of snapshots.
 
@@ -3678,6 +3748,18 @@ class KVCacheConfigurator:
         difference as idle memory instead of KV cache, so ask memory_pool, which
         owns the allocation, for the real size.
         """
+        none_mode_sizes = getattr(self, "_none_mode_sizes", None)
+        if none_mode_sizes is not None:
+            # SGLANG_OPT_MAMBA_NONE_MODE_SIZING: gdn_mtp_cache_mode=none keeps
+            # only conv windows and recovery inputs per request (+ padding row).
+            per_req_bytes, padding_bytes = none_mode_sizes
+            new_bytes = per_req_bytes * (n_slots - 1) + padding_bytes
+            logger.info(
+                "Mamba none-mode intermediate reservation: old=%d bytes, new=%d bytes",
+                stage_per_req * n_slots * get_spec().speculative_num_draft_tokens,
+                new_bytes,
+            )
+            return new_bytes
         if not self._linear_lossless_verify_enabled():
             return stage_per_req * n_slots * get_spec().speculative_num_draft_tokens
         per_req = spec_intermediate_bytes_per_req(
@@ -3917,6 +3999,13 @@ class KVCacheConfigurator:
             assert get_spec().speculative_num_draft_tokens is not None
             assert get_schedule().max_running_requests is not None
 
+        none_mode_sizes = (
+            self._none_mode_intermediate_sizes(max_stage_mamba_layers)
+            if has_spec_dec and not replayssm_active
+            else None
+        )
+        self._none_mode_sizes = none_mode_sizes
+
         if get_schedule().max_mamba_cache_size is not None:
             # Use explicitly set max_mamba_cache_size
             get_context().override(
@@ -3976,28 +4065,35 @@ class KVCacheConfigurator:
                     1, get_schedule().max_running_requests // self.attn_dp_size
                 )
                 # Joint solve: main_state + intermediate = mamba_budget
-                max_mamba_cache_size = int(
-                    (mamba_budget_bytes - per_req * (1 + D) - extra_per_slot)
-                    // (per_req * (1 + D / ratio) + extra_per_slot)
-                )
-                if self._linear_lossless_verify_enabled():
-                    # The solve prices each running request's verify scratch as
-                    # D full-state snapshots; the tuple verify needs far less.
-                    # Spend the difference on slots while they still cap the
-                    # running requests (ratio slots each, up to max_reqs) and
-                    # leave the rest to the KV cache, so neither shrinks.
-                    capped_reqs = min(max_reqs, max_mamba_cache_size // ratio)
-                    tuple_row = self._spec_intermediate_bytes(
-                        1, per_req, pp_layer_scale
+                if none_mode_sizes is not None:
+                    intermediate_per_req, padding_bytes = none_mode_sizes
+                    max_mamba_cache_size = int(
+                        (mamba_budget_bytes - per_req - padding_bytes - extra_per_slot)
+                        // (per_req + extra_per_slot + intermediate_per_req / ratio)
                     )
-                    freed = (capped_reqs + 1) * (per_req * D - tuple_row)
-                    extra_reqs = min(
-                        max_reqs - capped_reqs,
-                        freed // (ratio * (per_req + extra_per_slot) + tuple_row),
+                else:
+                    max_mamba_cache_size = int(
+                        (mamba_budget_bytes - per_req * (1 + D) - extra_per_slot)
+                        // (per_req * (1 + D / ratio) + extra_per_slot)
                     )
-                    max_mamba_cache_size = max(
-                        max_mamba_cache_size, ratio * (capped_reqs + extra_reqs)
-                    )
+                    if self._linear_lossless_verify_enabled():
+                        # The solve prices each running request's verify scratch as
+                        # D full-state snapshots; the tuple verify needs far less.
+                        # Spend the difference on slots while they still cap the
+                        # running requests (ratio slots each, up to max_reqs) and
+                        # leave the rest to the KV cache, so neither shrinks.
+                        capped_reqs = min(max_reqs, max_mamba_cache_size // ratio)
+                        tuple_row = self._spec_intermediate_bytes(
+                            1, per_req, pp_layer_scale
+                        )
+                        freed = (capped_reqs + 1) * (per_req * D - tuple_row)
+                        extra_reqs = min(
+                            max_reqs - capped_reqs,
+                            freed // (ratio * (per_req + extra_per_slot) + tuple_row),
+                        )
+                        max_mamba_cache_size = max(
+                            max_mamba_cache_size, ratio * (capped_reqs + extra_reqs)
+                        )
                 get_context().override(
                     "mamba_pool.memory_budget_spec",
                     max_mamba_cache_size=max_mamba_cache_size,

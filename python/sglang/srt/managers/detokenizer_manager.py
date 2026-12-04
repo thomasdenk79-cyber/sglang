@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -490,6 +492,10 @@ def run_detokenizer_process(
     detokenizer_manager_class=DetokenizerManager,
 ):
     kill_itself_when_parent_died()
+    if os.environ.get("SGLANG_IMPORT_GC_OFF", "0") == "1":
+        import gc
+
+        gc.enable()  # Its imports ran with GC off
     setproctitle.setproctitle("sglang::detokenizer")
     load_plugins()
     configure_logger(server_args)

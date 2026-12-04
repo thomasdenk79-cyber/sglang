@@ -484,6 +484,26 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
     logger.info("FlashInfer autotune completed.")
 
 
+def should_replay_autotune_cache(
+    *,
+    reuse_cache: bool,
+    loaded: object,
+    sync_group: Optional[torch.distributed.ProcessGroup],
+) -> bool:
+    """Skip profiling when a valid tactic cache was loaded (opt-in).
+
+    ``loaded`` is ``load_configs``'s result: ``False`` when the file's metadata
+    does not match this environment. Single-rank only: ranks must agree on
+    whether they profile, and tuning is what keeps their tactics in sync.
+    """
+    return (
+        envs.SGLANG_STARTUP_AUTOTUNE_REPLAY.get()
+        and reuse_cache
+        and loaded is True
+        and sync_group is None
+    )
+
+
 @contextlib.contextmanager
 def _managed_cache_autotune():
     """Tune into this rank's managed store, agreeing on winners across TP.
@@ -544,8 +564,19 @@ def _json_cache_autotune(model_runner: ModelRunner):
     # autotune(cache=...) clears all file-loaded tactics on entry, which would drop
     # the target's tactics when the draft worker loads; load and save them by hand.
     tuner = AutoTuner.get()
+    loaded = None
     if reuse_cache and autotune_cache.is_file():
-        tuner.load_configs(str(autotune_cache))
+        loaded = tuner.load_configs(str(autotune_cache))
+    replay = should_replay_autotune_cache(
+        reuse_cache=reuse_cache, loaded=loaded, sync_group=sync_group
+    )
+    if replay:
+        log_info_on_rank0(
+            logger,
+            "FlashInfer autotune: replaying cached tactics without profiling "
+            "(SGLANG_STARTUP_AUTOTUNE_REPLAY=1); uncovered shapes use the "
+            "default tactic.",
+        )
     mega_context = empty_context()
     if (
         get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
@@ -569,8 +600,9 @@ def _json_cache_autotune(model_runner: ModelRunner):
         )
     with (
         _autotune_process_group(sync_group),
+        # autotune(False) replays loaded tactics without profiling.
         autotune(
-            True,
+            not replay,
             cache=None if reuse_cache else str(autotune_cache),
             skip_ops=skip_ops,
         ),
@@ -578,7 +610,7 @@ def _json_cache_autotune(model_runner: ModelRunner):
         mega_context,
     ):
         yield
-    if reuse_cache:
+    if reuse_cache and not replay:
         tuner.save_configs(str(autotune_cache))
 
 

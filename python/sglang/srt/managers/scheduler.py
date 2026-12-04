@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -38,6 +40,7 @@ from typing import (
     Union,
 )
 
+from sglang._front_timing import front_phase
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -371,6 +374,9 @@ from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_o
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
+from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+    graph_capture_gc_phase,
+)
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
@@ -629,6 +635,7 @@ class Scheduler(
 
         # Init tokenizer
         self.init_tokenizer()
+        front_phase("tokenizer_processor_done")
 
         # Init moe config and GEMM config (FP8 GEMM, etc.)
         self.init_moe_gemm_config()
@@ -1235,9 +1242,13 @@ class Scheduler(
     @torch.no_grad()
     def init_all_cuda_graphs(self):
         """Capture cuda graphs for all workers."""
-        self.tp_worker.init_cuda_graphs()
-        if self.draft_worker is not None:
-            self.draft_worker.init_cuda_graphs()
+        validate = getattr(self.draft_worker, "validate_dl_length_storage", None)
+        if validate is not None:
+            validate()
+        with graph_capture_gc_phase():
+            self.tp_worker.init_cuda_graphs()
+            if self.draft_worker is not None:
+                self.draft_worker.init_cuda_graphs()
 
     def init_model_worker(self):
         # Load model weights.
@@ -3958,6 +3969,12 @@ class Scheduler(
 
         # Expected here too: the grammar queue holds it before it is queued.
         self.invariant_checker.expect_output(req)
+        error_msg = self._vt_grammar_refusal(req)
+        if error_msg is not None:
+            req.set_finish_with_abort(error_msg)
+            self._add_request_to_queue(req)
+            return
+
         added_to_grammar_queue = self.grammar_manager.process_req_with_grammar(req)
         if not added_to_grammar_queue:
             self._add_request_to_queue(req)
@@ -3976,6 +3993,31 @@ class Scheduler(
         # grammar queue holds back is enqueued (and matched) steps later, so take
         # the same match here or the stages' trees drift apart in between.
         req.init_next_round_input(self.tree_cache, cow_mamba=False)
+    def _vt_grammar_refusal(self, req: Req) -> Optional[str]:
+        # Grammar-constrained requests run on the 2-D draft VT path (SGLANG_RND_VT_GRAMMAR=1, the default).
+        # SGLANG_RND_VT_GRAMMAR=0 (read and checked when the draft worker starts) keeps the legacy refusal: such a
+        # request alone gets an error, before it is queued.
+        refuse = getattr(self, "_vt_grammar_refuse", None)
+        if refuse is None:
+            inner = getattr(self.draft_worker, "draft_worker", None) if self.draft_worker is not None else None
+            refuse = self._vt_grammar_refuse = bool(getattr(inner, "_vt_enabled", False)) and not bool(
+                getattr(inner, "_vt_grammar", True)
+            )
+        if not refuse:
+            return None
+        params = req.sampling_params
+        if (
+            params.json_schema is None
+            and params.regex is None
+            and params.ebnf is None
+            and params.structural_tag is None
+            and not getattr(self.grammar_manager, "_enable_strict_thinking", False)
+        ):
+            return None
+        return (
+            "Grammar-constrained generation (response_format, forced or strict tool calls) is not available "
+            "while the 2-D VT path is on; restart this entry with STACK_D=0 to use it."
+        )
 
     def handle_batch_generate_request(
         self,
@@ -7637,6 +7679,7 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
+    front_phase("child_imports_done")
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.
@@ -7682,6 +7725,17 @@ def run_scheduler_process(
     try:
         scheduler = Scheduler(server_args, port_args)
         get_foundry_adapter().log_init_summary()
+
+        # Finish loading the PLE table before reporting ready.
+        from sglang.srt.model_loader import ple_defer
+
+        ple_defer.wait_all("scheduler ready")
+
+        # oea-sd: every CUDA graph of this process (target, draft, adaptive states) is captured now, so the OEA control
+        # thread may read its control file (it synchronizes the device, which would break a capture).
+        from sglang.srt.layers.moe.oea_prologue import mark_serving
+
+        mark_serving()
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())

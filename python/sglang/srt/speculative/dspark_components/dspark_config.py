@@ -52,6 +52,15 @@ def builds_confidence_head(draft_hf_config: Any) -> bool:
     return True
 
 
+def _runtime_draft_model_override_args() -> str:
+    draft_override = get_spec().speculative_draft_model_override_args
+    return (
+        draft_override
+        if draft_override is not None
+        else get_model().json_model_override_args
+    )
+
+
 def draft_uses_compressed_kv_attention() -> bool:
     from sglang.srt.configs.model_config import uses_compressed_kv_attention
     from sglang.srt.hf_transformers import get_config
@@ -63,7 +72,7 @@ def draft_uses_compressed_kv_attention() -> bool:
         draft_model_path,
         trust_remote_code=get_model().trust_remote_code,
         revision=get_spec().speculative_draft_model_revision,
-        model_override_args=json.loads(get_model().json_model_override_args),
+        model_override_args=json.loads(_runtime_draft_model_override_args()),
         model_config_parser=get_model().model_config_parser,
     )
     return draft_hf_config is not None and uses_compressed_kv_attention(draft_hf_config)
@@ -172,7 +181,11 @@ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfi
         resolving.speculative_draft_model_path,
         trust_remote_code=resolving.trust_remote_code,
         revision=resolving.speculative_draft_model_revision,
-        model_override_args=json.loads(resolving.json_model_override_args),
+        model_override_args=json.loads(
+            resolving.speculative_draft_model_override_args
+            if resolving.speculative_draft_model_override_args is not None
+            else resolving.json_model_override_args
+        ),
     )
     if _cfg_get(draft_hf_config, "architectures", []) == ["DSparkMiniMaxDraftModel"]:
         from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark

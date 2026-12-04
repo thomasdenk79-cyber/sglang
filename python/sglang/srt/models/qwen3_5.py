@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2025 Qwen Team
 # Copyright 2025 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,6 +20,21 @@ import logging
 from typing import Iterable, Optional, Set, Tuple, Union
 
 import torch
+import os as _os
+
+_GDN_BA_TRITON_GEMV = _os.environ.get("SGLANG_GDN_BA_TRITON_GEMV", "0") == "1"
+# R5: the GDN projections write mixed_qkv/z and b/a in the consumer layout, so
+# the per-layer fused split/reshape/cat kernel disappears (36 launches / verify
+# step). R2: a/b are written straight into the RecoverSSM stash, so the two
+# per-layer stash copies disappear. Both are output-destination changes only --
+# same GEMV, same accumulation order, same scales, same bf16 rounding.
+_GDN_PROJ_DIRECT_LAYOUT = _os.environ.get("SGLANG_GDN_PROJ_DIRECT_LAYOUT", "0") == "1"
+_GDN_AB_STASH_DIRECT = _os.environ.get("SGLANG_GDN_AB_STASH_DIRECT", "0") == "1"
+# H1-B: the GDN gated RMSNorm over the attention output is 192 one-warp CTAs
+# (~1.9 us) whose only consumer is the out_proj GEMV, which re-reads the same
+# rows anyway. Fold it into that GEMV's A-load; see
+# `Fp8LinearMethod.apply_norm_gated`.
+_NORM_INTO_GEMV = _os.environ.get("SGLANG_NORM_INTO_GEMV", "0") == "1"
 import torch.nn as nn
 import triton
 from safetensors.torch import load_file
@@ -101,7 +118,7 @@ from sglang.srt.layers.quantization.unquant import (
 from sglang.srt.layers.quantization.utils import validate_quant_param_compatibility
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
-from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.rotary_embedding import MRotaryEmbedding, get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.layers.utils.layer_list import make_pp_layers
@@ -181,6 +198,10 @@ _hip_use_alt_stream = get_bool_env_var("SGLANG_ALT_STREAM") and _is_hip
 _gdn_use_alt_stream = _is_cuda or (
     get_bool_env_var("SGLANG_GDN_QKVZ_BA_ALT_STREAM", "False") and _hip_use_alt_stream
 )
+# SGLANG_GDN_ALT_STREAM=0 forces the in_proj_ba projection onto the main stream
+# (no multi-stream branch inside the CUDA graph).
+_gdn_use_alt_stream = _gdn_use_alt_stream and _os.environ.get("SGLANG_GDN_ALT_STREAM", "1") == "1"
+_GDN_FRONT_OVERLAP = envs.SGLANG_OPT_GDN_FRONT_OVERLAP.get()
 _qknorm_use_alt_stream = _is_cuda or (
     get_bool_env_var("SGLANG_QK_NORM_ALT_STREAM", "False") and _hip_use_alt_stream
 )
@@ -340,6 +361,8 @@ if _is_npu:
 
 
 class Qwen3_5GatedDeltaNet(nn.Module):
+    _nvfp4_split = None
+
     def __init__(
         self,
         config: Qwen3_5TextConfig,
@@ -931,7 +954,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.alt_stream.wait_stream(current_stream)
             projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
             with torch.cuda.stream(self.alt_stream):
-                projected_states_ba, _ = self.in_proj_ba(hidden_states)
+                projected_states_ba = self._in_proj_ba_skinny(hidden_states)
             current_stream.wait_stream(self.alt_stream)
         elif self._fused_input_proj_cpu_enabled.value:
             projected_states_qkvz, projected_states_ba = (
@@ -944,8 +967,26 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
         else:
             projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
-            projected_states_ba, _ = self.in_proj_ba(hidden_states)
+            projected_states_ba = self._in_proj_ba_skinny(hidden_states)
         return projected_states_qkvz, projected_states_ba
+
+    def _in_proj_ba_skinny(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # in_proj_ba is a [2*num_v_heads, hidden] (tiny-N) BF16 GEMM; cuBLAS picks a
+        # ~40us kernel for it at decode/verify widths. Route it through the Triton
+        # skinny GEMV when SGLANG_GDN_BA_TRITON_GEMV=1 (same BF16 math).
+        if (
+            _GDN_BA_TRITON_GEMV
+            and hidden_states.dim() == 2
+            and hidden_states.shape[0] <= 16
+            and hidden_states.dtype == torch.bfloat16
+            and self.in_proj_ba.weight.dtype == torch.bfloat16
+            and getattr(self.in_proj_ba, "bias", None) is None
+        ):
+            from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv
+
+            return bf16_gemv(hidden_states, self.in_proj_ba.weight)
+        projected_states_ba, _ = self.in_proj_ba(hidden_states)
+        return projected_states_ba
 
     def _forward_input_proj_fused_quant_amd(self, hidden_states):
         """AMD-only variant for the fused AR+RMSNorm+per-group-quant path.
@@ -973,12 +1014,187 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self.alt_stream.wait_stream(current_stream)
             projected_states_qkvz, _ = self.in_proj_qkvz(hs_qkvz)
             with torch.cuda.stream(self.alt_stream):
-                projected_states_ba, _ = self.in_proj_ba(hs_bf16)
+                projected_states_ba = self._in_proj_ba_skinny(hs_bf16)
             current_stream.wait_stream(self.alt_stream)
         else:
             projected_states_qkvz, _ = self.in_proj_qkvz(hs_qkvz)
-            projected_states_ba, _ = self.in_proj_ba(hs_bf16)
+            projected_states_ba = self._in_proj_ba_skinny(hs_bf16)
         return projected_states_qkvz, projected_states_ba
+
+    # ---- direct-layout GDN projection (SGLANG_GDN_PROJ_DIRECT_LAYOUT) -------
+    #
+    # The contiguous checkpoint layout makes `fused_qkvzba_split_reshape_cat_
+    # contiguous` a pure row compaction: mixed_qkvz is [all_q | all_k | all_v |
+    # all_z] and the consumers want [all_q | all_k | all_v] and z as two
+    # separately row-contiguous tensors; mixed_ba is [all_b | all_a] and the
+    # consumers want b and a. No head is reordered. So the two projections can
+    # write those four buffers directly with a two-destination store, and the
+    # copy kernel is not needed at all.
+
+    def _direct_layout_ok(self) -> bool:
+        """Whether this layer can run the direct-layout projection at all.
+
+        Static (weight/config) part only; the per-call shape checks live in
+        `_forward_input_proj_direct`. Cached because it is asked once per layer
+        per forward.
+        """
+        ok = getattr(self, "_direct_layout_ok_cached", None)
+        if ok is not None:
+            return ok
+        ok = (
+            _is_cuda
+            and not _is_npu
+            and not _is_cpu
+            and not _use_aiter
+            and self._fused_in_proj_weight is None
+            and not self._fused_input_proj_cpu_enabled.value
+            and self.num_k_heads > 0
+            and self.num_v_heads % self.num_k_heads == 0
+            and self.num_v_heads // self.num_k_heads in _GDN_FUSED_QKVZBA_RATIOS
+            and self.attn_tp_size == 1
+            # b/a: the Triton skinny BF16 GEMV, which takes out=/out2=.
+            and _GDN_BA_TRITON_GEMV
+            and self.in_proj_ba.weight.dtype == torch.bfloat16
+            and getattr(self.in_proj_ba, "bias", None) is None
+            and self.in_proj_ba.weight.shape[0] == 2 * self.num_v_heads
+            # q/k/v/z: the W8A16 Triton GEMV behind Fp8LinearMethod.
+            and getattr(self.in_proj_qkvz.quant_method, "apply_into_split", None)
+            is not None
+            and getattr(self.in_proj_qkvz, "bias", None) is None
+            and self.in_proj_qkvz.weight.shape[-1]
+            == 2 * self.key_dim + 2 * self.value_dim
+        )
+        self._direct_layout_ok_cached = ok
+        return ok
+
+    def _gdn_ab_stash_out(self, forward_batch: ForwardBatch, num_tokens: int):
+        """(a, b) destinations inside the RecoverSSM stash, or None.
+
+        Only a FlashInfer-recovery target-verify has one; every other mode (and
+        every other backend) gets None and keeps its own a/b allocation.
+        """
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        backend = get_attn_backend()
+        backend = getattr(backend, "linear_attn_backend", backend)
+        fn = getattr(backend, "gdn_ab_stash_out", None)
+        if fn is None:
+            return None
+        return fn(
+            self.attn,
+            forward_batch,
+            num_tokens,
+            self.in_proj_ba.weight.dtype,
+            self.in_proj_ba.weight.device,
+        )
+
+    def _direct_use_alt(self, num_tokens: int) -> bool:
+        """Whether `_forward_input_proj_direct` splits qkvz and b/a over two streams."""
+        # Same dual-stream gate as `_forward_input_proj`, including the
+        # TC-piecewise prefill graph which forces the threshold to 0.
+        dual_stream_threshold = (
+            0 if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE) else 1024
+        )
+        return (
+            self.alt_stream is not None
+            and get_is_capture_mode()
+            and num_tokens < dual_stream_threshold
+            and _gdn_use_alt_stream
+        )
+
+    def front_gate_stream(self, num_tokens: int) -> Optional[torch.cuda.Stream]:
+        """Stream for this layer's attention combine gate, or None to keep it inline.
+
+        Only a direct projection that runs on two streams joins the alt stream
+        before the MLP seam reads the gate partials, so only that case says yes.
+        """
+        if not (
+            _GDN_FRONT_OVERLAP
+            and _GDN_PROJ_DIRECT_LAYOUT
+            and 0 < num_tokens <= 16
+            and self._direct_layout_ok()
+            and self._direct_use_alt(num_tokens)
+        ):
+            return None
+        return self.alt_stream
+
+    def _forward_input_proj_direct(self, hidden_states: torch.Tensor, ab_out, forward_batch=None):
+        """Project straight into (mixed_qkv, z, b, a); None if not applicable."""
+        if not self._direct_layout_ok():
+            return None
+        if (
+            hidden_states.dim() != 2
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.shape[0] > 16
+            or hidden_states.shape[0] == 0
+        ):
+            return None
+        num_tokens = hidden_states.shape[0]
+        qkv_dim = 2 * self.key_dim + self.value_dim
+        dev, dt = hidden_states.device, hidden_states.dtype
+        mixed_qkv = torch.empty((num_tokens, qkv_dim), dtype=dt, device=dev)
+        z = torch.empty(
+            (num_tokens, self.num_v_heads, self.head_v_dim), dtype=dt, device=dev
+        )
+        if ab_out is not None:
+            a, b = ab_out
+        else:
+            b = torch.empty((num_tokens, self.num_v_heads), dtype=dt, device=dev)
+            a = torch.empty_like(b)
+
+        # b/a first when it goes to the alt stream: the qkvz launch on the main
+        # stream is the long pole, exactly as in `_forward_input_proj`.
+        from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv
+
+        def _run_ba():
+            bf16_gemv(
+                hidden_states,
+                self.in_proj_ba.weight,
+                out=b,
+                out2=a,
+                split_n=self.num_v_heads,
+            )
+
+        def _run_qkvz() -> bool:
+            z_flat = z.view(num_tokens, -1)
+            if self._nvfp4_split is not None and self._nvfp4_split(
+                forward_batch, self.in_proj_qkvz, hidden_states, mixed_qkv, z_flat, qkv_dim
+            ):
+                return True
+            return self.in_proj_qkvz.quant_method.apply_into_split(
+                self.in_proj_qkvz,
+                hidden_states,
+                mixed_qkv,
+                z_flat,
+                qkv_dim,
+            )
+
+        if self._direct_use_alt(num_tokens) and _GDN_FRONT_OVERLAP:
+            # Measured: b/a's 3 CTAs on the alt stream start ~26 us late, behind the
+            # qkvz wave; on the main stream their PDL launch goes first.
+            current_stream = torch.cuda.current_stream()
+            self.alt_stream.wait_stream(current_stream)
+            with torch.cuda.stream(self.alt_stream):
+                written = _run_qkvz()
+            _run_ba()
+            # Also joins the combine gate forked by `front_gate_stream`.
+            current_stream.wait_stream(self.alt_stream)
+        elif self._direct_use_alt(num_tokens):
+            current_stream = torch.cuda.current_stream()
+            self.alt_stream.wait_stream(current_stream)
+            written = _run_qkvz()
+            with torch.cuda.stream(self.alt_stream):
+                _run_ba()
+            current_stream.wait_stream(self.alt_stream)
+        else:
+            written = _run_qkvz()
+            _run_ba()
+        if not written:
+            # The qkvz projection could not take the GEMV path (an unexpected
+            # dtype/width); fall back to the untouched control flow. b/a were
+            # already written, but the fallback overwrites them.
+            return None
+        return mixed_qkv, z, b, a
 
     def forward(
         self,
@@ -991,6 +1207,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         2. Core attention (custom op)
         3. Output projection
         """
+        ab_out = None
+        if (
+            (_GDN_AB_STASH_DIRECT or _GDN_PROJ_DIRECT_LAYOUT)
+            and _is_cuda
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.dim() == 2
+        ):
+            if _GDN_AB_STASH_DIRECT:
+                ab_out = self._gdn_ab_stash_out(forward_batch, hidden_states.shape[0])
+            if _GDN_PROJ_DIRECT_LAYOUT:
+                direct = self._forward_input_proj_direct(hidden_states, ab_out, forward_batch)
+                if direct is not None:
+                    return self._forward_core(forward_batch, *direct)
+
         projected_states_qkvz, projected_states_ba = self._forward_input_proj(
             hidden_states
         )
@@ -1044,6 +1274,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 num_v_heads_tp,
                 self.head_k_dim,
                 self.head_v_dim,
+                out_a=None if ab_out is None else ab_out[0],
+                out_b=None if ab_out is None else ab_out[1],
             )
         else:
             query, key, value, z, b, a = self.fix_query_key_value_ordering(
@@ -1057,6 +1289,32 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
+        return self._forward_core(
+            forward_batch,
+            mixed_qkv,
+            z,
+            b,
+            a,
+            use_fused_proj_conv=use_fused_proj_conv,
+            use_strided_prefill_z=use_strided_prefill_z,
+        )
+
+    def _forward_core(
+        self,
+        forward_batch,
+        mixed_qkv,
+        z,
+        b,
+        a,
+        *,
+        use_fused_proj_conv: bool = False,
+        use_strided_prefill_z: bool = False,
+    ):
+        """Core attention + gated norm + output projection.
+
+        Split out of `forward` so the direct-layout projection can hand over the
+        same four tensors without duplicating the tail.
+        """
         attn_result = self.attn(
             forward_batch,
             mixed_qkv=mixed_qkv,
@@ -1101,6 +1359,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 quant_heads=nv,
             )
             return self.out_proj(fp8)[0]
+        if not use_strided_prefill_z:
+            fused = self._norm_out_proj_fused(core_attn_out, z, z_shape_og)
+            if fused is not None:
+                return fused
 
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
@@ -1111,6 +1373,54 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         output, _ = self.out_proj(core_attn_out)
         return output
+
+    def _norm_out_proj_fused(self, core_attn_out, z, z_shape_og):
+        """out_proj with the gated RMSNorm folded into its A-load, or None.
+
+        `core_attn_out` / `z` arrive as [rows, head_v_dim] (the norm's own 2-D
+        view, `rows = tokens * num_v_heads`). The out_proj GEMV wants
+        [tokens, num_v_heads * head_v_dim]; since both tensors are row-major
+        and contiguous, that is the same bytes, and each contiguous
+        `head_v_dim` slice of a GEMV row is exactly one norm group.
+        """
+        if not (_NORM_INTO_GEMV and _is_cuda) or len(z_shape_og) != 3:
+            return None
+        apply_norm = getattr(self.out_proj.quant_method, "apply_norm_gated", None)
+        if apply_norm is None:
+            return None
+        g = self.head_v_dim
+        if (
+            self.out_proj.tp_size != 1
+            or getattr(self.out_proj, "use_decode_attn_tp", False)
+            or self.out_proj.bias is not None
+            or self.norm.group_size is not None
+            or not self.norm.norm_before_gate
+            or self.norm.bias is not None
+            or self.norm.weight.shape != (g,)
+            or core_attn_out.dim() != 2
+            or core_attn_out.shape[1] != g
+            or core_attn_out.shape != z.shape
+            or not core_attn_out.is_contiguous()
+            or not z.is_contiguous()
+        ):
+            return None
+        act = getattr(self.norm, "activation", "swish")
+        if act not in ("swish", "silu", "sigmoid"):
+            return None
+        tokens = z_shape_og[0]
+        k = z_shape_og[1] * z_shape_og[2]
+        if core_attn_out.shape[0] != tokens * z_shape_og[1]:
+            return None
+        out = apply_norm(
+            self.out_proj,
+            core_attn_out.view(tokens, k),
+            z.view(tokens, k),
+            self.norm.weight,
+            g,
+            self.norm.eps,
+            act == "sigmoid",
+        )
+        return out
 
 
 class Qwen3_5LinearDecoderLayer(nn.Module):
@@ -1253,6 +1563,35 @@ def _refreshes_rope_cos_sin(
     return owned_by_stage and first_in_stage
 
 
+def _fused_mrope_kwargs(rotary_emb, positions) -> Optional[dict]:
+    """Kernel kwargs for `positions`: {} for 1D, None when it must not fuse.
+
+    None means the caller falls back to the unfused RoPE path; it is not an
+    error. Anything the fused kernel does not implement must return None rather
+    than let [3, T] positions reach 1D indexing, which reads the temporal row
+    and silently drops height/width.
+    """
+    if positions.ndim == 1:
+        return {}
+    if positions.ndim != 2 or positions.shape[0] != 3:
+        return None
+    if not isinstance(rotary_emb, MRotaryEmbedding):
+        return None
+    if rotary_emb.mrope_interleaved_glm:
+        return None
+    mrope_section = rotary_emb.mrope_section
+    if not mrope_section or len(mrope_section) != 3:
+        return None
+    if sum(mrope_section) != rotary_emb.rotary_dim // 2:
+        return None
+    if positions.stride(1) != 1:
+        return None
+    return {
+        "mrope_section": list(mrope_section),
+        "mrope_interleaved": bool(rotary_emb.mrope_interleaved),
+    }
+
+
 class Qwen3_5AttentionDecoderLayer(nn.Module):
     """Qwen3.5 Decoder Layer with Full Attention."""
 
@@ -1367,8 +1706,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         ):
             quant_config.init_kv_cache(self.attn, prefix, qkv_proj=self.qkv_proj)
 
-        # Dense MLP for non-MoE variant
-        if config.model_type == "qwen3_5_text":
+        # Dense MLP for the variant without routed experts
+        if not config.num_experts:
             self.mlp = Qwen2MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -1460,7 +1799,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         k = k_by_head.view(k.shape)
         return q, k
 
-    def forward_prepare_cuda_fused(self, positions, hidden_states):
+    def forward_prepare_cuda_fused(self, positions, hidden_states, mrope_kwargs=None):
         """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave."""
         qkv, _ = self.qkv_proj(hidden_states)
         if self.attn_output_gate:

@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -200,6 +202,8 @@ class RelayPayload:
     topk_index: Optional[torch.Tensor] = None
     hidden_states: Optional[torch.Tensor] = None
     draft_probs: Optional[torch.Tensor] = None
+    draft_support_probs: Optional[torch.Tensor] = None
+    draft_support_tokens: Optional[torch.Tensor] = None
     dsa_topk_indices: Optional[torch.Tensor] = None
     # ngram delays the draft extend (ngram update)
     accept_tokens: Optional[torch.Tensor] = None
@@ -223,6 +227,8 @@ class RelayPayload:
             topk_index=draft_input.topk_index,
             hidden_states=draft_input.hidden_states,
             draft_probs=getattr(draft_input, "draft_probs", None),
+            draft_support_probs=draft_input.draft_support_probs,
+            draft_support_tokens=draft_input.draft_support_tokens,
             dsa_topk_indices=draft_input.dsa_topk_indices,
         )
 
@@ -506,6 +512,18 @@ class FutureMap:
                 device=self.device,
             )
 
+        self.draft_support_probs_buf = None
+        self.draft_support_tokens_buf = None
+        if payload.draft_support_probs is not None:
+            self.draft_support_probs_buf = torch.empty(
+                (self.req_pool_size, payload.draft_support_probs.shape[-1]),
+                dtype=torch.float32, device=self.device,
+            )
+            self.draft_support_tokens_buf = torch.empty(
+                (self.req_pool_size, payload.draft_support_tokens.shape[-1]),
+                dtype=torch.int64, device=self.device,
+            )
+
     def _maybe_init_dsa_topk_indices_buf(self, payload: RelayPayload) -> None:
         if self.dsa_topk_indices_buf is not None or payload.dsa_topk_indices is None:
             return
@@ -621,6 +639,9 @@ class FutureMap:
             # checking the empty draft_input would silently drop them.
             if self.draft_probs_buf is not None:
                 draft_input.draft_probs = self.draft_probs_buf[indices]
+            if self.draft_support_probs_buf is not None:
+                draft_input.draft_support_probs = self.draft_support_probs_buf[indices]
+                draft_input.draft_support_tokens = self.draft_support_tokens_buf[indices]
         else:
             draft_input.bonus_tokens = self.output_tokens_buf[indices]
         if self.need_hidden_states and not self.need_topk:
@@ -819,6 +840,9 @@ class FutureMap:
             )
         if self.draft_probs_buf is not None and payload.draft_probs is not None:
             self.draft_probs_buf[indices] = payload.draft_probs
+        if self.draft_support_probs_buf is not None and payload.draft_support_probs is not None:
+            self.draft_support_probs_buf[indices] = payload.draft_support_probs
+            self.draft_support_tokens_buf[indices] = payload.draft_support_tokens
         if (
             self.dsa_topk_indices_buf is not None
             and payload.dsa_topk_indices is not None

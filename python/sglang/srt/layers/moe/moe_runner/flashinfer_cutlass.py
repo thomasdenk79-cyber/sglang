@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """FlashInfer CUTLASS MoE fused funcs.
 
 This module owns the FlashInfer ``cutlass_fused_moe`` calls used by the
@@ -8,6 +10,8 @@ small quant_info payload and route through ``MoeRunner``.
 
 from __future__ import annotations
 
+import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -27,15 +31,45 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
     register_fused_func,
 )
+from sglang.srt.layers.moe import oea_prologue, prune_singleton
+from sglang.srt.layers.moe.prune_singleton import maybe_prune_singleton_routes
 from sglang.srt.runtime_context import (
     get_disagg,
     get_parallel,
     get_schedule,
     max_prefill_buffer_tokens,
 )
+from sglang.srt.speculative.vt_policy import vt_tau
 from sglang.srt.utils import is_flashinfer_available
-from sglang.srt.utils.device import is_sm120
+from sglang.srt.utils.device import get_device_sm, is_sm120
 from sglang.srt.utils.triton_utils import next_power_of_2
+
+_VT_ENABLED = vt_tau() > 0
+_DONOR_SM120_SWIGLU = os.environ.get("SGLANG_DONOR_SM120_SWIGLU") == "1"
+_DONOR_SM120_TRACE = os.environ.get("SGLANG_DONOR_SM120_TRACE") == "1"
+_DONOR_SM120_TRACED: set[tuple[int, bool, str]] = set()
+logger = logging.getLogger(__name__)
+
+
+def _trace_donor_sm120(rows: int, route: str) -> None:
+    if not _DONOR_SM120_TRACE or len(_DONOR_SM120_TRACED) >= 96:
+        return
+    key = (rows, torch.cuda.is_current_stream_capturing(), route)
+    if key not in _DONOR_SM120_TRACED:
+        _DONOR_SM120_TRACED.add(key)
+        logger.info("Donor SM120 SwiGLU route=%s rows=%d capture=%s", route, *key[:2])
+
+
+def _try_donor_sm120(*args, **kwargs) -> Optional[torch.Tensor]:
+    global _DONOR_SM120_SWIGLU
+    try:
+        from sglang.kernels.ops.gemm.sm120_nvfp4_moe import try_nvfp4_moe_swiglu
+
+        return try_nvfp4_moe_swiglu(*args, **kwargs)
+    except Exception as e:
+        _DONOR_SM120_SWIGLU = False
+        logger.warning("Donor SM120 SwiGLU unavailable, falling back to CUTLASS: %r", e)
+        return None
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
@@ -69,6 +103,7 @@ class FlashInferCutlassMoeQuantInfo(MoeQuantInfo):
     swiglu_limit: Optional[torch.Tensor] = None
     apply_routed_scaling_factor: bool = True
     pair_w2_weight: Optional[torch.Tensor] = None
+    expert_tier: object = None
 
 
 def materialize_swiglu_params_for_cutlass(
@@ -309,6 +344,22 @@ def _run_flashinfer_cutlass(
     topk_output = dispatch_output.topk_output
     topk_weights = topk_output.topk_weights.to(torch.float32)
     topk_ids = topk_output.topk_ids
+    # P1: mask low-weight routes that are the only user of their expert, so the
+    # grouped GEMM reads fewer distinct expert weights.  No-op unless
+    # SGLANG_MOE_PRUNE_SINGLETON_TAU is set.  In place and CUDA-graph safe; see
+    # sglang/srt/layers/moe/prune_singleton.py.  With SGLANG_MOE_PRUNE_IN_PROLOGUE=1
+    # (P2) this is a no-op and FlashInfer's patched routing prologue applies the
+    # same mask in-kernel. Both implementations count only VT's live prefix.
+    vt_lens = None
+    if _VT_ENABLED:
+        from sglang.srt.speculative.vt_kernels import active_lengths, mask_verify_tail_
+
+        vt_lens = active_lengths()
+    maybe_prune_singleton_routes(
+        topk_ids, topk_weights, **({"vt_lens": vt_lens} if vt_lens is not None else {})
+    )
+    if _VT_ENABLED:
+        mask_verify_tail_(topk_ids, topk_weights)
     x, x_sf, output_dtype, output_col = _prepare_input(
         dispatch_output, quant_info, runner_config
     )
@@ -356,6 +407,12 @@ def _run_flashinfer_cutlass(
     w13_weight = quant_info.w13_weight
     w2_weight = quant_info.w2_weight
     quant_scales = quant_info.quant_scales
+    if quant_info.expert_tier is not None:
+        from sglang.srt.layers.moe.expert_tier import integration
+        topk_ids, w13_weight, w2_weight, quant_scales = integration.route(
+            quant_info.expert_tier, topk_ids, w13_weight, w2_weight, quant_scales,
+            hidden=x if x_sf is None else None, topk_weights=topk_weights,
+        )
     if quant_info.quant_type == "fp4":
         w13_weight = w13_weight.view(torch.long)
         w2_weight = w2_weight.view(torch.long)
@@ -368,6 +425,75 @@ def _run_flashinfer_cutlass(
             quant_scales[4].view(torch.int32),
             quant_scales[5],
         ]
+
+    policy_kwargs = {}
+    policy_active = False
+    if quant_info.quant_type == "fp4" and os.environ.get("SGLANG_TACTIC_ROWS", "0") != "0":
+        from flashinfer.fused_moe import tactic_rows_policy
+
+        if tactic_rows_policy.policy_enabled():
+            policy_active = True
+            from sglang.srt.model_executor.forward_context import (
+                get_forward_context,
+                has_forward_context,
+            )
+
+            capturing = torch.cuda.is_current_stream_capturing()
+            tactic_rows_policy.load_policy(capturing=capturing)
+            mode = getattr(get_forward_context(), "forward_mode", None) if has_forward_context() else None
+            mode_name = getattr(mode, "name", None)
+            if tactic_rows_policy.prefill_scope(mode_name):
+                profile_ids = tactic_rows_policy.requested_profile_ids(
+                    x.shape[0], capturing=capturing
+                )
+                if profile_ids is not None:
+                    policy_kwargs = {
+                        "tactic_rows_prefill": True,
+                        "profile_ids": profile_ids,
+                    }
+
+    oea_kwargs = oea_prologue.call_kwargs(num_rows=x.shape[0])
+    if _DONOR_SM120_SWIGLU and quant_info.quant_type == "fp4":
+        gates = {
+            "gated_silu": runner_config.is_gated and runner_config.activation == "silu",
+            "tp_ep_1": quant_info.moe_ep_size == quant_info.moe_tp_size == 1,
+            "no_tier": quant_info.expert_tier is None,
+            "no_x_sf": x_sf is None,
+            "no_alltoall": not enable_alltoall,
+            "no_oea": not oea_kwargs,
+            "no_policy": not policy_active,
+            "no_fused_finalize": not envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
+            "no_4over6": not envs.FLASHINFER_NVFP4_4OVER6.get(),
+            "fast_math": os.environ.get("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
+            and os.environ.get("TRTLLM_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0",
+            "sm120": get_device_sm() == 120,
+        }
+        reason = "cutlass:" + ",".join(k for k, ok in gates.items() if not ok)
+        if all(gates.values()):
+            from flashinfer.autotuner import AutoTuner
+
+            reason = "cutlass:tuning"
+            if not AutoTuner.get().is_tuning_mode:
+                before_launch = None
+                if prune_singleton.TAU > 0.0 and prune_singleton.IN_PROLOGUE:
+                    # The fused kernel has no routing prologue; apply the same
+                    # singleton mask (VT tail already masked to -1) beforehand.
+                    def before_launch():
+                        prune_singleton.prune_singleton_routes_(
+                            topk_ids, topk_weights, prune_singleton.TAU,
+                            prune_singleton.MIN_RANK, prune_singleton.MIN_ROWS,
+                            prune_singleton.MAX_ROWS, vt_lens,
+                        )
+
+                result = _try_donor_sm120(
+                    x, w13_weight, w2_weight, quant_scales, topk_ids, topk_weights,
+                    output_dtype=output_dtype, out=output, before_launch=before_launch,
+                )
+                if result is not None:
+                    _trace_donor_sm120(x.shape[0], "fused")
+                    return result
+                reason = "cutlass:shape"
+        _trace_donor_sm120(x.shape[0], reason)
 
     output = flashinfer_cutlass_fused_moe(
         output=output,
@@ -390,7 +516,13 @@ def _run_flashinfer_cutlass(
         activation_type=_activation_type(runner_config),
         enable_alltoall=enable_alltoall,
         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
+        **({"vt_lens": vt_lens} if vt_lens is not None else {}),
+        **oea_kwargs,
+        **policy_kwargs,
     )[0]
+
+    if policy_active:
+        tactic_rows_policy.record_forward(mode_name, x.shape[0], capturing=capturing)
 
     if quant_info.quant_type in ("bf16", "fp8"):
         _maybe_apply_routed_scaling_factor(output, quant_info, runner_config)

@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import functools
@@ -48,9 +50,14 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.speculative.adaptive_spec_params import adaptive_capture_bs_for_step
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_utils import get_draft_recurrent_hidden_state_spec
-from sglang.srt.speculative.spec_utils import resolve_num_tokens_per_req
+from sglang.srt.speculative.spec_utils import (
+    RS_DRAFT_TOPK,
+    SPEC_SPARSE_RS,
+    resolve_num_tokens_per_req,
+)
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
 from sglang.srt.utils.device_timer import device_timer_ctx
 
@@ -79,6 +86,8 @@ class EagleDraftInputBuffers(ForwardInputBuffers):
     hidden_states: Optional[torch.Tensor]
     global_num_tokens_gpu: Optional[torch.Tensor]
     global_num_tokens_for_logprob_gpu: Optional[torch.Tensor]
+    draft_support_probs: Optional[torch.Tensor] = None
+    draft_support_tokens: Optional[torch.Tensor] = None
     dsa_seed_topk: Optional[torch.Tensor] = None
 
 
@@ -169,9 +178,16 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
 
         # Bucket sizes
         self.capture_bs, _ = get_batch_sizes_to_capture(model_runner)
+        all_capture_bs = self.capture_bs
+        if get_spec().speculative_adaptive:
+            self.capture_bs = adaptive_capture_bs_for_step(
+                capture_bs=all_capture_bs,
+                step=self.speculative_num_steps,
+                cfg_path=get_spec().speculative_adaptive_config,
+            )
         # Static capture width.
         self.captured_req_width = resolve_num_tokens_per_req(phase="draft_decode")
-        self.max_bs = max(self.capture_bs)
+        self.max_bs = max(self.capture_bs, default=max(all_capture_bs))
         self.max_num_token = self.max_bs * self.captured_req_width
 
         # Attention backend init
@@ -228,6 +244,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                     dtype=torch.float32,
                 )
                 if get_spec().speculative_use_rejection_sampling
+                and not SPEC_SPARSE_RS
                 else None
             )
             sampling_seeds = (
@@ -235,6 +252,20 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 if get_exec().deterministic.enable_deterministic_inference
                 and get_spec().speculative_use_rejection_sampling
                 else None
+            )
+            support_size = min(
+                RS_DRAFT_TOPK,
+                self.eagle_worker.hot_token_id.numel()
+                if self.eagle_worker.hot_token_id is not None
+                else self.model_runner.model_config.vocab_size,
+            ) if SPEC_SPARSE_RS else 0
+            draft_support_probs = (
+                torch.zeros((self.max_bs, support_size), dtype=torch.float32)
+                if SPEC_SPARSE_RS else None
+            )
+            draft_support_tokens = (
+                torch.zeros((self.max_bs, support_size), dtype=torch.int64)
+                if SPEC_SPARSE_RS else None
             )
             _hidden_size, _hidden_dtype = get_draft_recurrent_hidden_state_spec(
                 model_runner
@@ -255,6 +286,10 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             # T=1 one by temperature alone, because SamplingParams rewrites
             # temperature 0 to temperature=1.0 with top_k=1.
             self.top_ks = torch.full((self.max_bs,), TOP_K_ALL, dtype=torch.int32)
+            # Rejection sampling truncates the draft proposal like the verify
+            # truncates p; top_p/min_p are staged on replay (not in the table).
+            self.top_ps = torch.ones((self.max_bs,), dtype=torch.float)
+            self.min_ps = torch.zeros((self.max_bs,), dtype=torch.float)
 
             if self.require_gathered_buffer:
                 if self.require_mlp_tp_gather:
@@ -303,6 +338,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             topk_index=topk_index,
             draft_probs=draft_probs,
             sampling_seeds=sampling_seeds,
+            draft_support_probs=draft_support_probs,
+            draft_support_tokens=draft_support_tokens,
             hidden_states=hidden_states,
             global_num_tokens_gpu=global_num_tokens_gpu,
             global_num_tokens_for_logprob_gpu=global_num_tokens_for_logprob_gpu,
@@ -324,6 +361,25 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             model_runner.model, "draft_step_fold"
         )
         self.draft_step_folds = []  # keeps the captured graphs' folds alive
+        # fp32 target for the draft lm_head (SGLANG_DRAFT_LOGITS_OUT) so no
+        # per-forward bf16->fp32 cast is captured; private, never aliased.
+        hot_token_id = self.eagle_worker.hot_token_id
+        self.draft_logits_buffer = (
+            torch.zeros(
+                (
+                    self.max_num_token,
+                    (
+                        hot_token_id.shape[0]
+                        if hot_token_id is not None
+                        else model_runner.model_config.vocab_size
+                    ),
+                ),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            if envs.SGLANG_OPT_DRAFT_TAIL.get()
+            else None
+        )
 
         # Capture
         try:
@@ -354,6 +410,16 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     def _cache_loc_dtype(self):
         return self.backend.cache_loc_dtype
 
+    def assert_adaptive_graph_coverage(self, required_bs: list[int]) -> None:
+        assert set(required_bs).issubset(self.capture_bs), (
+            f"Missing adaptive graph buckets: steps={self.speculative_num_steps}, "
+            f"required={required_bs}, captured={self.capture_bs}"
+        )
+        for bs in required_bs:
+            assert self.backend.can_run(
+                None, self._make_graph_key(bs)
+            ), f"Missing adaptive graph: steps={self.speculative_num_steps}, bs={bs}"
+
     def _make_graph_key(self, bs, variant_label=None, attention_variant=None):
         # variant_label is _GREEDY_VARIANT or None.
         return ShapeKey(
@@ -375,6 +441,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     # can_run_graph
     # -----------------------------------------------------------------
     def can_run_graph(self, forward_batch: ForwardBatch):
+        if not self.capture_bs:
+            return False
         # Uniform-width replay invariant: the batch's actual per-request width
         # must match this runner's capture width; anything else falls back to
         # eager. (Unset widths pass: not every path fills the field yet.)
@@ -517,6 +585,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             topk_p=topk_p,
             topk_index=topk_index,
             draft_probs=draft_probs,
+            draft_support_probs=(buffers.draft_support_probs[:num_seqs] if SPEC_SPARSE_RS else None),
+            draft_support_tokens=(buffers.draft_support_tokens[:num_seqs] if SPEC_SPARSE_RS else None),
             hidden_states=hidden_states,
             capture_hidden_mode=capture_mode,
         )
@@ -525,9 +595,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
 
         sampling_info = SamplingBatchInfo(
             temperatures=self.temperatures[:num_seqs],
-            top_ps=torch.ones((num_seqs,), dtype=torch.float),
+            top_ps=self.top_ps[:num_seqs],
             top_ks=self.top_ks[:num_seqs],
-            min_ps=torch.zeros((num_seqs,), dtype=torch.float),
+            min_ps=self.min_ps[:num_seqs],
             vocab_size=self.model_runner.model_config.vocab_size,
             sampling_seeds=(
                 self.buffers.sampling_seeds[:num_seqs]
@@ -562,6 +632,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             capture_hidden_mode=(
                 spec_info.capture_hidden_mode if spec_info else CaptureHiddenMode.NULL
             ),
+            next_token_logits_buffer=(
+                self.draft_logits_buffer[:num_tokens]
+                if self.draft_logits_buffer is not None
+                else None
+            ),
         )
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
         if (
@@ -575,6 +650,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             self.draft_step_folds.append(forward_batch.draft_step_fold)
 
         def run_stock(greedy: bool):
+            positions_backup = (
+                forward_batch.positions.clone()
+                if getattr(self.eagle_worker, "_dl_enabled", False)
+                else None
+            )
             output_cache_loc_backup = forward_batch.out_cache_loc
             hidden_states_backup = forward_batch.spec_info.hidden_states
             dsa_topk_indices_backup = forward_batch.spec_info.dsa_topk_indices
@@ -584,7 +664,13 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.out_cache_loc = output_cache_loc_backup
             forward_batch.spec_info.hidden_states = hidden_states_backup
             forward_batch.spec_info.dsa_topk_indices = dsa_topk_indices_backup
-            forward_batch.positions.sub_(self.eagle_worker.speculative_num_steps - 1)
+            if positions_backup is not None:
+                # IF bodies increment positions only when executed.
+                forward_batch.positions.copy_(positions_backup)
+            else:
+                forward_batch.positions.sub_(
+                    self.eagle_worker.speculative_num_steps - 1
+                )
             self._run_capture_tail_hooks(ret, forward_batch, num_tokens)
             return ret
 
@@ -645,10 +731,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 )
 
     def _postprocess_output_to_raw_bs(self, out, raw_bs):
-        parent_list, top_scores_index, draft_tokens, draft_probs = (
-            t[:raw_bs] if t is not None else None for t in out
-        )
-        return parent_list, top_scores_index, draft_tokens, draft_probs
+        return tuple(t[:raw_bs] if t is not None else None for t in out)
 
     # -----------------------------------------------------------------
     # Replay
@@ -698,6 +781,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                     buf.zero_()
             if buffers.draft_probs is not None:
                 buffers.draft_probs.zero_()
+            if SPEC_SPARSE_RS:
+                buffers.draft_support_probs.zero_()
+                buffers.draft_support_tokens.zero_()
             if buffers.dsa_seed_topk is not None:
                 buffers.dsa_seed_topk.zero_()
             buffers.req_pool_indices.zero_()
@@ -753,6 +839,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             copy_dsts.append(buffers.bootstrap_room_ids_int[:raw_bs])
             copy_srcs.append(forward_batch.bootstrap_room_ids_int)
+        if SPEC_SPARSE_RS:
+            copy_dsts.extend([buffers.draft_support_probs[:raw_bs], buffers.draft_support_tokens[:raw_bs]])
+            copy_srcs.extend([forward_batch.spec_info.draft_support_probs, forward_batch.spec_info.draft_support_tokens])
         _grouped_foreach_copy_(copy_dsts, copy_srcs)
 
         # hidden_states is large + contiguous: copy_() uses the cudaMemcpyAsync
@@ -776,6 +865,14 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 buffers.dsa_seed_topk[:raw_bs].copy_(seed)
             else:
                 buffers.dsa_seed_topk[:raw_bs].zero_()
+        # top_p/min_p are not in the sampling table; stage them for rejection sampling.
+        if (
+            get_spec().speculative_use_rejection_sampling
+            and forward_batch.sampling_info is not None
+        ):
+            self.top_ps[:raw_bs].copy_(forward_batch.sampling_info.top_ps[:raw_bs])
+            self.min_ps[:raw_bs].copy_(forward_batch.sampling_info.min_ps[:raw_bs])
+
         # TODO(ch-wan): support num_token_non_padded
         if self.require_gathered_buffer:
             buffers.global_num_tokens_gpu.fill_(bs * self.captured_req_width)

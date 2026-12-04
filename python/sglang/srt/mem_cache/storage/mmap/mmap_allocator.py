@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 import ctypes
 import ctypes.util
 import functools
@@ -5,9 +7,11 @@ import logging
 import math
 import mmap
 import os
+import time
 import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 import torch
 
@@ -236,6 +240,266 @@ def _mmap_private_parallel_prefaulted(alloc_bytes: int, num_threads: int) -> mma
         mm.close()
         raise
     return mm
+_MADV_NOHUGEPAGE = getattr(mmap, "MADV_NOHUGEPAGE", 15)
+_SMAPS_HUGE_FIELDS = (
+    "AnonHugePages",
+    "ShmemPmdMapped",
+    "FilePmdMapped",
+    "Shared_Hugetlb",
+    "Private_Hugetlb",
+)
+
+_monotonic = time.monotonic
+_sleep = time.sleep
+
+
+def mapping_stats(address: int, length: int) -> dict[str, int] | None:
+    """Read smaps counters in bytes for VMAs contained in the given page range."""
+    end = address + length
+    mapped_until = address
+    stats = {}
+    page_sizes = set()
+    try:
+        with open("/proc/self/smaps", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                span = line.partition(" ")[0]
+                start_hex, sep, end_hex = span.partition("-")
+                if sep:
+                    vma_start, vma_end = int(start_hex, 16), int(end_hex, 16)
+                    if vma_end <= address:
+                        continue
+                    if vma_start != mapped_until or vma_end > end:
+                        # smaps cannot attribute only part of a merged VMA.
+                        return None
+                    mapped_until = vma_end
+                    continue
+                if mapped_until == address:
+                    continue
+                key, _, value = line.partition(":")
+                if key in _SMAPS_HUGE_FIELDS:
+                    stats[key] = stats.get(key, 0) + int(value.split()[0]) * 1024
+                elif key == "KernelPageSize":
+                    page_sizes.add(int(value.split()[0]) * 1024)
+                elif key == "VmFlags" and mapped_until == end:
+                    if len(page_sizes) == 1:
+                        stats["KernelPageSize"] = page_sizes.pop()
+                    return stats
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _log_mapping_hugepages(address, length, label, started):
+    if label is None or not logger.isEnabledFor(logging.INFO):
+        return
+    populated = _monotonic()
+    stats = mapping_stats(address, length) or {}
+    logger.info(
+        "%s mapping populated: bytes=%d seconds=%.6f smaps_seconds=%.6f "
+        "AnonHugePages_bytes=%s ShmemPmdMapped_bytes=%s hugetlb_bytes=%s",
+        label,
+        length,
+        populated - started,
+        _monotonic() - populated,
+        stats.get("AnonHugePages", "unavailable"),
+        stats.get("ShmemPmdMapped", "unavailable"),
+        stats.get("Shared_Hugetlb", 0) + stats.get("Private_Hugetlb", 0)
+        if "Shared_Hugetlb" in stats or "Private_Hugetlb" in stats
+        else "unavailable",
+    )
+
+
+def _populate_setting(name, default):
+    raw = os.environ.get("SGLANG_HICACHE_POPULATE_" + name)
+    if raw is None:
+        return float(default)
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not math.isfinite(value) or value < 0:
+        # A bad knob must not break the allocation itself.
+        logger.warning(
+            "Invalid SGLANG_HICACHE_POPULATE_%s=%r; using %s", name, raw, default
+        )
+        return float(default)
+    return value
+
+
+def _read_memfree_mb():
+    try:
+        with open("/proc/meminfo") as stream:
+            for line in stream:
+                if line.startswith("MemFree:"):
+                    return int(line.split()[1]) / 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _populate_psi_file():
+    override = os.environ.get("SGLANG_HICACHE_POPULATE_PSI_FILE")
+    if override is not None:
+        return override
+    try:
+        with open("/proc/self/cgroup") as stream:
+            for line in stream:
+                if line.startswith("0::"):
+                    cgroup = line[3:].strip().rstrip("/")
+                    return "/sys/fs/cgroup" + cgroup + "/memory.pressure"
+    except OSError:
+        pass
+    return None
+
+
+def _read_psi_total(path):
+    if path is None:
+        return None
+    try:
+        with open(path) as stream:
+            for line in stream:
+                fields = line.split()
+                if fields and fields[0] == "some":
+                    for field in fields[1:]:
+                        if field.startswith("total="):
+                            return int(field[6:])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _touch_pages(mm, offset, length):
+    import numpy as np
+
+    # Touch one byte per page without a Python page loop.
+    pages = np.frombuffer(mm, dtype=np.uint8, count=length, offset=offset)
+    pages[::mmap.PAGESIZE] = 0
+
+
+def _populate_by_touch():
+    # Fill by one write per page (numpy, GIL released) instead of
+    # MADV_POPULATE_WRITE. On a private anonymous mapping the madvise holds the
+    # process mmap lock for the whole chunk, so every mmap/munmap/brk of the
+    # other threads (imports, malloc) waits for it; page faults from a plain
+    # write take only the per-VMA lock. Shared mappings fill about 2x faster too.
+    return os.environ.get("SGLANG_HICACHE_POPULATE_TOUCH") == "1"
+
+
+def _madvise_without_gil(mm, option, offset=0, length=None):
+    # CPython's mmap.madvise holds the GIL even while faulting in pages.
+    address = ctypes.addressof(ctypes.c_char.from_buffer(mm, offset))
+    if _libc.madvise(address, len(mm) - offset if length is None else length, option):
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno))
+
+
+def _populate_chunk_bytes():
+    return max(
+        mmap.PAGESIZE,
+        math.ceil(
+            _populate_setting("CHUNK_MB", 1024) * 1024 * 1024 / mmap.PAGESIZE
+        ) * mmap.PAGESIZE,
+    )
+
+
+def _touch_threads(label):
+    # With touch on, split each chunk over this many writer threads,
+    # set per mapping: SGLANG_HICACHE_POPULATE_TOUCH_THREADS_<LABEL> (e.g. _PLE).
+    # Default 1 = as before. The numpy writes release the GIL and page faults take
+    # only the per-VMA lock, so the parts fault in parallel. Pacing stays per chunk.
+    if not label:
+        return 1
+    return max(1, min(16, int(_populate_setting("TOUCH_THREADS_" + label.upper(), 1))))
+
+
+def _touch_pages_split(mm, offset, length, parts):
+    from concurrent.futures import ThreadPoolExecutor
+
+    step = -(-(length // mmap.PAGESIZE) // parts) * mmap.PAGESIZE
+    spans = [(o, min(step, offset + length - o)) for o in range(offset, offset + length, step)]
+    # A short-lived pool per chunk: thread start-up is microseconds, a chunk is ~0.1 s.
+    with ThreadPoolExecutor(len(spans) - 1, thread_name_prefix="populate-touch") as pool:
+        futures = [pool.submit(_touch_pages, mm, o, n) for o, n in spans[1:]]
+        _touch_pages(mm, *spans[0])
+        for f in futures:
+            f.result()
+
+
+def _paced_populate(mm, alloc_bytes, advise, label=None):
+    chunk = _populate_chunk_bytes()
+    stall_limit = _populate_setting("STALL_FRAC", 0.10)
+    min_free = _populate_setting("MIN_FREE_MB", 2048)
+    sleep_step = _populate_setting("SLEEP_MS", 200) / 1000
+    chunk_limit = _populate_setting("MAX_WAIT_S", 2)
+    total_limit = _populate_setting("TOTAL_WAIT_S", 60)
+    psi_file = _populate_psi_file()
+    started = _monotonic()
+    waited, waits, chunks = 0.0, 0, 0
+    min_memfree, max_stall, fallback = None, 0.0, False
+    touch = _populate_by_touch()
+    threads = _touch_threads(label) if touch else 1
+
+    for off in range(0, alloc_bytes, chunk):
+        length = min(chunk, alloc_bytes - off)
+        psi_before = _read_psi_total(psi_file)
+        before = _monotonic()
+        if not fallback and not touch:
+            try:
+                advise(_MADV_POPULATE_WRITE, off, length)
+            except OSError:
+                fallback = True
+        if touch and threads > 1 and length >= threads * mmap.PAGESIZE:
+            _touch_pages_split(mm, off, length, threads)
+        elif fallback or touch:
+            _touch_pages(mm, off, length)
+        elapsed = _monotonic() - before
+        psi_after = _read_psi_total(psi_file)
+        stall = 0.0
+        if psi_before is not None and psi_after is not None:
+            stall = max(0, psi_after - psi_before) / 1_000_000
+        fraction = stall / elapsed if elapsed > 0 else 0.0
+        max_stall = max(max_stall, fraction)
+        chunks += 1
+        chunk_waited = 0.0
+
+        def wait_for(seconds):
+            nonlocal waited, waits, chunk_waited
+            delay = min(seconds, chunk_limit - chunk_waited, total_limit - waited)
+            if delay <= 0:
+                return False
+            wait_start = _monotonic()
+            _sleep(delay)
+            actual = max(0.0, _monotonic() - wait_start)
+            waited += actual
+            chunk_waited += actual
+            waits += 1
+            return actual > 0
+
+        # Pace only between chunks; exclude sleeps from the PSI interval.
+        if off + length < alloc_bytes and fraction > stall_limit:
+            wait_for(2 * stall)
+        while True:
+            memfree = _read_memfree_mb()
+            if memfree is not None:
+                min_memfree = (
+                    memfree if min_memfree is None else min(min_memfree, memfree)
+                )
+            if (
+                off + length == alloc_bytes
+                or memfree is None
+                or memfree >= min_free
+                or not wait_for(sleep_step)
+            ):
+                break
+
+    logger.info(
+        "paced populate: bytes=%d chunks=%d seconds=%.6f waited=%.6f "
+        "waits=%d min_memfree_mb=%s max_stall_frac=%.6f fallback=%s touch=%s%s",
+        alloc_bytes, chunks, _monotonic() - started, waited, waits,
+        min_memfree, max_stall, fallback, touch,
+        # The line stays as before with one thread (boot-check greps).
+        " threads=%d" % threads if threads > 1 else "",
+    )
 
 
 def _alloc_hugepage(n_bytes: int, alloc_bytes: int, extra_flags: int) -> ctypes.Array:
@@ -273,7 +537,15 @@ def tensor_uses_hugepage(tensor) -> bool:
     return untyped_storage().data_ptr() in _hugepage_storage_keys
 
 
-def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
+def alloc_mmap(
+    dims: tuple,
+    dtype: torch.dtype,
+    *,
+    thp: bool | None = None,
+    private: bool = False,
+    release_gil: bool = False,
+    label: str | None = "HiCache",
+) -> torch.Tensor:
     """Allocate a host tensor via anonymous mmap.
 
     cudaHostRegister must pin real, pre-faulted physical pages that COW never
@@ -284,10 +556,21 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     ``SGLANG_HUGEPAGE_MODE=prefer`` falls back to normal pages when hugetlb
     allocation fails. ``required`` raises instead of falling back.
 
+    ``thp``/``private``/``release_gil`` select an explicitly advised mapping
+    (no hugetlb) populated in GIL-free chunks; ``SGLANG_HOST_THP=1`` selects
+    THP for shared mappings, ``SGLANG_HICACHE_PACED_POPULATE=1`` paces it.
+
     The tensor owns the mapping; munmap fires when the tensor is freed.
     """
-    hugepage_size = hugepage_size_requested()
-    mode = hugepage_mode(hugepage_size)
+    started = _monotonic()
+    if not private and thp is None and os.environ.get("SGLANG_HOST_THP") == "1":
+        thp = True
+    paced = os.environ.get("SGLANG_HICACHE_PACED_POPULATE") == "1"
+    if private or thp is not None:
+        hugepage_size, mode = 0, HUGEPAGE_MODE_OFF
+    else:
+        hugepage_size = hugepage_size_requested()
+        mode = hugepage_mode(hugepage_size)
     if mode == HUGEPAGE_MODE_OFF or hugepage_size == 0:
         page_size, extra_flags = mmap.PAGESIZE, 0
     else:
@@ -312,6 +595,9 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
         else:
             try:
                 array = _alloc_hugepage(n_bytes, alloc_bytes, extra_flags)
+                _log_mapping_hugepages(
+                    ctypes.addressof(array), alloc_bytes, label, started
+                )
                 return _track_hugepage_tensor(
                     torch.frombuffer(array, dtype=dtype, count=math.prod(dims)).reshape(
                         dims
@@ -330,10 +616,28 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     # Plain mmap path -- used directly when no hugepages requested, or as fallback.
     # torch.frombuffer keeps a reference to mm inside the tensor storage, so mm
     # stays alive until the tensor is freed and mmap.mmap.__del__ calls munmap.
+    if private or thp is not None or release_gil or paced:
+        return _alloc_mmap_advised(
+            dims,
+            dtype,
+            alloc_bytes,
+            thp=thp,
+            private=private,
+            release_gil=release_gil,
+            paced=paced,
+            label=label,
+            started=started,
+        )
     num_threads = envs.SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS.get()
     if num_threads > 0:
         try:
             mm = _mmap_private_parallel_prefaulted(alloc_bytes, num_threads)
+            _log_mapping_hugepages(
+                ctypes.addressof(ctypes.c_char.from_buffer(mm)),
+                alloc_bytes,
+                label,
+                started,
+            )
             return torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(
                 dims
             )
@@ -344,7 +648,68 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
                 e,
             )
     mm = _mmap_prefaulted(-1, alloc_bytes, mmap.MAP_SHARED | mmap.MAP_ANONYMOUS)
+    _log_mapping_hugepages(
+        ctypes.addressof(ctypes.c_char.from_buffer(mm)), alloc_bytes, label, started
+    )
     return torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
+
+
+def _alloc_mmap_advised(
+    dims, dtype, alloc_bytes, *, thp, private, release_gil, paced, label, started
+) -> torch.Tensor:
+    # Write-population establishes private writable pages before registration.
+    # Recent Linux kernels copy long-term FOLL_PIN anonymous pages for a fork
+    # child to preserve the parent's pinned pages. CUDA registration across
+    # fork is unverified here; the PLE table is used in the registering process.
+    flags = (mmap.MAP_PRIVATE if private else mmap.MAP_SHARED) | mmap.MAP_ANONYMOUS
+    if not private and not paced and thp is None and not release_gil:
+        flags |= _MAP_POPULATE
+    mm = mmap.mmap(
+        -1,
+        alloc_bytes,
+        flags=flags,
+        prot=mmap.PROT_READ | mmap.PROT_WRITE,
+    )
+    try:
+        advise = (
+            partial(_madvise_without_gil, mm)
+            if release_gil and _libc is not None
+            else mm.madvise
+        )
+        if thp:
+            try:
+                advise(_MADV_HUGEPAGE)
+            except OSError as exc:
+                logger.warning("MADV_HUGEPAGE failed for %d bytes: %s", alloc_bytes, exc)
+        elif thp is False:
+            advise(_MADV_NOHUGEPAGE)
+
+        if paced:
+            _paced_populate(mm, alloc_bytes, advise, label)
+        elif release_gil:
+            chunk = _populate_chunk_bytes()
+            fallback = _populate_by_touch()
+            for off in range(0, alloc_bytes, chunk):
+                length = min(chunk, alloc_bytes - off)
+                if not fallback:
+                    try:
+                        advise(_MADV_POPULATE_WRITE, off, length)
+                    except OSError:
+                        fallback = True
+                if fallback:
+                    _touch_pages(mm, off, length)
+        else:
+            try:
+                advise(_MADV_POPULATE_WRITE)
+            except OSError:
+                if not flags & _MAP_POPULATE:
+                    _touch_pages(mm, 0, alloc_bytes)
+        address = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+        _log_mapping_hugepages(address, alloc_bytes, label, started)
+        return torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
+    except Exception:
+        mm.close()
+        raise
 
 
 def alloc_shm(dims: tuple, dtype: torch.dtype) -> tuple[torch.Tensor, int, mmap.mmap]:
@@ -354,6 +719,7 @@ def alloc_shm(dims: tuple, dtype: torch.dtype) -> tuple[torch.Tensor, int, mmap.
     The caller is responsible for keeping the fd open if they need to share it,
     and closing it when they are done.
     """
+    started = _monotonic()
     hugepage_size = (envs.SGLANG_HUGEPAGE_SIZE.get() or "").strip().upper()
     n_bytes = math.prod(dims) * torch.empty([], dtype=dtype).element_size()
 
@@ -396,5 +762,7 @@ def alloc_shm(dims: tuple, dtype: torch.dtype) -> tuple[torch.Tensor, int, mmap.
             os.close(fd)
         raise e
 
+    address = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+    _log_mapping_hugepages(address, alloc_bytes, "HiCache SHM", started)
     tensor = torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
     return tensor, fd, mm

@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import abc
@@ -22,6 +24,8 @@ from sglang.srt.mem_cache.pool_host.common import (
     device_uses_allocator,
     get_allocator_from_storage,
     hip_host_memory_is_gtt,
+    prepin_room_bytes,
+    wait_for_prepin,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
@@ -250,7 +254,31 @@ def host_memory_budget_plain_hugetlb(
 
         plain_share = clamp_plain_budget(plain=plain // ranks, allocator=allocator)
         return plain_share, pool // ranks
-    return plain // ranks, pool // ranks
+    return _with_prepin_room(plain // ranks), pool // ranks
+
+
+def host_free_budget_bytes() -> int:
+    """Unreserved free host RAM available to this rank for new allocations."""
+    free = (
+        available_host_memory_bytes(allow_cgroup_fallback=True)
+        - HICACHE_HOST_MEMORY_RESERVE_BYTES
+    )
+    return free // ranks_per_host()
+
+
+def _with_prepin_room(budget: int) -> int:
+    """An already registered prepin arena can supply a pool without a new
+    allocation (SGLANG_HICACHE_PREPIN_BYTES), so its conservative remaining
+    capacity is also a valid plain-RAM budget."""
+    wait_for_prepin()
+    room = prepin_room_bytes()
+    if room > 0:
+        use = max(budget, room)
+        logger.info(
+            "hicache prepin: pool budget free=%d room=%d use=%d", budget, room, use
+        )
+        return use
+    return budget
 
 
 def host_memory_budget_from_plain_hugetlb(

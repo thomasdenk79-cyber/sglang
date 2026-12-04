@@ -1,5 +1,8 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
+import os
 from typing import Optional
 
 import torch
@@ -23,10 +26,15 @@ _L20_CONFIGS = [
 ]
 
 
+# The CPU interpreter has no device to name.
+_INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
+
+
 def _get_best_config(total_q: int):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
-    table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
+    device_name = "" if _INTERPRET else torch.cuda.get_device_name(0)
+    table = _H20_CONFIGS if "H20" in device_name else _L20_CONFIGS
     return next(cfg for limit, cfg in table if total_q <= limit)
 
 

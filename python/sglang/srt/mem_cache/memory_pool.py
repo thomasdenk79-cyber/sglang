@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """
 Copyright 2023-2024 SGLang Team
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -46,6 +48,7 @@ from sglang.kernels.ops.kvcache.cache_move import (
 )
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
 from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
+from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
 from sglang.kernels.ops.kvcache.mla_buffer import (
     get_mla_kv_buffer_triton,
     set_mla_kv_buffer_cast_triton,
@@ -233,7 +236,9 @@ def spec_intermediate_bytes_per_req(
     return (conv_numel * conv_itemsize + ssm_bytes) * num_layers
 
 
-def get_tensor_size_bytes(t: Union[torch.Tensor, List[torch.Tensor]]):
+def get_tensor_size_bytes(t: Optional[Union[torch.Tensor, List[torch.Tensor]]]):
+    if t is None:
+        return 0
     if isinstance(t, list):
         return sum(get_tensor_size_bytes(x) for x in t)
     return np.prod(t.shape) * t.dtype.itemsize
@@ -1040,7 +1045,14 @@ class MambaPool:
                 intermediate_ssm_u_cache = None
                 intermediate_ssm_k_cache = None
                 intermediate_ssm_g_cache = None
-                if enable_linear_replayssm_spec or not allocate_intermediate_ssm:
+                # gdn_mtp_cache_mode=none: recovery reconstructs h_K from the
+                # committed h_0 after verify, so no per-draft snapshots either.
+                cache_mode = get_exec().mamba.gdn_mtp_cache_mode
+                if (
+                    enable_linear_replayssm_spec
+                    or not allocate_intermediate_ssm
+                    or cache_mode == "none"
+                ):
                     intermediate_ssm_state_cache = None
                 elif lossless_verify:
                     intermediate_ssm_state_cache = None
@@ -1168,7 +1180,7 @@ class MambaPool:
                     else 0.0
                 )
                 logger.info(
-                    f"Mamba Cache is allocated. "
+                    f"Mamba Cache is allocated (gdn_mtp_cache_mode={cache_mode}). "
                     f"max_mamba_cache_size: {size}, "
                     f"conv_state size: {get_tensor_size_bytes(conv_state) / GB:.2f}GB, "
                     f"ssm_state size: {get_tensor_size_bytes(temporal_state) / GB:.2f}GB "
@@ -1341,6 +1353,8 @@ class MambaPool:
 
     def clear_slots(self, indices: torch.Tensor):
         """Zero out mamba state at the given pool indices. Must run on forward stream."""
+        if _PB_TRIM5:
+            wait_for_pending_commit(self)
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
         idx64 = indices.to(torch.int64)
@@ -1390,6 +1404,8 @@ class MambaPool:
         caps the donate to the last flush boundary. The dst cursor is reset to 0
         (the copied checkpoint has no pending ring entries).
         """
+        if _PB_TRIM5:
+            wait_for_pending_commit(self)
         if self.replayssm_write_pos is not None and self.debug_memory_pool:
             # Debug-only (syncs): catch any copy of an active, un-flushed slot.
             src_wp = self.replayssm_write_pos[src_indices]
@@ -1567,7 +1583,11 @@ class MambaPool:
         return subdims_per_tensor
 
     def get_kv_size_bytes(self):
-        return self.mamba_cache.mem_usage_bytes()
+        sibling_bytes = 0
+        for sibling in self._slot_siblings:
+            for _, buffer, _, _ in sibling.iter_transfer_state_entries():
+                sibling_bytes += get_tensor_size_bytes(buffer)
+        return self.mamba_cache.mem_usage_bytes() + sibling_bytes
 
 
 class HybridReqToTokenPool(ReqToTokenPool):
@@ -1710,6 +1730,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             enable_memory_saver=self.enable_memory_saver,
             speculative_num_draft_tokens=speculative_num_draft_tokens,
         )
+        self.ple_window_cache = None
         self.ngram_pool = NGramPool(
             size=mamba_size,
             spec_state_size=mamba_spec_state_size,
@@ -1858,6 +1879,74 @@ class HybridReqToTokenPool(ReqToTokenPool):
         integrations outside sglang that call it (LMCache's sglang adapter)."""
         return mamba_indices
 
+    def mamba2_layer_index(self, layer_id: int) -> int:
+        """Pool-side index of ``layer_id``'s state, gated on its HiCache transfer.
+
+        For a caller that wants one specific state tensor: it indexes the pool
+        tensor itself instead of taking a ``State`` sliced over every field.
+        """
+        assert layer_id in self.mamba_map
+        if (counter := getattr(self, "layer_transfer_counter", None)) is not None:
+            counter.wait_until(layer_id - self.start_layer)
+        return self.mamba_map[layer_id]
+
+    def mamba2_layer_cache(self, layer_id: int):
+        return self.mamba_pool.mamba2_layer_cache(self.mamba2_layer_index(layer_id))
+
+    def get_short_conv_indices(self, req_indices: torch.Tensor) -> torch.Tensor:
+        return self.get_mamba_indices(req_indices)
+
+    def short_conv_layer_cache(self, layer_id: int) -> torch.Tensor:
+        if (counter := getattr(self, "layer_transfer_counter", None)) is not None:
+            counter.wait_until(layer_id - self.start_layer)
+        return self.short_conv_pool.layer_cache(layer_id)
+
+    def short_conv_layer_intermediate_cache(
+        self, layer_id: int
+    ) -> Optional[torch.Tensor]:
+        return self.short_conv_pool.layer_intermediate_cache(layer_id)
+
+    def get_ngram_indices(self, req_indices: torch.Tensor) -> torch.Tensor:
+        return self.get_mamba_indices(req_indices)
+
+    def get_ngram_context(self, ngram_indices: torch.Tensor) -> torch.Tensor:
+        # HiCache restores slot-indexed PLE state on the same H->D stream as
+        # Mamba, before recording the first layer-done event.  PLE builds its
+        # shared N-gram batch before entering any decoder layer, so it cannot
+        # rely on short_conv_layer_cache()'s per-layer wait to order this read.
+        if (counter := getattr(self, "layer_transfer_counter", None)) is not None:
+            counter.wait_until(0)
+        return self.ngram_pool.get_context(ngram_indices)
+
+    def wait_for_hicache_load_complete(self) -> None:
+        """Order whole-slot consumers after an active layerwise H->D load."""
+        counter = getattr(self, "layer_transfer_counter", None)
+        if counter is not None:
+            counter.wait_until(counter.num_layers - 1)
+
+    def set_ngram_context(
+        self, ngram_indices: torch.Tensor, context: torch.Tensor
+    ) -> None:
+        self.ngram_pool.set_context(ngram_indices, context)
+
+    def set_ngram_intermediate_context(self, context: torch.Tensor) -> None:
+        self.ngram_pool.set_intermediate_context(context)
+
+    def get_speculative_mamba2_params_all_layers(self) -> MambaPool.SpeculativeState:
+        return self.mamba_pool.get_speculative_mamba2_params_all_layers()
+
+    def get_state_buf_infos(self):
+        return self.mamba_pool.get_contiguous_buf_infos()
+
+    def get_state_dim_per_tensor(self):
+        return self.mamba_pool.get_state_dim_per_tensor()
+
+    def get_state_slice_outer_counts(self):
+        return self.mamba_pool.get_state_slice_outer_counts()
+
+    def get_state_conv_shard_groups(self):
+        return self.mamba_pool.get_state_conv_shard_groups()
+
     def get_mamba_ping_pong_other_idx(self, mamba_next_track_idx: int) -> int:
         if self.mamba_ping_pong_track_buffer_size == 2:
             return 1 - mamba_next_track_idx
@@ -1911,6 +2000,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
         return mamba_value_donated
 
     def clear(self):
+        if _PB_TRIM5:
+            wait_for_pending_commit(self.mamba_pool)
         logger.info("Reset HybridReqToTokenPool")
         super().clear()
         self.state.clear()
@@ -2552,6 +2643,16 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                     )
                     assert self.head_dim % self._kv_vector_x == 0
                     assert self.v_head_dim % self._kv_vector_x == 0
+
+        # The fused NHD writer can store E4M3 directly. Native FP8 storage has
+        # the same bytes as the legacy uint8 view, and avoids a source view cast.
+        if (
+            envs.SGLANG_KV_FP8_FUSED_STORE.get()
+            and _is_cuda
+            and self.kv_cache_layout == "nhd"
+            and self.dtype == torch.float8_e4m3fn
+        ):
+            self.store_dtype = self.dtype
 
         self.quant_method = (
             quant_method if quant_method is not None else UnquantizedKVCacheMethod()
@@ -3204,6 +3305,40 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             return
 
         if (
+            envs.SGLANG_KV_FP8_FUSED_STORE.get()
+            and self.dtype == torch.float8_e4m3fn
+            and self.store_dtype == self.dtype
+            and self.kv_cache_layout == "nhd"
+            and not self.use_hnd
+            and dcp_kv_mask is None
+            and cache_k.dim() == 3
+            and cache_v.shape == cache_k.shape
+            and 1 <= cache_k.shape[0] <= 64
+            and cache_k.dtype == torch.bfloat16
+            and cache_v.dtype == torch.bfloat16
+            and cache_k.stride(2) == 1
+            and cache_k.stride(1) == cache_k.shape[2]
+            and cache_v.stride(2) == 1
+            and cache_v.stride(1) == cache_v.shape[2]
+            and loc.dim() == 1
+            and loc.shape[0] == cache_k.shape[0]
+            and loc.dtype in (torch.int32, torch.int64)
+            and loc.is_contiguous()
+        ):
+            from sglang.srt.mem_cache.fp8_kv_store import fp8_kv_store
+
+            fp8_kv_store(
+                cache_k,
+                cache_v,
+                self.k_buffer[layer_id - self.start_layer],
+                self.v_buffer[layer_id - self.start_layer],
+                loc,
+                k_scale,
+                v_scale,
+            )
+            return
+
+        if (
             self.kv_cache_layout == "vectorized_5d"
             and not self.use_hnd
             and dcp_kv_mask is None
@@ -3344,7 +3479,11 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         )
 
     def _quantized_scales(self, global_layer_id: int, k_scale, v_scale):
-        if k_scale is None and hasattr(self.quant_method, "k_scales_gpu"):
+        # Hybrid pools forward a default float 1.0; a host scalar would force a
+        # pageable H2D copy per write, which CUDA graph capture rejects.
+        if not isinstance(k_scale, torch.Tensor) and hasattr(
+            self.quant_method, "k_scales_gpu"
+        ):
             k_scale = self.quant_method.k_scales_gpu[
                 global_layer_id : global_layer_id + 1
             ]

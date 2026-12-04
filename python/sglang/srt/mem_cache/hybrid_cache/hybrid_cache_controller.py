@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import json
@@ -1135,6 +1137,7 @@ class HybridCacheController(BaseHiCacheController):
                     device_indices=pool_transfer.device_indices,
                     layer_mapper=entry.layer_mapper,
                     device_translate=entry.device_translate,
+                    is_mamba=pool_transfer.name == PoolName.MAMBA,
                 )
             )
         return transfers
@@ -1182,6 +1185,7 @@ class HybridCacheController(BaseHiCacheController):
                         device_indices=target_transfer.device_indices,
                         layer_mapper=draft_layer_mapper,
                         is_draft=True,
+                        is_mamba=target_transfer.is_mamba,
                     )
                 )
         return transfers

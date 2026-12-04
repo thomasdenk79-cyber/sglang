@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """KV pool carrying the QSA sparse-attention indexer caches.
 
 ``QSATokenToKVPool`` (compressed, Qwen4-Exp) adds the per-request pending
@@ -32,6 +34,8 @@ logger = logging.getLogger(__name__)
 # Reserve the value below PLE's request-wide sentinel for QSA's request-wide
 # RoPE ring, which is shared by all full-attention layers.
 QSA_ROPE_STATE_LAYER_ID = (1 << 32) - 2
+
+logger = logging.getLogger(__name__)
 
 
 def _index_k_bytes(*, kv_heads: int, head_dim: int, dtype: torch.dtype) -> int:

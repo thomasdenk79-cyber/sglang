@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright 2023-2024 SGLang Team
@@ -19,6 +21,7 @@
 """Inference-only Qwen2MoE model compatible with HuggingFace weights."""
 
 import logging
+import os
 from contextlib import nullcontext
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -30,6 +33,7 @@ from transformers import PretrainedConfig
 from sglang.kernels.ops.elementwise.elementwise import (
     fused_gate_sigmoid_mul,
     fused_gate_sigmoid_mul_add,
+    shared_expert_gate_sigmoid,
 )
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.distributed import (
@@ -40,6 +44,8 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers.quantization.w8a16_gemv import scratch_slot as _gemv_scratch_slot
+from sglang.srt.model_executor.forward_context import forward_batch_context
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
     AuxHiddenStateList,
@@ -129,8 +135,53 @@ from sglang.srt.utils import (
 )
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
+# R6: compute the shared-expert gate before the routed experts and let the HC
+# combine's apply stage do the `routed + gate * shared` join, so the separate
+# post-join gate/mul/add kernel disappears from the boundary.
+_SHARED_GATE_EARLY = envs.SGLANG_SHARED_GATE_EARLY.get()
+# The HC apply that absorbs the join only runs at decode widths (<= 32 rows).
+_SHARED_GATE_EARLY_MAX_ROWS = 32
 
 logger = logging.getLogger(__name__)
+
+# Fuse the shared expert's gate_up GEMV with its SiLU-and-mul epilogue: one CTA
+# owns columns n and n + intermediate_size, so the [M, 2*inter] intermediate is
+# never materialized and the separate act_and_mul launch disappears (48/step at
+# W4, 62 at W16). Requires the W8A16 Triton GEMV path (SGLANG_FP8_W8A16_GEMV=1).
+_SHARED_GATEUP_FUSED = os.environ.get("SGLANG_SHARED_GATEUP_FUSED", "0") == "1"
+_SHARED_GATEUP_FUSED_MAX_M = int(os.environ.get("SGLANG_FP8_W8A16_GEMV_MAX_M", "16"))
+if _SHARED_GATEUP_FUSED_MAX_M > 32:
+    raise ValueError("SGLANG_FP8_W8A16_GEMV_MAX_M must be <= 32")
+
+
+def _gateup_fused_layer_ok(layer: MergedColumnParallelLinear) -> bool:
+    """True when `layer` is exactly the plain per-channel FP8 linear the unfused
+    path would have routed through w8a16_gemv (same math, same scales).
+
+    Anything else -- block-quantized, marlin, mxfp8, a bias, a non-FP8 quant
+    method, or the W8A16 GEMV path being off -- keeps the two-kernel path.
+    """
+    from sglang.srt.layers.quantization.fp8 import (
+        _W8A16_GEMV_ENABLED,
+        Fp8LinearMethod,
+    )
+
+    if not _W8A16_GEMV_ENABLED or not isinstance(layer, MergedColumnParallelLinear):
+        return False
+    # MergedColumnParallelLinear([inter] * 2): the local shard is
+    # [gate_local | up_local], so column n pairs with n + N/2.
+    if len(layer.output_sizes) != 2 or layer.output_sizes[0] != layer.output_sizes[1]:
+        return False
+    if layer.bias is not None or layer.skip_bias_add:
+        return False
+    method = layer.quant_method
+    return (
+        isinstance(method, Fp8LinearMethod)
+        and not method.block_quant
+        and not method.use_marlin
+        and not method.use_mxfp8
+    )
+
 
 _is_cuda = is_cuda()
 _is_cpu = is_cpu()
@@ -225,11 +276,69 @@ class Qwen2MoeMLP(nn.Module):
         # Lazily derived after weight load (input_scale_inv does not exist yet
         # at construction time); the fused kernel requires a 1-D global scale.
         self._down_input_scale_inv_1d = None
+        # Tri-state: None = not probed yet (the quant method's post-load state
+        # is not final at construction time), then True/False.
+        self._gateup_fused_ok = None
+
+    def _silu_fp4_quant_fused(self, gate_up: torch.Tensor) -> tuple:
+        from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize
+
+        if self._down_input_scale_inv_1d is None:
+            self._down_input_scale_inv_1d = self.down_proj.input_scale_inv.reshape(1)
+        num_tokens = gate_up.shape[0]
+        masked_m = self._masked_m_cache.get(num_tokens)
+        if masked_m is None:
+            masked_m = torch.tensor(
+                [num_tokens], dtype=torch.int32, device=gate_up.device
+            )
+            self._masked_m_cache[num_tokens] = masked_m
+        y_fp4, y_sf = silu_and_mul_scaled_nvfp4_experts_quantize(
+            gate_up.unsqueeze(0),
+            masked_m,
+            self._down_input_scale_inv_1d,
+        )
+        # [M, K/2, 1] -> [M, K/2]; scale: expert-grouped 6-D swizzle
+        # (32, 4, m_blocks, 4, K/64, 1) -> the dense swizzled layout
+        # fp4_gemm expects (verified bit-exact vs fp4_quantize up to FP4
+        # rounding ties for M in 64..8192).
+        y_fp4 = y_fp4.squeeze(-1).view(torch.uint8)
+        m_padded = y_sf.shape[2] * y_sf.shape[0] * y_sf.shape[3]  # m_blocks*32*4
+        y_sf = y_sf.view(torch.uint8).permute(2, 4, 0, 1, 3, 5).reshape(m_padded, -1)
+        return y_fp4, y_sf
+
+    def _gateup_silu_fused(self, x: torch.Tensor):
+        """silu(gate) * up in the gate_up GEMV, or None if this call cannot use it."""
+        if not (
+            _SHARED_GATEUP_FUSED
+            and not self._enable_silu_fp4_quant_fusion
+            and isinstance(x, torch.Tensor)
+        ):
+            return None
+        if self._gateup_fused_ok is None:
+            self._gateup_fused_ok = _gateup_fused_layer_ok(self.gate_up_proj)
+        if not self._gateup_fused_ok:
+            return None
+        from sglang.srt.layers.quantization.w8a16_gemv import (
+            w8a16_gemv_silu_mul,
+            w8a16_gemv_silu_mul_supported,
+        )
+
+        # Fp8LinearMethod keeps the [K, N] transposed view on the layer; .t() is
+        # the [N, K]-contiguous weight the GEMV wants.
+        w = self.gate_up_proj.weight.t()
+        scale = self.gate_up_proj.weight_scale
+        if not w8a16_gemv_silu_mul_supported(x, w, scale, _SHARED_GATEUP_FUSED_MAX_M):
+            return None
+        return w8a16_gemv_silu_mul(x, w, scale)
 
     def forward(
         self,
         x,
     ):
+        fused = self._gateup_silu_fused(x)
+        if fused is not None:
+            out, _ = self.down_proj(fused)
+            return out
         gate_up, _ = self.gate_up_proj(x)
         if can_run_silu_fp4_quant_fusion(self, gate_up):
             x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))
@@ -282,6 +391,12 @@ def _smallm_router_topk_output(block, hidden_states):
 
 
 class Qwen2MoeSparseMoeBlock(nn.Module):
+    # Set by `forward` when SGLANG_SHARED_GATE_EARLY defers the shared-expert
+    # join to the caller's HC combine: (shared_output, fp32 gate per row).
+    _pending_shared_join = None
+    # Set by `_shared_expert_gate_early`, read once by the same forward.
+    _early_gate_value = None
+
     def __init__(
         self,
         layer_id: int,
@@ -374,13 +489,32 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             self.experts.runner_backend,
             routing_method_type=self.experts.routing_method_type,
         )
+        if is_nextn and envs.SGLANG_OPT_DRAFT_MOE_GEMV.get():
+            from sglang.srt.layers.moe.draft_moe_gemv import enable_draft_moe_gemv
 
+            enable_draft_moe_gemv(self.experts)
+
+        gate_prefix = add_prefix("gate", prefix)
+        gate_quant_config = None
+        if config.model_type == "qwen4_exp_text":
+            from sglang.srt.layers.quantization.modelopt_quant import (
+                qwen4_exp_dense_fp8_quant_config,
+            )
+
+            gate_quant_config = qwen4_exp_dense_fp8_quant_config(
+                quant_config, gate_prefix, "mlp_gates"
+            )
         self.gate = ReplicatedLinear(
             config.hidden_size,
             config.num_experts,
             bias=False,
-            quant_config=None,
-            prefix=add_prefix("gate", prefix),
+            quant_config=gate_quant_config,
+            prefix=gate_prefix,
+        )
+        self._router_gemv_enabled = (
+            envs.SGLANG_ROUTER_GEMV.get()
+            and config.model_type in ("qwen4_exp_text", "qwen3_5_moe_text")
+            and gate_quant_config is None
         )
         # When enable_shared_expert_fusion, the shared expert runs inside the MoE kernel
         # (via _append_shared_to_topk_output); a separate shared_expert MLP would
@@ -413,13 +547,20 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
         else:
             self.shared_expert = None
-        if _is_cpu and _is_cpu_amx_available:
+        shared_gate_prefix = add_prefix("shared_expert_gate", prefix)
+        shared_gate_quant_config = None
+        if config.model_type == "qwen4_exp_text":
+            shared_gate_quant_config = qwen4_exp_dense_fp8_quant_config(
+                quant_config, shared_gate_prefix, "mlp_gates"
+            )
+        self.shared_expert_gate_fp8 = shared_gate_quant_config is not None
+        if (_is_cpu and _is_cpu_amx_available) or self.shared_expert_gate_fp8:
             self.shared_expert_gate = ReplicatedLinear(
                 config.hidden_size,
                 1,
                 bias=False,
-                quant_config=None,
-                prefix=add_prefix("shared_expert_gate", prefix),
+                quant_config=shared_gate_quant_config,
+                prefix=shared_gate_prefix,
             )
         else:
             self.shared_expert_gate = torch.nn.Linear(config.hidden_size, 1, bias=False)
@@ -505,7 +646,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             fused_append_shared_experts_with_weights,
         )
 
-        if _use_aiter:
+        if _use_aiter and not self.shared_expert_gate_fp8:
             # HIP/aiter: fuse the shared_expert_gate GEMV + sigmoid + scale into
             # the append kernel, eliminating the standalone gate GEMM launch.
             # This subsumes the sigmoid-only fusion: there is no separate gate
@@ -552,7 +693,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         if self.shared_expert is not None:
             shared_output = self.shared_expert(hidden_states)
             if self.shared_expert_gate is not None and apply_gate:
-                if use_intel_amx_backend(self.shared_expert_gate):
+                if (
+                    not self.shared_expert_gate_fp8
+                    and use_intel_amx_backend(self.shared_expert_gate)
+                ):
                     shared_output = torch.ops.sgl_kernel.fused_linear_sigmoid_mul(
                         hidden_states,
                         self.shared_expert_gate.weight,
@@ -565,7 +709,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         sigmoid_gate_mul_broadcast,
                     )
 
-                    gate = self.shared_expert_gate(hidden_states)
+                    if self.shared_expert_gate_fp8:
+                        gate, _ = self.shared_expert_gate(hidden_states)
+                    else:
+                        gate = self.shared_expert_gate(hidden_states)
                     shared_output = sigmoid_gate_mul_broadcast(shared_output, gate)
                 elif _is_npu:
                     from sgl_kernel_npu.operators.activation import (
@@ -575,10 +722,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     gate = self.shared_expert_gate(hidden_states)
                     shared_output = fused_sigmoid_mul_broadcast(shared_output, gate)
                 else:
-                    shared_output = (
-                        F.sigmoid(self.shared_expert_gate(hidden_states))
-                        * shared_output
-                    )
+                    if self.shared_expert_gate_fp8:
+                        gate, _ = self.shared_expert_gate(hidden_states)
+                    else:
+                        gate = self.shared_expert_gate(hidden_states)
+                    shared_output = F.sigmoid(gate) * shared_output
 
         return shared_output
 
@@ -618,7 +766,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         shared_output = None
         if hidden_states.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
-            router_logits, _ = self.gate(hidden_states)
+            router_logits = self._forward_router_logits(hidden_states)
             if enable_dual_stream:
                 from sglang.srt.hardware_backend.npu.cmo import (
                     shared_expert_on_independent_stream,
@@ -631,7 +779,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             elif enable_cuda_shared_overlap:
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
-                with torch.cuda.stream(self.alt_stream):
+                with torch.cuda.stream(self.alt_stream), _gemv_scratch_slot(1):
                     shared_output = self._forward_shared_experts(hidden_states)
                     shared_output.record_stream(self.alt_stream)
                     shared_event = self.alt_stream.record_event()
@@ -661,6 +809,66 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             trace_sync("post_shared_add")
 
         return final_hidden_states
+
+    def _shared_gate_early_ok(
+        self, hidden_states: torch.Tensor, use_fused_gate: bool
+    ) -> bool:
+        """Whether the shared-expert join can be deferred to the HC combine.
+
+        Decode widths only. The HC apply that absorbs the join is itself
+        decode-only, so at prefill width deferring would buy nothing and would
+        pin a [tokens, hidden] tensor per layer until that layer's next MoE
+        forward -- 2 GB across the 48 layers at an 8k prefill chunk, which is
+        more than the W4 profile's headroom.
+        """
+        return bool(
+            _SHARED_GATE_EARLY
+            and use_fused_gate
+            and self.shared_expert is not None
+            and 0 < hidden_states.shape[0] <= _SHARED_GATE_EARLY_MAX_ROWS
+            and self.tp_size == 1
+            and get_moe_a2a_backend().is_none()
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+        )
+
+    def _shared_expert_gate_early(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        self._early_gate_value = shared_expert_gate_sigmoid(
+            hidden_states, self.shared_expert_gate.weight.squeeze()
+        )
+        return self._early_gate_value
+
+    def _forward_router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        weight = getattr(self.gate, "weight", None)
+        bias = getattr(self.gate, "bias", None)
+        if (
+            self._router_gemv_enabled
+            and weight is not None
+            and hidden_states.dim() == 2
+            and 1 <= hidden_states.shape[0] <= 16
+            and hidden_states.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and hidden_states.shape[1] % 128 == 0
+            and weight.shape[0] % 32 == 0
+            and weight.shape[1] == hidden_states.shape[1]
+            and hidden_states.is_contiguous()
+            and weight.is_contiguous()
+            and (
+                bias is None
+                or (bias.dtype == torch.bfloat16 and bias.is_contiguous())
+            )
+        ):
+            # Tuned skinny BF16 GEMV (split-K, M<=16); bf16 logits like the
+            # ReplicatedLinear path. The bias-free case is the only one here.
+            if bias is None:
+                from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv
+
+                return bf16_gemv(hidden_states, weight)
+            from sglang.srt.layers.moe.router_gemv import router_gemv
+
+            return router_gemv(hidden_states, weight, bias)
+        router_logits, _ = self.gate(hidden_states)
+        return router_logits
 
     def _forward_mega_moe(
         self, hidden_states: torch.Tensor, forward_batch: Optional[ForwardBatch]
@@ -732,7 +940,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             if topk_output is not None:
                 return self.experts(hidden_states, topk_output)
         # router_logits: (num_tokens, n_experts)
-        router_logits, _ = self.gate(hidden_states)
+        router_logits = self._forward_router_logits(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)
         if defer_finalize:
             if not self.supports_deferred_finalize:
@@ -769,6 +977,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         hidden_states: torch.Tensor,
         use_fused_gate: bool = False,
         defer_finalize: bool = False,
+        gate_early: bool = False,
     ) -> torch.Tensor:
         current_stream = torch.cuda.current_stream()
 
@@ -791,6 +1000,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             return router_output, shared_output
 
         self.alt_stream.wait_stream(current_stream)
+        # R6: after the fork, so the routed experts on the alt stream do not
+        # wait for it; the shared expert next to it is the shorter branch.
+        if gate_early:
+            self._shared_expert_gate_early(hidden_states)
         shared_output = (
             self._forward_shared_experts(
                 hidden_states.clone(), apply_gate=not use_fused_gate
@@ -815,7 +1028,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 staged = True
         # ===== END TO BE REFACTORED ====
 
-        with torch.cuda.stream(self.alt_stream):
+        with torch.cuda.stream(self.alt_stream), _gemv_scratch_slot(1):
             router_output = self._forward_router_experts(hidden_states)
 
         current_stream.wait_stream(self.alt_stream)
@@ -836,6 +1049,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_dim)
         if defer_finalize and num_tokens == 0:
             raise RuntimeError("Qwen deferred finalize does not support M=0")
+        # Never let a previous call's deferred join be picked up by mistake.
+        self._pending_shared_join = None
 
         if self._use_mega_moe:
             return self._forward_mega_moe(hidden_states, forward_batch)
@@ -851,8 +1066,17 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
 
         use_fused_gate = (
             self.shared_expert_gate is not None
+            and not self.shared_expert_gate_fp8
             and not use_intel_amx_backend(self.shared_expert_gate)
             and not is_npu()
+        )
+        # R6 (SGLANG_SHARED_GATE_EARLY): the shared-expert gate depends only on
+        # the MoE input, so it can be computed alongside the shared expert and
+        # the join handed to the caller's HC combine. `_shared_gate_early_ok`
+        # only decides *whether*; the launch itself has to sit inside the
+        # parallel region, or the alt stream waits on it.
+        gate_early = not defer_finalize and self._shared_gate_early_ok(
+            hidden_states, use_fused_gate
         )
 
         if hidden_states.shape[0] == 0:
@@ -876,8 +1100,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 hidden_states,
                 use_fused_gate=use_fused_gate,
                 defer_finalize=defer_finalize,
+                gate_early=gate_early,
             )
         else:
+            if gate_early:
+                self._shared_expert_gate_early(hidden_states)
             shared_output = self._forward_shared_experts(
                 hidden_states, apply_gate=not use_fused_gate and not defer_finalize
             )
@@ -903,7 +1130,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 reduce=sum_post_experts_output,
             )
 
-        if shared_output is not None:
+        early_gate = self._early_gate_value if gate_early else None
+        if shared_output is not None and early_gate is not None:
+            # Deferred: the caller (Qwen4Exp decoder layer) folds
+            # `final + gate * shared` into the HC combine's apply stage.
+            self._pending_shared_join = (shared_output, early_gate)
+        elif shared_output is not None:
             if use_fused_gate:
                 fused_gate_sigmoid_mul_add(
                     hidden_states,
@@ -1278,22 +1510,23 @@ class Qwen2MoeForCausalLM(nn.Module):
         input_embeds: torch.Tensor = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
-        hidden_states = self.model(
-            input_ids,
-            positions,
-            forward_batch,
-            input_embeds,
-            pp_proxy_tensors=pp_proxy_tensors,
-        )
-        aux_hidden_states = None
-        if self.capture_aux_hidden_states:
-            hidden_states, aux_hidden_states = hidden_states
-        if self.pp_group.is_last_rank:
-            return self.logits_processor(
-                input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
+        with forward_batch_context(forward_batch):
+            hidden_states = self.model(
+                input_ids,
+                positions,
+                forward_batch,
+                input_embeds,
+                pp_proxy_tensors=pp_proxy_tensors,
             )
-        else:
-            return hidden_states
+            aux_hidden_states = None
+            if self.capture_aux_hidden_states:
+                hidden_states, aux_hidden_states = hidden_states
+            if self.pp_group.is_last_rank:
+                return self.logits_processor(
+                    input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
+                )
+            else:
+                return hidden_states
 
     @property
     def start_layer(self):

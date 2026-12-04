@@ -136,6 +136,12 @@ class NixlRegistry:
         except Exception:
             return True
 
+    def _allocate_file_dev_ids(self, count: int) -> range:
+        with self._file_devid_lock:
+            base = self._file_devid_next
+            self._file_devid_next += count
+        return range(base, base + count)
+
     @contextmanager
     def storage(self, buffers, keys, direction):
         """Open + register the storage side; deregister and close fds on exit.

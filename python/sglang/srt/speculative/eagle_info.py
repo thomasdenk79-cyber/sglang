@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 import logging
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
@@ -8,10 +10,12 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind, WindowRead
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 
 logger = logging.getLogger(__name__)
+SPEC_SPARSE_RS = envs.SGLANG_OPT_SPEC_SPARSE_RS.get()
 
 
 @dataclass
@@ -39,6 +43,13 @@ class EagleVerifyInput(SpecInput):
     # The iteration's plan when the draft planned the verify window
     # (`prepared_out_cache_loc`); verify and draft extend take it.
     iteration_ids: Optional[IterationIds] = None
+    draft_support_probs: torch.Tensor = None
+    draft_support_tokens: torch.Tensor = None
+    draft_context_vocab: bool = False
+    # VT accepted draft cap, excluding the bonus; CUDA int32 [bs].
+    vt_lens: Optional[torch.Tensor] = None
+    # HOSTW may verify fewer rows than the draft's already-reserved KV window.
+    draft_reserved_token_num: Optional[int] = None
 
     # Shape info for padding
     num_tokens_per_req: int = -1  # -1 auto-fills from draft_token_num.
@@ -179,6 +190,9 @@ class EagleDraftInput(SpecInput):
     # Draft proposal q from draft-extend, only set under rejection sampling:
     # (b, vocab) single-layer; (b, num_steps, vocab) multi-layer chain.
     draft_probs: torch.Tensor = None
+    draft_support_probs: torch.Tensor = None
+    draft_support_tokens: torch.Tensor = None
+    draft_context_vocab: bool = False
     # shape: (b, hidden_size) - one hidden per req, consumed by `draft` forward.
     # None when the spec algorithm's draft doesn't read hidden_states
     # (e.g., STANDALONE — vanilla LLM draft).
@@ -245,7 +259,16 @@ class EagleDraftInput(SpecInput):
             draft_probs=(
                 torch.empty((0, vocab_size), device=device, dtype=torch.float32)
                 if get_spec().speculative_use_rejection_sampling
+                and not SPEC_SPARSE_RS
                 else None
+            ),
+            draft_support_probs=(
+                torch.empty((0, envs.SGLANG_RS_DRAFT_TOPK.get()), device=device, dtype=torch.float32)
+                if SPEC_SPARSE_RS else None
+            ),
+            draft_support_tokens=(
+                torch.empty((0, envs.SGLANG_RS_DRAFT_TOPK.get()), device=device, dtype=torch.int64)
+                if SPEC_SPARSE_RS else None
             ),
             capture_hidden_mode=capture_hidden_mode,
         )
@@ -263,6 +286,9 @@ class EagleDraftInput(SpecInput):
         self.topk_index = self.topk_index[new_indices]
         if self.draft_probs is not None:
             self.draft_probs = self.draft_probs[new_indices]
+        if self.draft_support_probs is not None:
+            self.draft_support_probs = self.draft_support_probs[new_indices]
+            self.draft_support_tokens = self.draft_support_tokens[new_indices]
         if self.hidden_states is not None:
             self.hidden_states = self.hidden_states[new_indices]
         self.bonus_tokens = self.bonus_tokens[new_indices]
@@ -302,6 +328,8 @@ class EagleDraftInput(SpecInput):
             self.topk_p = spec_info.topk_p
             self.topk_index = spec_info.topk_index
             self.draft_probs = spec_info.draft_probs
+            self.draft_support_probs = spec_info.draft_support_probs
+            self.draft_support_tokens = spec_info.draft_support_tokens
             self.dsa_topk_indices = spec_info.dsa_topk_indices
             return
         if len(spec_info.topk_index) == 0:
@@ -326,6 +354,9 @@ class EagleDraftInput(SpecInput):
             self.dsa_topk_indices = None
         if self.draft_probs is not None and spec_info.draft_probs is not None:
             self.draft_probs = torch.cat([self.draft_probs, spec_info.draft_probs])
+        if self.draft_support_probs is not None and spec_info.draft_support_probs is not None:
+            self.draft_support_probs = torch.cat([self.draft_support_probs, spec_info.draft_support_probs])
+            self.draft_support_tokens = torch.cat([self.draft_support_tokens, spec_info.draft_support_tokens])
 
 
 @dataclass

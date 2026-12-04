@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/layers/quantization/fp8.py
@@ -10,6 +12,13 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
 import torch.nn.functional as F
+
+import os as _os
+
+_W8A16_GEMV_ENABLED = _os.environ.get("SGLANG_FP8_W8A16_GEMV", "0") == "1"
+_W8A16_GEMV_MAX_M = int(_os.environ.get("SGLANG_FP8_W8A16_GEMV_MAX_M", "16"))
+if _W8A16_GEMV_MAX_M > 32:
+    raise ValueError("SGLANG_FP8_W8A16_GEMV_MAX_M must be <= 32")
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
@@ -830,6 +839,8 @@ class Fp8LinearMethod(LinearMethodBase):
         elif self.use_mxfp8:
             # MXFP8 (e4m3fn + UE8M0) must NOT be fnuz-normalized; check before
             # the fnuz branch since is_fp8_fnuz() is also True on gfx942.
+            if self._dequantize_mxfp8_small_shape_to_bf16(layer):
+                return
             if not self.is_checkpoint_fp8_serialized:
                 self._quantize_mxfp8_weights(layer)
                 return
@@ -1298,7 +1309,48 @@ class Fp8LinearMethod(LinearMethodBase):
         self._process_mxfp8_linear_weight_scale(layer)
         layer.input_scale = None
 
+    def _dequantize_mxfp8_small_shape_to_bf16(self, layer: Module) -> bool:
+        """Run an MXFP8 layer whose GEMM shape is too small as a bf16 GEMM.
+
+        Every MXFP8 dense backend requires ``n >= 128`` and ``k >= 128`` and
+        raises on the first forward otherwise. Weights below that are
+        dequantized once at load time instead; :meth:`apply` then skips the
+        MXFP8 path entirely. Returns whether the layer was handled here.
+        """
+        n, k = layer.weight.shape
+        if n >= 128 and k >= 128:
+            return False
+        logger.warning_once(
+            "MXFP8 dense kernels need n >= 128 and k >= 128; smaller MXFP8 "
+            "layers run as a bf16 linear instead of an MXFP8 GEMM."
+        )
+        if self.is_checkpoint_fp8_serialized:
+            from sglang.srt.layers.quantization.mxfp8_block_convert import (
+                dequant_mxfp8_2d_to_bf16,
+            )
+
+            layer.weight = Parameter(
+                dequant_mxfp8_2d_to_bf16(
+                    layer.weight.data, layer.weight_scale_inv.data
+                ),
+                requires_grad=False,
+            )
+            # UE8M0 scales are folded into the bf16 weight.
+            layer.weight_scale_inv = None
+        # Online MXFP8 keeps the bf16 checkpoint weight, so skipping the
+        # quantization is the same fallback as dequantizing a serialized one.
+        layer.dequantized_bf16 = True
+        return True
+
     def process_weights_after_loading(self, layer: Module) -> None:
+        # N1 stage C: some dense categories are served as NVFP4 instead of FP8. This has
+        # to happen before the FP8 quantisation below, while layer.weight is still the
+        # loaded BF16 tensor -- see nvfp4_dense.maybe_pack_dense_nvfp4.
+        from sglang.srt.layers.quantization.nvfp4_dense import maybe_pack_dense_nvfp4
+
+        if maybe_pack_dense_nvfp4(layer):
+            return
+
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
             # Only LinearBase defines this; an MXFP8 ParallelLMHead does not.
@@ -1463,6 +1515,153 @@ class Fp8LinearMethod(LinearMethodBase):
             prepare_fp8_layer_for_marlin(layer, not self.block_quant)
             # Activations not quantized for marlin.
             del layer.input_scale
+            return
+
+        if (
+            _W8A16_GEMV_ENABLED
+            and not self.block_quant
+            and not self.use_mxfp8
+            and layer.weight.dtype == torch.float8_e4m3fn
+        ):
+            # Materialize the GEMV's per-device scratch here, before any CUDA
+            # graph is captured: warm-up runs at prefill widths where `apply`
+            # never reaches the GEMV, so the first split-K call would otherwise
+            # allocate inside a capture and land in that graph's private pool.
+            from sglang.srt.layers.quantization.w8a16_gemv import prealloc
+
+            prealloc(layer.weight.device)
+
+    def _w8a16_gemv_ok(self, layer: torch.nn.Module, x: torch.Tensor) -> bool:
+        """Whether `apply` would route this call through the W8A16 Triton GEMV."""
+        from sglang.srt.model_executor.forward_context import get_gemv_m_limit
+
+        return (
+            _W8A16_GEMV_ENABLED
+            and not self.use_marlin
+            and not self.block_quant
+            and not self.use_mxfp8
+            and isinstance(x, torch.Tensor)
+            and x.dim() == 2
+            and x.shape[0] <= get_gemv_m_limit(_W8A16_GEMV_MAX_M)
+            and x.dtype == torch.bfloat16
+            and layer.weight.dtype == torch.float8_e4m3fn
+            and layer.weight_scale.numel() == layer.weight.shape[1]
+        )
+
+    def apply_into(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        out: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """`apply` writing straight into `out`, or None when that is not possible.
+
+        Only the W8A16 GEMV path can do this; every other backend allocates its
+        own output, so the caller must fall back to `apply` when this returns
+        None. `out` may be fp32 (the shared next-token logits buffer) — the GEMV
+        still rounds its fp32 accumulator to bf16 first, so the values are
+        bit-identical to `apply` followed by `out.copy_(...)`.
+        """
+        if bias is not None or not self._w8a16_gemv_ok(layer, x):
+            return None
+        from sglang.srt.layers.quantization.w8a16_gemv import w8a16_gemv
+
+        w = layer.weight.t()
+        if (
+            tuple(out.shape) != (x.shape[0], w.shape[0])
+            or out.dtype not in (torch.bfloat16, torch.float32)
+            or out.device != x.device
+            or out.stride(1) != 1
+        ):
+            return None
+        return w8a16_gemv(x, w, layer.weight_scale, out=out)
+
+    def apply_norm_gated(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        z: torch.Tensor,
+        norm_weight: torch.Tensor,
+        group_size: int,
+        eps: float,
+        sigmoid_gate: bool = False,
+        bias: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """`apply` with a gated RMSNorm over `x` folded into the GEMV's A-load.
+
+        Computes ``apply(layer, rms_norm_gated(x, z))`` -- each contiguous
+        ``group_size`` slice of an `x` row is one RMS group, normalised,
+        scaled by `norm_weight`, multiplied by ``silu(z)`` (or ``sigmoid(z)``)
+        and rounded to bf16, exactly as the standalone layer-norm kernel does,
+        before the same k-loop consumes it. Returns None when this call cannot
+        take the GEMV path, and the caller must then normalise separately.
+
+        Numerics: the fp32 sum of squares is summed in the GEMV tile's thread
+        layout rather than the norm kernel's, so the pre-round value can differ
+        in the last fp32 bit; after the bf16 round the result is within 1 ulp.
+        """
+        if bias is not None or not self._w8a16_gemv_ok(layer, x):
+            return None
+        from sglang.srt.layers.quantization.w8a16_gemv import (
+            w8a16_gemv_norm_gated,
+            w8a16_gemv_norm_gated_supported,
+        )
+
+        w = layer.weight.t()
+        if not w8a16_gemv_norm_gated_supported(
+            x, w, layer.weight_scale, z, norm_weight, group_size
+        ):
+            return None
+        return w8a16_gemv_norm_gated(
+            x,
+            w,
+            layer.weight_scale,
+            z,
+            norm_weight,
+            group_size,
+            eps,
+            sigmoid_gate,
+        )
+
+    def apply_into_split(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        out: torch.Tensor,
+        out2: torch.Tensor,
+        split_n: int,
+        bias: Optional[torch.Tensor] = None,
+    ) -> bool:
+        """`apply` writing the output columns into two caller-owned buffers.
+
+        Columns [0, split_n) land in `out`, columns [split_n, N) in `out2` at
+        column `n - split_n`. Only the GEMV's store epilogue differs from
+        `apply_into`, so the bytes are identical to `apply` followed by two
+        slice copies. Returns False when this call cannot take the GEMV path
+        (the caller must then fall back to `apply`).
+        """
+        if bias is not None or not self._w8a16_gemv_ok(layer, x):
+            return False
+        from sglang.srt.layers.quantization.w8a16_gemv import w8a16_gemv
+
+        w = layer.weight.t()
+        N = w.shape[0]
+        M = x.shape[0]
+        if (
+            not (0 < split_n < N)
+            or tuple(out.shape) != (M, split_n)
+            or tuple(out2.shape) != (M, N - split_n)
+            or out.dtype is not torch.bfloat16
+            or out2.dtype is not torch.bfloat16
+            or out.device != x.device
+            or out2.device != x.device
+            or out.stride(1) != 1
+            or out2.stride(1) != 1
+        ):
+            return False
+        w8a16_gemv(x, w, layer.weight_scale, out=out, out2=out2, split_n=split_n)
+        return True
 
     def apply(
         self,
@@ -1470,6 +1669,12 @@ class Fp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if getattr(layer, "dequantized_bf16", False):
+            # This MXFP8 layer's shape is below the dense kernels' minimum
+            # (n >= 128 and k >= 128); see
+            # _dequantize_mxfp8_small_shape_to_bf16.
+            return F.linear(x, layer.weight, bias)
+
         if self.use_marlin:
             return torch.ops.sglang.apply_fp8_marlin_linear(
                 input=x,
@@ -1480,6 +1685,17 @@ class Fp8LinearMethod(LinearMethodBase):
                 size_k=layer.input_size_per_partition,
                 bias=bias,
             )
+
+        # Weight-only FP8 (W8A16) Triton GEMV for skinny decode/verify shapes.
+        # Opt-in via SGLANG_FP8_W8A16_GEMV=1; requires the per-channel cutlass
+        # weight layout (weight stored transposed [K, N], weight_scale [N, 1]).
+        if self._w8a16_gemv_ok(layer, x):
+            from sglang.srt.layers.quantization.w8a16_gemv import w8a16_gemv
+
+            y = w8a16_gemv(x, layer.weight.t(), layer.weight_scale)
+            if bias is not None:
+                y = y + bias
+            return y
 
         if _is_hip and self.block_fp8_as_mxfp8 and self.mxfp8_dense_backend.is_gfx95():
             return fp8_hip.apply_dense(self, layer, x, bias)
