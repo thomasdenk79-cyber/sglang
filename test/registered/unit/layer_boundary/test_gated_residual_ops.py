@@ -12,6 +12,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.qwen4_exp import (
     Qwen4ExpLayerExtensionMixin,
     _build_qwen4_exp_stages,
+    _can_defer_hc_to_next_layer,
     _PendingHCCombine,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -259,6 +260,13 @@ class TestGatedResidualOps(CustomTestCase):
         self.assertEqual(written.shape, (2, WIDE))
 
     def test_attention_combine_then_mix_dispatches_and_carries_next_coefficients(self):
+        received = []
+
+        def real_attn_fused(hidden_states, residuals):
+            received.append((hidden_states, residuals))
+            residual, normed, partials = residuals
+            return self.output, (residual, normed, partials)
+
         fused_residual = torch.full((2, WIDE), 3.0)
         fused_normed = torch.full((2, WIDE), 4.0)
         fused_partials = torch.full((2, HC_COUNT), 5.0)
@@ -303,7 +311,15 @@ class TestGatedResidualOps(CustomTestCase):
             ops.attn_update, self.output, residual, None
         )
 
-        state.attn_fused.assert_called_once_with(self.output, residual)
+        state.attn_fused.assert_called_once()
+        fused_args = state.attn_fused.call_args.args
+        self.assertEqual(len(fused_args), 2)
+        self.assertIs(fused_args[0], self.output)
+        fused_residuals = fused_args[1]
+        self.assertEqual(len(fused_residuals), 3)
+        self.assertIs(fused_residuals[0], residual)
+        torch.testing.assert_close(fused_residuals[1], carried[1])
+        self.assertIsNone(fused_residuals[2])
         torch.testing.assert_close(got_residual, expected_residual)
         torch.testing.assert_close(got_input, expected_input)
 
@@ -323,8 +339,19 @@ class TestGatedResidualOps(CustomTestCase):
             _hc_norms=None,
         )
 
-        with patch("sglang.srt.models.qwen4_exp.get_parallel") as parallel:
-            parallel.return_value.attn_tp_size = 1
+        parallel = SimpleNamespace(
+            attn_tp_size=1,
+            attn_dp_size=1,
+            attn_cp_size=1,
+            moe_ep_size=1,
+        )
+        attn_tp = SimpleNamespace(input_scattered=False)
+        a2a = SimpleNamespace(is_none=lambda: True)
+        with (
+            patch("sglang.srt.models.qwen4_exp.get_parallel", return_value=parallel),
+            patch("sglang.srt.models.qwen4_exp.get_attn_tp_context", return_value=attn_tp),
+            patch("sglang.srt.models.qwen4_exp.get_moe_a2a_backend", return_value=a2a),
+        ):
             pending = Qwen4ExpLayerExtensionMixin._ffn_combine(
                 layer, block_output, residuals
             )
@@ -349,6 +376,103 @@ class TestGatedResidualOps(CustomTestCase):
             gate_stream="stream",
         )
         self.assertIs(result, hc.combine_then_mix.return_value)
+
+    def test_layer_combine_rejects_topology_and_active_norm_context(self):
+        output = torch.full((2, HIDDEN), 6.0)
+        residual = torch.full((2, WIDE), 2.0)
+        residuals = (residual, residual, torch.full((2, HC_COUNT), 1.0))
+
+        topology_cases = (
+            dict(attn_dp_size=2, attn_cp_size=1, moe_ep_size=1, scattered=False, a2a=False),
+            dict(attn_dp_size=1, attn_cp_size=2, moe_ep_size=1, scattered=False, a2a=False),
+            dict(attn_dp_size=1, attn_cp_size=1, moe_ep_size=2, scattered=False, a2a=False),
+            dict(attn_dp_size=1, attn_cp_size=1, moe_ep_size=1, scattered=True, a2a=False),
+            dict(attn_dp_size=1, attn_cp_size=1, moe_ep_size=1, scattered=False, a2a=True),
+        )
+        for case in topology_cases:
+            with self.subTest(case=case):
+                hc = SimpleNamespace(
+                    _layer_apply_fused=True,
+                    combine=Mock(return_value=output),
+                )
+                layer = SimpleNamespace(
+                    _hc_defer_to_next_layer=True,
+                    mlp_hyper_connection=hc,
+                    mlp=SimpleNamespace(_pending_shared_join=None),
+                    _hc_norms=None,
+                )
+                parallel = SimpleNamespace(
+                    attn_tp_size=1,
+                    attn_dp_size=case["attn_dp_size"],
+                    attn_cp_size=case["attn_cp_size"],
+                    moe_ep_size=case["moe_ep_size"],
+                )
+                attn_tp = SimpleNamespace(input_scattered=case["scattered"])
+                a2a = SimpleNamespace(is_none=lambda: not case["a2a"])
+                with (
+                    patch("sglang.srt.models.qwen4_exp.get_parallel", return_value=parallel),
+                    patch("sglang.srt.models.qwen4_exp.get_attn_tp_context", return_value=attn_tp),
+                    patch("sglang.srt.models.qwen4_exp.get_moe_a2a_backend", return_value=a2a),
+                ):
+                    result = Qwen4ExpLayerExtensionMixin._ffn_combine(layer, output, residuals)
+                self.assertIs(result, output)
+                hc.combine.assert_called_once_with(output, residuals)
+
+        combined = residual + 1
+        hc = SimpleNamespace(
+            _layer_apply_fused=True,
+            combine=Mock(return_value=output),
+            combine_and_normalize=Mock(return_value=(combined, None)),
+        )
+        norms = SimpleNamespace(next_norm=object())
+        layer = SimpleNamespace(
+            _hc_defer_to_next_layer=True,
+            mlp_hyper_connection=hc,
+            mlp=SimpleNamespace(_pending_shared_join=None),
+            _hc_norms=norms,
+        )
+        parallel = SimpleNamespace(attn_tp_size=1, attn_dp_size=1, attn_cp_size=1, moe_ep_size=1)
+        attn_tp = SimpleNamespace(input_scattered=False)
+        a2a = SimpleNamespace(is_none=lambda: True)
+        with (
+            patch("sglang.srt.models.qwen4_exp.get_parallel", return_value=parallel),
+            patch("sglang.srt.models.qwen4_exp.get_attn_tp_context", return_value=attn_tp),
+            patch("sglang.srt.models.qwen4_exp.get_moe_a2a_backend", return_value=a2a),
+        ):
+            result = Qwen4ExpLayerExtensionMixin._ffn_combine(layer, output, residuals)
+        self.assertIs(result, combined)
+        hc.combine.assert_not_called()
+        hc.combine_and_normalize.assert_called_once_with(
+            output, residuals, norms.next_norm
+        )
+        self.assertIsNone(norms.output)
+
+    def test_qwen4_pp_stage_defer_fields(self):
+        config = SimpleNamespace(
+            num_hidden_layers=8,
+            ple_layer_ids=(3,),
+            hc_count=HC_COUNT,
+            hidden_size=HIDDEN,
+            hc_lowrank=1,
+            rms_norm_eps=1e-5,
+        )
+        for pp_size, start, end, layer_id, expected in (
+            (1, 0, 8, 1, True),
+            (1, 4, 7, 4, True),
+            (2, 0, 4, 2, False),
+            (2, 0, 4, 3, False),
+            (2, 4, 8, 4, True),
+            (2, 4, 8, 7, False),
+        ):
+            with self.subTest(pp_size=pp_size, start=start, end=end, layer_id=layer_id):
+                allowed = _can_defer_hc_to_next_layer(
+                    config,
+                    layer_id,
+                    pp_size=pp_size,
+                    start_layer=start,
+                    end_layer=end,
+                )
+                self.assertEqual(allowed, expected)
 
     def test_layer_combine_guards_fall_back_without_missing_combine(self):
         cases = (
@@ -377,8 +501,19 @@ class TestGatedResidualOps(CustomTestCase):
                     mlp=SimpleNamespace(_pending_shared_join=None),
                     _hc_norms=None,
                 )
-                with patch("sglang.srt.models.qwen4_exp.get_parallel") as parallel:
-                    parallel.return_value.attn_tp_size = tp
+                parallel = SimpleNamespace(
+                    attn_tp_size=tp,
+                    attn_dp_size=1,
+                    attn_cp_size=1,
+                    moe_ep_size=1,
+                )
+                attn_tp = SimpleNamespace(input_scattered=False)
+                a2a = SimpleNamespace(is_none=lambda: True)
+                with (
+                    patch("sglang.srt.models.qwen4_exp.get_parallel", return_value=parallel),
+                    patch("sglang.srt.models.qwen4_exp.get_attn_tp_context", return_value=attn_tp),
+                    patch("sglang.srt.models.qwen4_exp.get_moe_a2a_backend", return_value=a2a),
+                ):
                     result = Qwen4ExpLayerExtensionMixin._ffn_combine(
                         layer, output, local_residuals
                     )

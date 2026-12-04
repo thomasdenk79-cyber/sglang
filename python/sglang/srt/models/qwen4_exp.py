@@ -2495,6 +2495,15 @@ def _has_ple(layer_id, config) -> bool:
     return (layer_id + 1) in config.ple_layer_ids
 
 
+def _can_defer_hc_to_next_layer(config, layer_id, *, pp_size, start_layer, end_layer) -> bool:
+    next_layer_id = layer_id + 1
+    return (
+        next_layer_id < int(config.num_hidden_layers)
+        and next_layer_id not in config.ple_layer_ids
+        and (pp_size == 1 or start_layer <= next_layer_id < end_layer)
+    )
+
+
 def _shards_rows_over_cp(forward_batch: ForwardBatch) -> bool:
     """A CP extend under CP-TP group sharing: every layer runs on this rank's
     zigzag token rows, and the GDN and the PLE gather the sequence in global
@@ -2639,13 +2648,16 @@ class Qwen4ExpLayerExtensionMixin:
             else "mlp_hyper_connection"
         )
         # H2: may this layer's MoE combine be deferred into the next layer's
-        # attention mix? The next layer has to exist and must not run a PLE --
-        # the PLE query reads the combined residual, so the apply cannot move
-        # past it. (The draft backbone is one layer, so it never defers.)
-        next_layer_id = layer_id + 1
-        self._hc_defer_to_next_layer = next_layer_id < int(
-            config.num_hidden_layers
-        ) and (next_layer_id + 1) not in config.ple_layer_ids
+        # attention mix? The next layer has to exist, remain in this pipeline
+        # stage, and must not run a PLE -- the PLE query reads the combined
+        # residual, so the apply cannot move past it.
+        self._hc_defer_to_next_layer = _can_defer_hc_to_next_layer(
+            config,
+            layer_id,
+            pp_size=get_parallel().pp_size,
+            start_layer=getattr(self, "start_layer", 0),
+            end_layer=getattr(self, "end_layer", int(config.num_hidden_layers)),
+        )
 
         self.attn_hyper_connection = GatedResidual(
             hc_config,
@@ -2790,11 +2802,22 @@ class Qwen4ExpLayerExtensionMixin:
         if pending is not None:
             self.mlp._pending_shared_join = None
         hc = self.mlp_hyper_connection
+        parallel = get_parallel()
+        norms_active = self._hc_norms is not None
+        topology_supported = (
+            parallel.attn_dp_size == 1
+            and parallel.attn_cp_size == 1
+            and parallel.moe_ep_size == 1
+            and not get_attn_tp_context().input_scattered
+            and get_moe_a2a_backend().is_none()
+        )
         if (
             pending is None
+            and not norms_active
             and self._hc_defer_to_next_layer
+            and topology_supported
             and getattr(hc, "_layer_apply_fused", False)
-            and get_parallel().attn_tp_size == 1
+            and parallel.attn_tp_size == 1
             and len(residuals) > 2
             and residuals[2] is not None
             and 0 < hidden_states.shape[0] <= 16

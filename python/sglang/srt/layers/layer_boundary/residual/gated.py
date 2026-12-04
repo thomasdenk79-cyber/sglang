@@ -86,7 +86,12 @@ class GatedResidualState:
         if out_norm is not None:
             return None
         callback = getattr(self, "attn_fused", None)
-        return callback(hidden_states, residual) if callback is not None else None
+        if callback is None:
+            return None
+        return callback(
+            hidden_states,
+            (residual, self.normed, self.gate_partials),
+        )
 
     def apply_attn_combine(self, hidden_states, residual):
         return self.attn_combine(
