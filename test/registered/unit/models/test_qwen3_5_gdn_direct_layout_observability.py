@@ -44,7 +44,7 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
     def _module(*, static=True, split_result=True, nvfp4=False):
         split = MagicMock(return_value=split_result)
         nvfp4_split = MagicMock(return_value=nvfp4) if nvfp4 is not None else None
-        weight = torch.empty(8, 4, dtype=torch.bfloat16)
+        weight = torch.empty(4, 8, dtype=torch.bfloat16)
         module = SimpleNamespace(
             hidden_size=8,
             key_dim=1,
@@ -106,7 +106,7 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
             module.attn_tp_size = 1
             module._fused_in_proj_weight = None
             module._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
-            module.in_proj_qkvz.weight = torch.empty(8, 4)
+            module.in_proj_qkvz.weight = torch.empty(4, 8)
             module.in_proj_ba.weight = torch.empty(2, 8, dtype=torch.bfloat16)
             module.in_proj_qkvz.bias = None
             module.in_proj_ba.bias = None
@@ -122,7 +122,7 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
         module.attn_tp_size = 2
         module._fused_in_proj_weight = None
         module._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
-        module.in_proj_qkvz.weight = torch.empty(8, 4)
+        module.in_proj_qkvz.weight = torch.empty(4, 8)
         module.in_proj_ba.weight = torch.empty(2, 8, dtype=torch.bfloat16)
         module.in_proj_qkvz.bias = None
         module.in_proj_ba.bias = None
@@ -144,14 +144,14 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
         self.assertEqual(self.stats["static_reject"], 1)
         self.assertIn("layer=7", logs.output[0])
         self.assertIn("attention_tp_one,ba_triton_gemv", logs.output[0])
-        self.assertIn("actual_shape=(8, 4)", logs.output[0])
+        self.assertIn("actual_shape=(4, 8)", logs.output[0])
         self.assertIn("hidden_size=8", logs.output[0])
         self.assertIn("key_dim=1", logs.output[0])
         self.assertIn("value_dim=1", logs.output[0])
         self.assertIn("num_k_heads=1", logs.output[0])
         self.assertIn("num_v_heads=1", logs.output[0])
         self.assertIn("quant_method_class=SimpleNamespace", logs.output[0])
-        self.assertIn("weight_stride=(4, 1)", logs.output[0])
+        self.assertIn("weight_stride=(8, 1)", logs.output[0])
         split.assert_not_called()
 
     def test_static_gate_accepts_qwen4_fp8_transposed_layout(self):
@@ -165,7 +165,7 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
         module.attn_tp_size = 1
         module._fused_in_proj_weight = None
         module._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
-        module.in_proj_qkvz.weight = torch.empty(2560, 16384)
+        module.in_proj_qkvz.weight = torch.empty(16384, 2560)
         module.in_proj_ba.weight = torch.empty(96, 2560, dtype=torch.bfloat16)
         module.in_proj_qkvz.bias = None
         module.in_proj_ba.bias = None
@@ -187,7 +187,7 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
         module.attn_tp_size = 1
         module._fused_in_proj_weight = None
         module._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
-        module.in_proj_qkvz.weight = torch.empty(7, 4)
+        module.in_proj_qkvz.weight = torch.empty(4, 7)
         module.in_proj_ba.weight = torch.empty(2, 8, dtype=torch.bfloat16)
         module.in_proj_qkvz.bias = None
         module.in_proj_ba.bias = None
@@ -209,7 +209,7 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
         module.attn_tp_size = 1
         module._fused_in_proj_weight = None
         module._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
-        module.in_proj_qkvz.weight = torch.empty(8, 5)
+        module.in_proj_qkvz.weight = torch.empty(5, 8)
         module.in_proj_ba.weight = torch.empty(2, 8, dtype=torch.bfloat16)
         module.in_proj_qkvz.bias = None
         module.in_proj_ba.bias = None
@@ -237,7 +237,7 @@ class TestGdnDirectLayoutObservability(unittest.TestCase):
         module.attn_tp_size = 1
         module._fused_in_proj_weight = None
         module._fused_input_proj_cpu_enabled = SimpleNamespace(value=False)
-        module.in_proj_qkvz.weight = torch.empty(7, 4)
+        module.in_proj_qkvz.weight = torch.empty(4, 7)
         module.in_proj_ba.weight = torch.empty(2, 8, dtype=torch.bfloat16)
         module.in_proj_qkvz.bias = None
         module.in_proj_ba.bias = None
