@@ -310,7 +310,10 @@ export SGLANG_IMPORT_GC_OFF="${SGLANG_IMPORT_GC_OFF:-1}"
 # one pinned FlashInfer workspace slab, and the PLE host buffer as anonymous memory (SGLANG_PLE_HOST_ALLOC= for pinned).
 export SGLANG_MTP_INDEX_PLAN="${SGLANG_MTP_INDEX_PLAN:-1}"
 export SGLANG_GRAPH_GC_COLLECT="${SGLANG_GRAPH_GC_COLLECT-once}"
-export SGLANG_CUTE_DSL_PERSIST="${SGLANG_CUTE_DSL_PERSIST:-1}"
+# C03 owns the missing cute_dsl_cache module. Keep this route off until that
+# provider and its behavior test are landed; importing a target runner with
+# the REF default (=1) otherwise fails before weight load.
+export SGLANG_CUTE_DSL_PERSIST="${SGLANG_CUTE_DSL_PERSIST:-0}"
 export SGLANG_FI_PINNED_SLAB="${SGLANG_FI_PINNED_SLAB:-1}"
 export SGLANG_PLE_HOST_ALLOC="${SGLANG_PLE_HOST_ALLOC-anon}"
 export SGLANG_GDN_DSL_PERSIST="${SGLANG_GDN_DSL_PERSIST:-1}"

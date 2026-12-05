@@ -96,6 +96,9 @@ class TestU2A10ExactProfile(unittest.TestCase):
         self.assertEqual(env["SGLANG_OEA_K0"], "0")
         self.assertEqual(env["SGLANG_LMHEAD_NVFP4"], "0")
         self.assertEqual(env["SGLANG_FRONT_TIMING"], "1")  # A11 phase marks stay armed
+        # C03 owns the absent cute_dsl_cache provider; REF's =1 default is not
+        # import-closed at this head and must stay opt-in until that card lands.
+        self.assertEqual(env["SGLANG_CUTE_DSL_PERSIST"], "0")
         self.assertNotIn("SGLANG_DONOR_SM120_SWIGLU", env)
         self.assertNotIn("FLASH_NEXT_PRINT_ONLY", env)
         self.assertFalse([k for k in env if k.startswith("SGLANG_EXPERT_TIER_")])
