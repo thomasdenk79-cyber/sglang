@@ -364,6 +364,31 @@ ENCODER_TRANSFER_BACKEND_CHOICES = [
 ]
 
 
+# HiCache moves QSA NVFP4 block scales as a token-row sidecar of the KV host
+# pool; these are the host layouts, IO backends and L3 backends that implement it.
+QSA_KV4_HICACHE_MEM_LAYOUTS = ("layer_first", "page_first", "page_first_direct")
+QSA_KV4_HICACHE_IO_BACKENDS = ("kernel", "direct")
+QSA_KV4_HICACHE_STORAGE_BACKENDS = (None, "file")
+
+
+def _unsupported_qsa_kv4_hicache_flags(cfg) -> list[str]:
+    checks = (
+        (
+            f"--hicache-mem-layout={cfg.hicache_mem_layout}",
+            cfg.hicache_mem_layout not in QSA_KV4_HICACHE_MEM_LAYOUTS,
+        ),
+        (
+            f"--hicache-io-backend={cfg.hicache_io_backend}",
+            cfg.hicache_io_backend not in QSA_KV4_HICACHE_IO_BACKENDS,
+        ),
+        (
+            f"--hicache-storage-backend={cfg.hicache_storage_backend}",
+            cfg.hicache_storage_backend not in QSA_KV4_HICACHE_STORAGE_BACKENDS,
+        ),
+    )
+    return [flag for flag, enabled in checks if enabled]
+
+
 def resolve_encoder_transfer_backend(
     backend: str, model_arch: str, tp_size: int
 ) -> str:
@@ -6758,6 +6783,8 @@ class ServerArgs:
     def _check_qsa_kv4_compatibility(self, cfg) -> None:
         """FP4 KV on a Qwen QSA pool: NVFP4 only, on the paths that preserve its
         block scales; every other combination fails closed (port of 7ca3bcb15e).
+        HiCache carries the scales as KV sidecars with the host pool and the
+        file storage backend.
 
         The QSA backend replaces the configured full-attention backend and
         dequantizes NVFP4 rows in its own gathers, so the generic KV4 backend
@@ -6777,10 +6804,11 @@ class ServerArgs:
                 ("--disaggregation-mode", cfg.disaggregation_mode != "null"),
                 ("--enable-lmcache", cfg.enable_lmcache),
                 ("--attn-cp-size > 1", (cfg.attn_cp_size or 1) > 1),
-                ("--enable-hierarchical-cache", cfg.enable_hierarchical_cache),
             )
             if enabled
         ]
+        if cfg.enable_hierarchical_cache:
+            unsupported += _unsupported_qsa_kv4_hicache_flags(cfg)
         if unsupported:
             raise ValueError(
                 "NVFP4 KV on Qwen QSA models does not support "

@@ -2490,15 +2490,38 @@ class TestQSANVFP4KVCompatibility(CustomTestCase):
         is_qsa.assert_not_called()
 
     def test_qsa_nvfp4_fails_closed_for_scale_dropping_paths(self):
+        hicache = {"enable_hierarchical_cache": True}
         for overrides, flag in (
             ({"enable_lmcache": True}, "enable-lmcache"),
             ({"disaggregation_mode": "decode"}, "disaggregation-mode"),
             ({"attn_cp_size": 2, "tp_size": 2}, "attn-cp-size"),
-            ({"enable_hierarchical_cache": True}, "enable-hierarchical-cache"),
+            ({**hicache, "hicache_storage_backend": "nixl"}, "storage-backend=nixl"),
+            (
+                {**hicache, "hicache_storage_backend": "mooncake"},
+                "storage-backend=mooncake",
+            ),
+            ({**hicache, "hicache_mem_layout": "page_head"}, "mem-layout=page_head"),
+            (
+                {**hicache, "hicache_io_backend": "kernel_ascend"},
+                "io-backend=kernel_ascend",
+            ),
         ):
             with self.subTest(flag=flag):
                 with self.assertRaisesRegex(ValueError, flag):
                     self._check(self._args(**overrides))
+
+    def test_qsa_nvfp4_allows_hicache_with_scale_sidecars(self):
+        for overrides in (
+            {},
+            {"hicache_mem_layout": "layer_first", "hicache_io_backend": "direct"},
+            {"hicache_mem_layout": "page_first", "hicache_io_backend": "kernel"},
+            {
+                "hicache_storage_backend": "file",
+                "hicache_write_policy": "write_through",
+            },
+        ):
+            with self.subTest(**overrides):
+                self._check(self._args(enable_hierarchical_cache=True, **overrides))
 
 
 class TestDcpKvEventContract(CustomTestCase):
