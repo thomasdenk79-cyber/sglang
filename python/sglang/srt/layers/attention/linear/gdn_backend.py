@@ -1,5 +1,8 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
+import os
 import time
-from typing import Optional, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 
 import msgspec
 import torch
@@ -298,6 +301,9 @@ elif is_xpu():
     causal_conv1d_update = causal_conv1d_update_xpu_dispatch
 
 
+_GDN_AB_STASH_DIRECT = os.environ.get("SGLANG_GDN_AB_STASH_DIRECT", "0") == "1"
+
+
 def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
     if (
         get_exec().deterministic.enable_deterministic_inference
@@ -352,6 +358,7 @@ class GDNKernelDispatcher:
         verify_backend: LinearAttnKernelBackend,
         *,
         round_beta_to_input_dtype: bool = False,
+        gdn_mtp_cache_mode: str = "full",
     ):
         """Build the resolved kernels, rejecting one this device cannot run."""
         triton_kernel = TritonGDNKernel(
@@ -473,15 +480,15 @@ class GDNKernelDispatcher:
             self.verify_kernel_is_aiter = True
             self.verify_conv_update = causal_conv1d_update_sglang_flydsl
         elif verify_backend.is_flashinfer():
-            # Verify reuses the decode or prefill FlashInfer kernel.
-            if (
-                flashinfer_kernel is None
-                or not flashinfer_kernel.supports_target_verify
+            # Verify reuses the decode or prefill FlashInfer kernel. None-mode
+            # may additionally use FlashInfer's output-only WY path on SM120.
+            if flashinfer_kernel is None or not flashinfer_kernel.can_target_verify(
+                gdn_mtp_cache_mode
             ):
                 raise ValueError(
-                    "FlashInfer GDN verify needs a FlashInfer GDN decode or "
-                    "prefill kernel on SM90 or SM100; the resolved verify "
-                    "backend should have been triton here."
+                    "FlashInfer GDN verify needs a compatible FlashInfer GDN "
+                    "decode or prefill kernel for the selected MTP cache mode; "
+                    "the resolved verify backend should have been triton here."
                 )
             self.verify_kernel = flashinfer_kernel
             self.verify_kernel_is_flashinfer = True
@@ -492,10 +499,16 @@ class GDNKernelDispatcher:
             self.decode_kernel, "supports_packed_decode", False
         )
 
+        verify_suffix = (
+            " (none-mode WY output-only)"
+            if self.verify_kernel_is_flashinfer
+            and not self.verify_kernel.supports_target_verify
+            else ""
+        )
         rank0_log(
             f"GDN kernel dispatcher: decode={self.decode_kernel.__class__.__name__}, "
             f"extend={self.extend_kernel.__class__.__name__}, "
-            f"verify={self.verify_kernel.__class__.__name__} "
+            f"verify={self.verify_kernel.__class__.__name__}{verify_suffix} "
             f"packed_decode={self.supports_packed_decode}"
         )
 
@@ -672,6 +685,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             backends.prefill,
             backends.verify,
             round_beta_to_input_dtype=self._round_beta_to_input_dtype,
+            gdn_mtp_cache_mode=getattr(
+                self._model_runner.server_args, "gdn_mtp_cache_mode", "full"
+            ),
         )
 
     def __init__(self, model_runner: ModelRunner):
@@ -693,6 +709,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         validate_gdn_mis_backend(backends.prefill)
         self.linear_attn_backends = backends
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        if (
+            os.getenv("SGLANG_WARMUP_GDN_PREFILL") == "1"
+            and backends.prefill.is_flashinfer()
+        ):
+            self.kernel_dispatcher.extend_kernel.warmup_prefill(model_runner)
         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -720,6 +741,27 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
         )
+
+        # RecoverSSM: rebuild the accepted SSM state after verify instead of
+        # caching per-draft h. Resolved once from the mode -- server_args makes
+        # none-mode exclusive with both ReplaySSM flags, so this single boolean
+        # decides every RecoverSSM branch below without consulting which pool
+        # buffers ReplaySSM's verify protocol happened to allocate.
+        self._recover_ssm = (
+            getattr(model_runner.server_args, "gdn_mtp_cache_mode", "full") == "none"
+        )
+        # Per-layer persistent buffers used by gdn_mtp_cache_mode=none recovery.
+        # Values are stable tensors or parameters; per-call sizes are derived
+        # from runtime tensors because the dict spans multiple CUDA graph captures.
+        self._no_cache_stash: Dict[int, Dict[str, torch.Tensor]] = {}
+        # Cached once on first forward; stable across calls.
+        self._no_cache_draft_token_num: Optional[int] = None
+        # FlashInfer-recovery per-layer persistent token-major post-conv
+        # buffer [pool_size, draft, conv_dim]. The verify conv writes into it (out=)
+        # so recovery reads k/v as strided views — no stash copy. Allocated once
+        # per layer (stable address for CUDA graph replay); empty and unused on the
+        # Triton-recovery path (which uses the flat k/v stash instead).
+        self._conv_out_persist: Dict[int, torch.Tensor] = {}
 
     def _assert_lossless_verify_kernel(self):
         """Only the Triton verify kernel writes the (u, k, g) tuple ring.
@@ -936,6 +978,97 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self.kernel_prefill_metadata = None
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         self._init_target_verify_qkv_routing(forward_batch)
+
+    def _fi_ab_stash(self, layer, draft_token_num: int, head_shape, dtype, device):
+        """Allocate-or-return this layer's FlashInfer-recovery a/b stash.
+
+        Shared by the verify forward and (with SGLANG_GDN_AB_STASH_DIRECT=1) the
+        GDN projection, which writes a/b straight into ``[:batch_size]`` instead
+        of copying them in afterwards. The buffers are allocated once per layer
+        and never resized, so the addresses the recovery graphs capture stay
+        valid.
+        """
+        stash_entry = self._no_cache_stash.get(layer.layer_id)
+        if stash_entry is None or "conv_dims" not in stash_entry:
+            pool_size = self.req_to_token_pool.size
+            # Allocate outside inference_mode so buffers can be updated
+            # across forward invocations.
+            with torch.inference_mode(False):
+                stash_entry = {
+                    "a": torch.empty(
+                        (pool_size, draft_token_num, *head_shape),
+                        dtype=dtype,
+                        device=device,
+                    ),
+                    "b": torch.empty(
+                        (pool_size, draft_token_num, *head_shape),
+                        dtype=dtype,
+                        device=device,
+                    ),
+                    "A_log": layer.A_log,
+                    "dt_bias": layer.dt_bias,
+                    # A_log is always float32 (all GDN models define it
+                    # with dtype=torch.float32). No detach or cast needed.
+                    "A_log_f32": layer.A_log,
+                }
+            self._no_cache_stash[layer.layer_id] = stash_entry
+        stash_entry["conv_dims"] = (
+            layer.q_dim,
+            layer.k_dim,
+            layer.v_dim,
+            layer.num_k_heads,
+            layer.head_k_dim,
+            layer.num_v_heads,
+            layer.head_v_dim,
+        )
+        return stash_entry
+
+    def gdn_ab_stash_out(
+        self,
+        layer,
+        forward_batch: ForwardBatch,
+        num_tokens: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ):
+        """Destinations for a/b so the projection writes the stash directly.
+
+        Returns ``(a_out, b_out)`` as flat ``[num_tokens, num_v_heads]`` views of
+        this layer's persistent RecoverSSM stash, or None when this call is not a
+        FlashInfer-recovery target-verify (every other mode keeps allocating its
+        own a/b). ``forward_extend`` detects the aliasing by data_ptr and skips
+        the copy.
+        """
+        if not (_GDN_AB_STASH_DIRECT and self._recover_ssm):
+            return None
+        if not forward_batch.forward_mode.is_target_verify():
+            return None
+        spec_info = forward_batch.spec_info
+        draft_token_num = getattr(spec_info, "draft_token_num", None)
+        if not draft_token_num or num_tokens % draft_token_num:
+            return None
+        batch_size = num_tokens // draft_token_num
+        if batch_size > self.req_to_token_pool.size:
+            return None
+        from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+            fi_recovery_kernel,
+        )
+
+        if fi_recovery_kernel(self) is None:
+            return None
+        stash_entry = self._fi_ab_stash(
+            layer, draft_token_num, (layer.num_v_heads,), dtype, device
+        )
+        if (
+            stash_entry["a"].shape[1] != draft_token_num
+            or stash_entry["a"].shape[2] != layer.num_v_heads
+            or stash_entry["a"].dtype != dtype
+        ):
+            return None
+        return (
+            stash_entry["a"][:batch_size].view(num_tokens, layer.num_v_heads),
+            stash_entry["b"][:batch_size].view(num_tokens, layer.num_v_heads),
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # An eager forward never runs on a graph bucket's tables.
@@ -1534,6 +1667,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         if is_target_verify:
             assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
+            # In cache_mode=none, target verify skips intermediate SSM writes;
+            # accepted h_K is recovered after verification.
             intermediate_state_cache = mamba_cache_params.intermediate_ssm
             intermediate_conv_window_cache = (
                 mamba_cache_params.intermediate_conv_window[0]
@@ -1586,9 +1721,46 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
+            # cache_mode=none accepted-state recovery uses the FlashInfer state
+            # kernel (k/v read as strided views of a persistent conv-out
+            # buffer) when the decode kernel is FlashInfer + bf16 state pool;
+            # otherwise the Triton recover kernel with a flat k/v stash. Decided
+            # here so the verify conv can write out= for the FI path (and the
+            # stash below matches the recovery kernel's layout).
+            from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+                fi_recovery_kernel,
+            )
+
+            _use_fi_recovery = fi_recovery_kernel(self) is not None
             mixed_qkv_reshaped = mixed_qkv.view(
                 batch_size, draft_token_num, -1
             ).transpose(1, 2)
+            # FI recovery: write the post-conv output straight into a
+            # persistent token-major buffer [pool_size, draft, conv_dim] so
+            # recovery reads k/v as strided views (no k/v stash copy). The out=
+            # arg is pbuf[:bs].transpose(1, 2) — shape [bs, conv_dim, draft] with
+            # the same strides empty_like(x) would produce, so the downstream
+            # transpose/view stays a no-copy view and the buffer address is stable
+            # across CUDA graph capture/replay.
+            _conv_out_arg = None
+            if self._recover_ssm and _use_fi_recovery:
+                conv_dim = mixed_qkv_reshaped.shape[1]
+                pool_size = self.req_to_token_pool.size
+                pbuf = self._conv_out_persist.get(layer.layer_id)
+                if (
+                    pbuf is None
+                    or pbuf.shape[0] < pool_size
+                    or pbuf.shape[1] != draft_token_num
+                    or pbuf.shape[2] != conv_dim
+                ):
+                    with torch.inference_mode(False):
+                        pbuf = torch.empty(
+                            (pool_size, draft_token_num, conv_dim),
+                            dtype=mixed_qkv_reshaped.dtype,
+                            device=mixed_qkv_reshaped.device,
+                        )
+                    self._conv_out_persist[layer.layer_id] = pbuf
+                _conv_out_arg = pbuf[:batch_size].transpose(1, 2)
             mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
                 mixed_qkv_reshaped,
                 conv_states,
@@ -1601,6 +1773,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 retrieve_next_token=retrieve_next_token,
                 retrieve_next_sibling=retrieve_next_sibling,
                 retrieve_parent_token=retrieve_parent_token,
+                **({} if _conv_out_arg is None else {"out": _conv_out_arg}),
             )
             mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
         else:
@@ -1652,6 +1825,92 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # ReplaySSM verify protocols: fold-every-commit (ring-write during
             # verify, fold on commit), circular ring, or the snapshotting
             # fallback when neither ring is allocated.
+            # RecoverSSM (gdn_mtp_cache_mode=none, mutually exclusive with
+            # ReplaySSM): keep post-conv GDN inputs for accepted-state recovery.
+            # Persistent buffers give CUDA graph replay stable addresses.
+            if self._recover_ssm:
+                draft_token_num = forward_batch.spec_info.draft_token_num
+                pool_size = self.req_to_token_pool.size
+                max_tokens = pool_size * draft_token_num
+                actual_seq_len = query.shape[1]
+                batch_size = actual_seq_len // draft_token_num
+
+                stash_entry = self._no_cache_stash.get(layer.layer_id)
+                if _use_fi_recovery:
+                    # FlashInfer recovery: k/v are strided views of the
+                    # persistent conv-out buffer written above via out=, so only
+                    # a/b (projection outputs), the gating params, and the slice
+                    # geometry are stashed. FlashInfer wants [B, T, H] tensors, so
+                    # a/b are pre-shaped [pool_size, T, ...] — a [:B] slice already
+                    # has the right shape. The presence of "conv_dims" also tells
+                    # recovery to take the FI / conv-out-view path.
+                    stash_entry = self._fi_ab_stash(
+                        layer, draft_token_num, a.shape[1:], a.dtype, a.device
+                    )
+                    # a/b arrive flat [B*T, ...]; view into [B, T, ...] before the
+                    # in-place copy. k/v are NOT copied — recovery reads them from
+                    # _conv_out_persist views. With SGLANG_GDN_AB_STASH_DIRECT=1
+                    # the projection already wrote into these very buffers
+                    # (gdn_ab_stash_out); the alias test skips the redundant copy.
+                    if a.data_ptr() != stash_entry["a"].data_ptr():
+                        stash_entry["a"][:batch_size].copy_(
+                            a.view(batch_size, draft_token_num, *a.shape[1:])
+                        )
+                    if b.data_ptr() != stash_entry["b"].data_ptr():
+                        stash_entry["b"][:batch_size].copy_(
+                            b.view(batch_size, draft_token_num, *b.shape[1:])
+                        )
+                else:
+                    # Triton recovery: flat stash holds the post-conv k/v + a/b
+                    # (the Triton recover kernel reads flat [rows, tokens, ...]
+                    # tensors). No conv-out buffer / views on this path.
+                    needs_realloc = (
+                        stash_entry is None
+                        or "conv_dims" in stash_entry
+                        or stash_entry["k"].shape[1] < max_tokens
+                    )
+                    if needs_realloc:
+                        with torch.inference_mode(False):
+                            stash_entry = {
+                                "k": torch.empty(
+                                    (key.shape[0], max_tokens, *key.shape[2:]),
+                                    dtype=key.dtype,
+                                    device=key.device,
+                                ),
+                                "v": torch.empty(
+                                    (value.shape[0], max_tokens, *value.shape[2:]),
+                                    dtype=value.dtype,
+                                    device=value.device,
+                                ),
+                                "a": torch.empty(
+                                    (max_tokens, *a.shape[1:]),
+                                    dtype=a.dtype,
+                                    device=a.device,
+                                ),
+                                "b": torch.empty(
+                                    (max_tokens, *b.shape[1:]),
+                                    dtype=b.dtype,
+                                    device=b.device,
+                                ),
+                                "A_log": layer.A_log,
+                                "dt_bias": layer.dt_bias,
+                                # A_log is always float32 (all GDN models define it
+                                # with dtype=torch.float32). No detach or cast needed.
+                                "A_log_f32": layer.A_log,
+                            }
+                        self._no_cache_stash[layer.layer_id] = stash_entry
+                    # Flat layout: copy the B*T-token slice as-is.
+                    stash_entry["k"][:, :actual_seq_len].copy_(key)
+                    stash_entry["v"][:, :actual_seq_len].copy_(value)
+                    stash_entry["a"][:actual_seq_len].copy_(a)
+                    stash_entry["b"][:actual_seq_len].copy_(b)
+
+                # Do not store per-call sizes or tensor aliases in the stash;
+                # eager recovery derives them from current runtime tensors.
+                if self._no_cache_draft_token_num is None:
+                    self._no_cache_draft_token_num = (
+                        forward_batch.spec_info.draft_token_num
+                    )
             if use_replayssm_fold:
                 core_attn_out = self._replayssm_fold_target_verify(
                     layer=layer,
@@ -1701,7 +1960,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 # `use_replayssm_spec` true above), so this branch is
                 # unreachable with a None buffer by construction -- keep it
                 # loud rather than silently frozen.
-                assert _lossless or intermediate_state_cache is not None, (
+                # none mode (RecoverSSM): intermediate_state_cache is None and the
+                # FI WY verify runs output-only; the accepted state is recomputed
+                # after verify.
+                assert (
+                    _lossless
+                    or intermediate_state_cache is not None
+                    or self._recover_ssm
+                ), (
                     "recurrent target_verify fallback requires intermediate_ssm, "
                     "which is not allocated under --enable-linear-replayssm-spec"
                 )
