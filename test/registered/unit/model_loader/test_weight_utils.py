@@ -19,7 +19,9 @@ from sglang.srt.model_loader.weight_utils import (
     _load_pt_file,
     download_safetensors_index_file_from_hf,
     filter_duplicate_safetensors_files,
+    filter_safetensors_files_by_weight_name,
     gguf_quant_weights_iterator,
+    safetensors_files_holding,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -206,6 +208,29 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
         result = filter_duplicate_safetensors_files([first], self.folder, INDEX_NAME)
 
         self.assertEqual(result, [first])
+
+    def test_generic_shard_filters(self):
+        _write_index(
+            self.folder,
+            {
+                "model.keep": "nested/keep.safetensors",
+                "model.drop": "drop.safetensors",
+            },
+        )
+        keep = _touch(self.folder, "nested/keep.safetensors")
+        drop = _touch(self.folder, "drop.safetensors")
+        unindexed = _touch(self.folder, "mtp.safetensors")
+
+        files = filter_safetensors_files_by_weight_name(
+            [keep, drop, unindexed], self.folder, INDEX_NAME, lambda name: ".keep" in name
+        )
+        self.assertEqual(files, [keep, unindexed])
+        self.assertEqual(
+            safetensors_files_holding(
+                self.folder, INDEX_NAME, [keep, drop], lambda name: ".keep" in name
+            ),
+            [keep],
+        )
 
 
 class TestDownloadSafetensorsIndexFile(CustomTestCase):

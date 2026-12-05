@@ -1610,6 +1610,10 @@ class Envs:
     SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE = EnvInt(4096)
     SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE = EnvInt(2048)
     SGLANG_FLASHINFER_AUTOTUNE_CACHE = EnvBool(True)
+    # Startup: read only the safetensors shards that hold weights the model's
+    # checkpoint_weight_name_filter accepts (e.g. an MTP draft needs 3 of 206
+    # shards). Requires model.safetensors.index.json; off reads every shard.
+    SGLANG_STARTUP_WEIGHT_SHARD_FILTER = EnvBool(False)
     # Also autotune one EXTEND-shaped dummy at max_prefill_tokens during
     # warmup. Opt-in: the extra forward needs transient activation headroom
     # that small-VRAM or tightly-packed configs may not have.
