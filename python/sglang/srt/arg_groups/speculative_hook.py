@@ -73,6 +73,20 @@ def _should_auto_enable_hip_rejection_sampling(
     )
 
 
+def _draft_config_kwargs(server_args: ServerArgs) -> dict:
+    cfg = resolving_view(server_args)
+    model_override_args = (
+        cfg.speculative_draft_model_override_args
+        if cfg.speculative_draft_model_override_args is not None
+        else cfg.json_model_override_args
+    )
+    kwargs = {"model_override_args": json.loads(model_override_args)}
+    override_config_file = cfg.decrypted_draft_config_file
+    if override_config_file and override_config_file.strip():
+        kwargs["_configuration_file"] = override_config_file.strip()
+    return kwargs
+
+
 def _disable_overlap_schedule_for_cpu(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if cfg.device != "cpu" or cfg.disable_overlap_schedule:
@@ -168,10 +182,8 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
         )
 
     kwargs = {}
-
-    override_config_file = cfg.decrypted_draft_config_file
-    if override_config_file and override_config_file.strip():
-        kwargs["_configuration_file"] = override_config_file.strip()
+    if cfg.speculative_draft_model_path:
+        kwargs = _draft_config_kwargs(server_args)
 
     declare_resolution(
         server_args,
@@ -1058,7 +1070,11 @@ def _load_draft_hf_config(cfg):
         cfg.speculative_draft_model_path,
         trust_remote_code=cfg.trust_remote_code,
         revision=cfg.speculative_draft_model_revision,
-        model_override_args=json.loads(cfg.json_model_override_args),
+        model_override_args=json.loads(
+            cfg.speculative_draft_model_override_args
+            if cfg.speculative_draft_model_override_args is not None
+            else cfg.json_model_override_args
+        ),
     )
 
 
@@ -1569,13 +1585,12 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
     # and declare_resolution writes to the stash rather than the dataclass.
     if resolved_view(server_args).speculative_use_rejection_sampling:
         # Resolved alias by now: NEXTN -> EAGLE, Gemma4 draft -> FROZEN_KV_MTP.
-        # Only the EAGLE/EAGLE3 draft workers emit a target-vocab proposal that
-        # the rejection-sampling kernel consumes; everything else (STANDALONE,
-        # FROZEN_KV_MTP, NGRAM, DFLASH) is unsupported.
-        if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+        # EAGLE/EAGLE3 emit target-vocab proposals, and NGRAM_CHAIN emits a
+        # target-vocab delta proposal. Everything else is unsupported.
+        if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "NGRAM_CHAIN"):
             raise NotImplementedError(
                 "--speculative-use-rejection-sampling is only supported for "
-                "EAGLE / EAGLE3 / NEXTN, not "
+                "EAGLE / EAGLE3 / NEXTN / NGRAM_CHAIN, not "
                 f"speculative_algorithm={cfg.speculative_algorithm}."
             )
         if cfg.speculative_eagle_topk != 1:
@@ -1755,9 +1770,13 @@ def _init_adaptive_speculative_params(server_args: ServerArgs) -> None:
         resolve_candidate_steps_from_config,
     )
 
+    from sglang.srt.speculative.dl_policy import dl_hostw_enabled, dl_hostw_steps
+
     candidate_steps = resolve_candidate_steps_from_config(
         cfg_path=cfg.speculative_adaptive_config,
+        include_hostw=False,
     )
+    runtime_steps = sorted(set(candidate_steps).union(dl_hostw_steps()))
 
     if cfg.speculative_eagle_topk is None:
         declare_resolution(
@@ -1773,11 +1792,24 @@ def _init_adaptive_speculative_params(server_args: ServerArgs) -> None:
             speculative_num_steps=candidate_steps[len(candidate_steps) // 2],
         )
 
-    if cfg.speculative_num_steps not in candidate_steps:
+    if cfg.speculative_num_steps not in runtime_steps:
         raise ValueError(
             f"--speculative-num-steps={cfg.speculative_num_steps} "
-            f"is not in the adaptive config candidate_steps {candidate_steps}. "
+            f"is not in the adaptive config candidate_steps {runtime_steps}. "
             "Pass one of those values."
+        )
+
+    if dl_hostw_enabled():
+        # Reserve maximum launch dimensions before capture, but seed C1/EMA
+        # from the original explicit choice (or the original config median).
+        policy_initial_steps = cfg._speculative_adaptive_initial_steps
+        if policy_initial_steps is None:
+            policy_initial_steps = cfg.speculative_num_steps
+        declare_resolution(
+            server_args,
+            "_init_adaptive_speculative_params",
+            _speculative_adaptive_initial_steps=policy_initial_steps,
+            speculative_num_steps=max(runtime_steps),
         )
 
     declare_resolution(
