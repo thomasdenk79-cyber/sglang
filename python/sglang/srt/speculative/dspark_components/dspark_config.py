@@ -53,6 +53,15 @@ def builds_confidence_head(draft_hf_config: Any) -> bool:
     return True
 
 
+def _runtime_draft_model_override_args() -> str:
+    draft_override = get_spec().speculative_draft_model_override_args
+    return (
+        draft_override
+        if draft_override is not None
+        else get_model().json_model_override_args
+    )
+
+
 def draft_uses_compressed_kv_attention() -> bool:
     from sglang.srt.configs.model_config import uses_compressed_kv_attention
 
@@ -63,7 +72,7 @@ def draft_uses_compressed_kv_attention() -> bool:
         draft_model_path,
         trust_remote_code=get_model().trust_remote_code,
         revision=get_spec().speculative_draft_model_revision,
-        model_override_args=json.loads(get_model().json_model_override_args),
+        model_override_args=json.loads(_runtime_draft_model_override_args()),
         model_config_parser=get_model().model_config_parser,
         target_model_path=get_model().model_path,
         target_revision=get_model().revision,
@@ -173,7 +182,11 @@ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfi
         resolving.speculative_draft_model_path,
         trust_remote_code=resolving.trust_remote_code,
         revision=resolving.speculative_draft_model_revision,
-        model_override_args=json.loads(resolving.json_model_override_args),
+        model_override_args=json.loads(
+            resolving.speculative_draft_model_override_args
+            if resolving.speculative_draft_model_override_args is not None
+            else resolving.json_model_override_args
+        ),
         model_config_parser=getattr(resolving, "model_config_parser", "auto"),
         target_model_path=getattr(resolving, "model_path", None),
         target_revision=getattr(resolving, "revision", None),
