@@ -53,6 +53,65 @@ class DonorSm120GateTest(unittest.TestCase):
             )
             run.assert_not_called()
 
+    def test_dispatch_chunks_rows_and_preserves_output(self):
+        from sglang.kernels.ops.gemm import sm120_nvfp4_moe as k
+
+        for num_tokens, expected in ((513, [512, 1]), (1025, [512, 512, 1])):
+            with self.subTest(num_tokens=num_tokens):
+                x = torch.arange(num_tokens * 256, dtype=torch.float32).reshape(num_tokens, 256)
+                x = x.to(torch.bfloat16)
+                w13 = torch.zeros((32, 256, 128), dtype=torch.uint8).view(torch.long)
+                w2 = torch.zeros((32, 256, 64), dtype=torch.uint8).view(torch.long)
+                ids = torch.arange(num_tokens * 2, dtype=torch.int64).reshape(num_tokens, 2)
+                routing = torch.ones_like(ids, dtype=torch.float32)
+                out = torch.empty_like(x)
+                scales = [torch.ones(1), torch.zeros(1), torch.ones(1)] * 2
+                before_launch = mock.Mock()
+                calls = []
+
+                def launch(*args):
+                    chunk_x, chunk_ids, chunk_routing, chunk_out = args[0], args[9], args[10], args[11]
+                    self.assertIs(chunk_x.untyped_storage(), x.untyped_storage())
+                    self.assertIs(chunk_out.untyped_storage(), out.untyped_storage())
+                    calls.append(
+                        (
+                            chunk_x.shape[0],
+                            chunk_x.data_ptr() - x.data_ptr(),
+                            chunk_ids.data_ptr() - ids.data_ptr(),
+                            chunk_routing.data_ptr() - routing.data_ptr(),
+                            chunk_out.data_ptr() - out.data_ptr(),
+                        )
+                    )
+                    chunk_out.copy_(chunk_x)
+                    return chunk_out
+
+                with mock.patch.object(k, "_nvfp4_moe_swiglu_chunk", side_effect=launch):
+                    result = k.try_nvfp4_moe_swiglu(
+                        x,
+                        w13,
+                        w2,
+                        scales,
+                        ids,
+                        routing,
+                        output_dtype=torch.bfloat16,
+                        out=out,
+                        before_launch=before_launch,
+                    )
+
+                self.assertIs(result, out)
+                self.assertEqual(result.dtype, torch.bfloat16)
+                self.assertTrue(torch.equal(result, x))
+                self.assertEqual([call[0] for call in calls], expected)
+                self.assertEqual(
+                    [call[1] for call in calls],
+                    [start * x.shape[1] * x.element_size() for start in (0, 512, 1024)][: len(expected)],
+                )
+                for index, start in enumerate(range(0, num_tokens, k.SWIGLU_MAX_TOKENS)):
+                    self.assertEqual(calls[index][2], start * ids.shape[1] * ids.element_size())
+                    self.assertEqual(calls[index][3], start * routing.shape[1] * routing.element_size())
+                    self.assertEqual(calls[index][4], calls[index][1])
+                before_launch.assert_called_once_with()
+
     def test_runtime_kernel_normalizes_topk_layout(self):
         from sglang.kernels.ops.gemm import sm120_nvfp4_moe as k
 
