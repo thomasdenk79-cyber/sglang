@@ -7,6 +7,7 @@ from typing import Dict, Optional, Tuple, Union
 import torch
 
 from sglang.kernels.ops.attention.fla.fused_gdn_gating import fused_gdn_gating
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -66,6 +67,13 @@ elif is_cpu():
 
 
 _GDN_AB_STASH_DIRECT = os.environ.get("SGLANG_GDN_AB_STASH_DIRECT", "0") == "1"
+
+
+def use_track_state_snapshot(kernel) -> bool:
+    return (
+        getattr(kernel, "supports_track_state_snapshot", False)
+        and is_batch_invariant_mode_enabled()
+    )
 
 
 def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
@@ -987,6 +995,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 )
         else:
             g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+            h_track = None
+            if forward_metadata.has_mamba_track_mask and use_track_state_snapshot(
+                self.kernel_dispatcher.extend_kernel
+            ):
+                h_track = torch.empty(
+                    (forward_batch.batch_size, *ssm_states.shape[1:]),
+                    dtype=torch.float32,
+                    device=ssm_states.device,
+                )
             core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
                 q=query,
                 k=key,
@@ -1002,6 +1019,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 num_state_checkpoints=forward_metadata.num_state_checkpoints,
                 state_checkpoint_every_n_tokens=(
                     forward_metadata.state_checkpoint_every_n_tokens
+                ),
+                track_state=h_track,
+                track_chunk_idx=(
+                    forward_metadata.track_chunk_idx if h_track is not None else None
                 ),
             )
 
@@ -1019,7 +1040,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
             if forward_metadata.has_mamba_track_mask:
                 self._track_mamba_state_extend(
-                    forward_batch, h, ssm_states, forward_metadata
+                    forward_batch,
+                    h,
+                    ssm_states,
+                    forward_metadata,
+                    h_track_buf=h_track,
                 )
 
         return core_attn_out

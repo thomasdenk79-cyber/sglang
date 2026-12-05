@@ -42,6 +42,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
     """Triton-based kernel for GDN (Gated Delta Network) linear attention."""
 
     supports_packed_decode: bool = not is_cpu() and not is_npu()
+    supports_track_state_snapshot: bool = not is_cpu() and not is_npu() and not is_xpu()
 
     def packed_decode(
         self,
@@ -185,6 +186,12 @@ class TritonGDNKernel(LinearAttnKernelBase):
             recurrent_state = ssm_states[cache_indices]
             recurrent_state_indices_args = {}
 
+        track_args = {}
+        if self.supports_track_state_snapshot:
+            track_args = {
+                "track_state": kwargs.get("track_state"),
+                "track_chunk_idx": kwargs.get("track_chunk_idx"),
+            }
         return chunk_gated_delta_rule(
             q=q,
             k=k,
@@ -196,6 +203,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             head_first=False,
             use_qk_l2norm_in_kernel=True,
             **recurrent_state_indices_args,
+            **track_args,
         )
 
     def target_verify(
