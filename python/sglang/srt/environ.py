@@ -1772,6 +1772,9 @@ class Envs:
     SGLANG_CUTE_AOT_CACHE_DIR = EnvStr(lambda: _default_cache_subdir("cute_aot"))
     # QSA MTP draft: batch per-step decode metadata in one launch.
     SGLANG_OPT_QSA_DRAFT_META_BATCH = EnvBool(False)
+    # RecoverSSM verify commit: conv-window rollback plus the PLE short-conv and
+    # n-gram commits (accept and track sets) in one launch; bit-exact word copy.
+    SGLANG_OPT_COMMIT_GLUE_FUSED = EnvBool(False)
 
     # ===================================================================
     # Kernel development: JIT build cache, diagnostics and benchmarks
