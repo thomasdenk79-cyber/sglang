@@ -18,6 +18,7 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     maybe_build_dsv4_verify_bundle,
 )
+from sglang.srt.layers.sampler import min_p_normalize_probs_torch
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import (
     get_alloc_reserve_per_decode,
@@ -998,12 +999,15 @@ def eagle_sample(
                 )
             if SPEC_MIN_P and sampling_info.need_min_p_sampling:
                 # Same rule as the non-speculative sampler: drop p < min_p * max(p).
-                min_ps = torch.repeat_interleave(
-                    sampling_info.min_ps, verify_input.draft_token_num, dim=0
-                ).unsqueeze(1)
-                keep = target_probs >= target_probs.amax(dim=-1, keepdim=True) * min_ps
-                target_probs = target_probs * keep
-                target_probs = target_probs / target_probs.sum(dim=-1, keepdim=True)
+                target_probs = min_p_normalize_probs_torch(
+                    target_probs,
+                    torch.repeat_interleave(
+                        sampling_info.min_ps, verify_input.draft_token_num, dim=0
+                    ),
+                )  # (bs * num_draft_tokens, vocab_size)
+                maybe_detect_nan(
+                    target_probs, "v2 verify: target_probs after min_p_renorm"
+                )
             target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
             draft_probs = (
                 verify_input.draft_probs
