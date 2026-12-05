@@ -2418,20 +2418,12 @@ class Qwen4ExpPLELayer(nn.Module):
                     ),
                     group=get_parallel().tp_group,
                 )
-                output = torch.where(
-                    valid_tokens,
-                    output,
-                    torch.zeros_like(output),
-                )
+                output.masked_fill_(~valid_tokens, 0)
             return output
         conv_output = self._short_conv(gated_value_normed, forward_batch, batch)
         output = gated_value + conv_output
         if not batch.use_decode_fast_path and not (_RND_PLE_B and batch.rows_full):
-            output = torch.where(
-                batch.valid_tokens.unsqueeze(-1),
-                output,
-                torch.zeros_like(output),
-            )
+            output.masked_fill_(~batch.valid_tokens.unsqueeze(-1), 0)
         output = _pad_token_rows(output, batch.physical_tokens)
         if _RND_PLE_TEST is not None:
             _RND_PLE_TEST.keep("ple", output)
