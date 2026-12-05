@@ -236,6 +236,10 @@ def handle_kv4_compatibility(server_args: Any) -> None:
     if cfg.kv_cache_dtype not in ("nvfp4", "fp4_mx_block16"):
         return
 
+    if _is_qwen_qsa_model(server_args):
+        _check_qsa_kv4_compatibility(cfg)
+        return
+
     uses_mla = use_mla_backend(server_args)
     prefill_backend, decode_backend = attention_backends_of(resolved_view(server_args))
     attention_backend = resolved_view(server_args).attention_backend
@@ -435,6 +439,52 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                     )
     else:
         raise RuntimeError("KV4 is not tested on non-CUDA platforms.")
+
+
+def _is_qwen_qsa_model(server_args: Any) -> bool:
+    """Whether the served model is a Qwen compressed-QSA model, whose sparse
+    backend owns every full-attention KV read."""
+    from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+    try:
+        hf_config = model_config_of(server_args).hf_config
+    except Exception:
+        return False
+    return is_qwen_qsa(hf_config)
+
+
+def _check_qsa_kv4_compatibility(cfg: Any) -> None:
+    """FP4 KV on a Qwen QSA pool: NVFP4 only, on the paths that preserve its
+    block scales; every other combination fails closed.
+
+    The QSA backend replaces the configured full-attention backend and
+    dequantizes NVFP4 rows in its own gathers, so the generic KV4 backend
+    allow-list does not apply."""
+    if cfg.kv_cache_dtype != "nvfp4":
+        raise ValueError(
+            f"--kv-cache-dtype={cfg.kv_cache_dtype} is not supported for Qwen "
+            "QSA models; use --kv-cache-dtype=nvfp4 or fp8_e4m3."
+        )
+    platform = get_platform()
+    if platform.is_cuda and not (platform.is_sm100 or platform.is_sm120):
+        raise RuntimeError("--kv-cache-dtype=nvfp4 requires Blackwell SM100 or SM120.")
+    unsupported = [
+        flag
+        for flag, enabled in (
+            ("--disaggregation-mode", cfg.disaggregation_mode != "null"),
+            ("--enable-lmcache", cfg.enable_lmcache),
+            ("--attn-cp-size > 1", (cfg.attn_cp_size or 1) > 1),
+            ("--enable-hierarchical-cache", cfg.enable_hierarchical_cache),
+        )
+        if enabled
+    ]
+    if unsupported:
+        raise ValueError(
+            "NVFP4 KV on Qwen QSA models does not support "
+            f"{', '.join(unsupported)}: those paths do not carry the NVFP4 "
+            "block scales of the QSA pool. Disable them or use "
+            "--kv-cache-dtype=fp8_e4m3."
+        )
 
 
 def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
