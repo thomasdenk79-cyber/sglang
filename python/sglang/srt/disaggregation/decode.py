@@ -158,6 +158,7 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, kv_storage_of
 from sglang.srt.mem_cache.utils import get_num_new_pages
+from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
 from sglang.srt.model_executor.step_span_utils import detailed_annotations_enabled
 from sglang.srt.observability.req_time_stats import (
     set_schedule_time_batch,
@@ -2217,6 +2218,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             state_ids = self.token_to_kv_pool_allocator.state_ids(
                 self.req_to_token_pool.state_sub_pool
             )
+            # The index D2H below completes before the peer gets the address.
+            if _PB_TRIM5:
+                wait_for_pending_commit(
+                    getattr(self.req_to_token_pool, "mamba_pool", None)
+                )
             indices = state_ids.ids(
                 self.req_to_token_pool.req_index_to_mamba_index_mapping[
                     decode_req.req.kv.req_pool_idx

@@ -75,6 +75,7 @@ from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.mem_cache.pb_recovery_fence import _PB_TRIM5, wait_for_pending_commit
 
 logger = logging.getLogger(__name__)
 
@@ -526,6 +527,14 @@ class SchedulerWeightUpdaterManager:
 
         if tags is None or len(tags) == 0:
             tags = GPU_MEMORY_ALL_TYPES
+
+        if _PB_TRIM5 and (
+            GPU_MEMORY_TYPE_KV_CACHE in tags or GPU_MEMORY_TYPE_CUDA_GRAPH in tags
+        ):
+            # Native teardown can release these addresses outside the current
+            # stream. Complete this pool's producers before deregister/pause.
+            req_pool = self.tp_worker.model_runner.req_to_token_pool
+            wait_for_pending_commit(getattr(req_pool, "mamba_pool", None), host=True)
 
         # Only tags not yet released; each is recorded once its own release succeeds.
         tags = set(tags) - self.offload_tags
