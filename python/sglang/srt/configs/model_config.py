@@ -1138,7 +1138,15 @@ class ModelConfig:
             context_length=(
                 context_length if context_length is not None else cfg.context_length
             ),
-            model_override_args=cfg.json_model_override_args,
+            model_override_args=(
+                (
+                    cfg.speculative_draft_model_override_args
+                    if cfg.speculative_draft_model_override_args is not None
+                    else cfg.json_model_override_args
+                )
+                if is_draft_model
+                else cfg.json_model_override_args
+            ),
             is_embedding=cfg.is_embedding,
             enable_multimodal=(
                 False if cfg.disable_multimodal else cfg.enable_multimodal
@@ -2857,7 +2865,7 @@ multimodal_breakable_cuda_graph_supported_model_archs = [
     "PaddleOCRVLForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
-    "Qwen4ExpForConditionalGeneration",
+    # Qwen4-Exp: HyperBoost disables breakable prefill graphs (58 shapes OOM with 1.4M NVFP4 KV).
     "MuseGlimmerForConditionalGeneration",
     "Qwen3VLForConditionalGeneration",
     "Qwen3VLMoeForConditionalGeneration",
