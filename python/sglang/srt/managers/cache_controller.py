@@ -738,6 +738,16 @@ class HiCacheController:
 
         attn_cp_rank, attn_cp_size = self.get_attn_cp_rank_and_size()
 
+        anchor = getattr(self.mem_pool_host, "anchor_entry", None)
+        format_tag = getattr(
+            anchor.host_pool if anchor else self.mem_pool_host,
+            "storage_format_tag",
+            None,
+        )
+        if format_tag:
+            # Keep pages of a distinct host page format in their own namespace.
+            model_name = f"{model_name or ''}@{format_tag}"
+
         return HiCacheStorageConfig(
             tp_rank=self.tp_rank,
             tp_size=self.tp_size,

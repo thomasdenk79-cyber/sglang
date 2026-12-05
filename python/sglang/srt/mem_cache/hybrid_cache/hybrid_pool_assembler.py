@@ -24,9 +24,14 @@ from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
     MHATokenToKOnlyPoolHost,
     get_mha_host_pool_cls,
+    is_qsa_nvfp4_kv_pool,
 )
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
-from sglang.srt.mem_cache.pool_host.qsa import QSACompressedPoolHost
+from sglang.srt.mem_cache.pool_host.qsa import (
+    QSACompressedPoolHost,
+    QSANVFP4KVPoolHost,
+    QSANVFP4ScalePoolHost,
+)
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import (
     get_memory,
@@ -104,24 +109,23 @@ def build_kv_host_pool(
     host_size: Optional[float] = None,
     mtp_draft_device_pools: tuple[Any, ...] = (),
     pool_label: str = "kv",
+    with_qsa_nvfp4_scales: bool = False,
 ):
-    from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-        QSANVFP4KVCacheMethod,
+    has_nvfp4 = any(
+        is_qsa_nvfp4_kv_pool(pool) for pool in (kv_pool, *mtp_draft_device_pools)
     )
-
-    for pool in (kv_pool, *mtp_draft_device_pools):
-        pool = getattr(pool, "full_kv_pool", pool)
-        if isinstance(getattr(pool, "quant_method", None), QSANVFP4KVCacheMethod):
-            # The host mirror sizes rows from the logical head_dim and has no
-            # copy of the token-linear block scales; a host copy would drop or
-            # truncate the packed NVFP4 pages (cf. a22a95b12b).
-            raise ValueError(
-                f"{pool_label}: HiCache does not support QSA NVFP4 KV; use "
-                "--kv-cache-dtype fp8_e4m3 with --enable-hierarchical-cache."
-            )
+    if has_nvfp4 and not with_qsa_nvfp4_scales:
+        # This host path only moves the KV payload; a host copy would drop or
+        # truncate the packed NVFP4 pages and their block scales.
+        raise ValueError(
+            f"{pool_label}: HiCache supports QSA NVFP4 KV only on the hybrid "
+            "QSA stack, which mirrors its block scales as a sidecar."
+        )
     kv_host_pool_cls = (
         MLATokenToKVPoolHost if use_mla else get_mha_host_pool_cls(kv_pool)
     )
+    if has_nvfp4:
+        kv_host_pool_cls = QSANVFP4KVPoolHost
     kwargs = {}
     if override_kv_cache_dim is not None:
         kwargs["override_kv_cache_dim"] = override_kv_cache_dim
@@ -736,12 +740,20 @@ def build_hybrid_mamba_stack(
         for pool in params.mtp_draft_device_pools
         if hasattr(pool, "qsa_compressed_k_buffer_pool")
     )
+    kv_pools = (kv_pool, *mtp_draft_device_pools)
+    has_qsa_nvfp4 = is_qsa_nvfp4_kv_pool(kv_pool)
     kv_host_size, mamba_host_size = None, 0
     if get_memory().hicache_size > 0:
         if qsa_pool is None:
             kv_host_size, mamba_host_size = _split_hicache_size(
                 get_memory().hicache_size, (kv_pool, mamba_pool)
             )
+            if has_qsa_nvfp4:
+                # The KV share covers the scale sidecar sized off the KV host.
+                payload = QSANVFP4KVPoolHost.bytes_per_token(kv_pools)
+                kv_host_size *= payload / (
+                    payload + QSANVFP4ScalePoolHost.bytes_per_token(kv_pools)
+                )
         else:
             qsa_pools = (qsa_pool, *mtp_qsa_device_pools)
             kv_device_bytes = sum(kv_pool.get_kv_size_bytes()) + sum(
@@ -762,23 +774,28 @@ def build_hybrid_mamba_stack(
                 / total_device_bytes
             )
             kv_qsa_budget = get_memory().hicache_size - mamba_host_size
-            kv_bytes_per_token = (
-                kv_pool.head_dim
-                * kv_pool.head_num
-                * (
-                    kv_pool.layer_num
-                    + sum(pool.layer_num for pool in mtp_draft_device_pools)
+            scale_bytes_per_token = 0
+            if has_qsa_nvfp4:
+                kv_bytes_per_token = QSANVFP4KVPoolHost.bytes_per_token(kv_pools)
+                scale_bytes_per_token = QSANVFP4ScalePoolHost.bytes_per_token(kv_pools)
+            else:
+                kv_bytes_per_token = (
+                    kv_pool.head_dim
+                    * kv_pool.head_num
+                    * (
+                        kv_pool.layer_num
+                        + sum(pool.layer_num for pool in mtp_draft_device_pools)
+                    )
+                    * kv_pool.store_dtype.itemsize
+                    * 2
                 )
-                * kv_pool.store_dtype.itemsize
-                * 2
-            )
             qsa_bytes_per_token = QSACompressedPoolHost.bytes_per_full_token(
                 qsa_pools
             )
             host_tokens = int(
                 kv_qsa_budget
                 * 1e9
-                // (kv_bytes_per_token + qsa_bytes_per_token)
+                // (kv_bytes_per_token + scale_bytes_per_token + qsa_bytes_per_token)
             )
             kv_host_size = host_tokens * kv_bytes_per_token / 1e9
     kv_host_pool = build_kv_host_pool(
@@ -788,6 +805,7 @@ def build_hybrid_mamba_stack(
         use_mla=use_mla,
         host_size=kv_host_size,
         mtp_draft_device_pools=mtp_draft_device_pools,
+        with_qsa_nvfp4_scales=True,
     )
     if mtp_draft_device_pools:
         full_layer_mapping = _with_mtp_layer_mapping(
@@ -825,6 +843,23 @@ def build_hybrid_mamba_stack(
             device_free_fn=mamba_allocator.free,
         ),
     ]
+    if has_qsa_nvfp4:
+        scale_host_pool = QSANVFP4ScalePoolHost(
+            kv_pool,
+            kv_host_pool,
+            mtp_draft_device_pools=mtp_draft_device_pools,
+            allocator_type=_get_allocator_type(),
+        )
+        entries.append(
+            build_pool_entry(
+                name=PoolName.KV_SCALE,
+                host_pool=scale_host_pool,
+                device_pool=scale_host_pool.device_pool,
+                layer_mapping=full_layer_mapping,
+                transfer_layer_num=transfer_layer_num + len(mtp_draft_device_pools),
+                packed_draft_device_pools=scale_host_pool.mtp_draft_device_pools,
+            )
+        )
     if qsa_pool is not None:
         qsa_host_pool = QSACompressedPoolHost(
             qsa_pool,
@@ -1406,15 +1441,15 @@ class _MambaStrategy(StackStrategy):
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
         )
-        sidecars = []
-        if PoolName.QSA_COMPRESSED in host_pool_group.entry_map:
-            sidecars.append(
-                SidecarPoolSpec(
-                    pool_name=PoolName.QSA_COMPRESSED,
-                    indices_from_pool=PoolName.KV,
-                    hit_policy=PoolHitPolicy.ALL_PAGES,
-                )
+        sidecars = [
+            SidecarPoolSpec(
+                pool_name=name,
+                indices_from_pool=PoolName.KV,
+                hit_policy=PoolHitPolicy.ALL_PAGES,
             )
+            for name in (PoolName.KV_SCALE, PoolName.QSA_COMPRESSED)
+            if name in host_pool_group.entry_map
+        ]
         return StackBuildResult(
             host_pool_group=host_pool_group,
             cache_controller=cache_controller,
@@ -1425,10 +1460,16 @@ class _MambaStrategy(StackStrategy):
             register_req_to_token_counter=True,
             sidecars=sidecars,
             transfer_layer_num=len(full_layer_mapping | mamba_layer_mapping),
-            pools_desc=(
-                "KV + MAMBA + QSA compressed"
-                if sidecars
-                else "KV + MAMBA"
+            pools_desc="KV + MAMBA"
+            + (
+                " + NVFP4 scales"
+                if PoolName.KV_SCALE in host_pool_group.entry_map
+                else ""
+            )
+            + (
+                " + QSA compressed"
+                if PoolName.QSA_COMPRESSED in host_pool_group.entry_map
+                else ""
             ),
         )
 

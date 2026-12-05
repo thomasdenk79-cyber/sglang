@@ -63,6 +63,8 @@ class PoolName(str, Enum):
     SWA = "swa"
     INDEXER = "indexer"
     QSA_COMPRESSED = "qsa_compressed"
+    # QSA NVFP4 KV: token-linear E4M3 K/V block scales beside the packed rows.
+    KV_SCALE = "kv_scale"
     # TODO(hzh0425): Current DeepSeek V4 pool naming is verbose; will be normalized to
     # 'COMPRESSED_KV / COMPRESSED_INDEXER / COMPRESSED_STATE' in the next PR.
     DEEPSEEK_V4_C4 = "deepseek_v4_c4"

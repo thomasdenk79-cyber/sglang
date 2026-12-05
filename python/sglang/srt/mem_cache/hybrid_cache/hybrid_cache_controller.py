@@ -43,6 +43,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# L3 backends whose v2 page path stores QSA NVFP4 scale sidecars with the KV.
+QSA_NVFP4_STORAGE_BACKENDS = ("file",)
+
 
 class StorageOperation(BaseStorageOperation):
     def __init__(
@@ -160,6 +163,15 @@ class HybridCacheController(BaseHiCacheController):
         storage_backend_extra_config: Optional[dict] = None,
         host_pools: Optional[list[PoolEntry]] = None,
     ):
+        if (
+            PoolName.KV_SCALE in getattr(self.mem_pool_host, "entry_map", {})
+            and storage_backend not in QSA_NVFP4_STORAGE_BACKENDS
+        ):
+            # Only these backends store every sidecar page beside its KV page.
+            raise ValueError(
+                f"HiCache storage backend {storage_backend!r} cannot carry QSA "
+                f"NVFP4 block-scale sidecars; supported: {QSA_NVFP4_STORAGE_BACKENDS}."
+            )
         super().attach_storage_backend(
             storage_backend=storage_backend,
             prefetch_threshold=prefetch_threshold,
