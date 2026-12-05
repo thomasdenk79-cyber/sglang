@@ -38,6 +38,8 @@ from sglang.srt.utils.common import next_power_of_2
 
 _VT_ENABLED = vt_tau() > 0
 _DONOR_SM120_SWIGLU = os.environ.get("SGLANG_DONOR_SM120_SWIGLU") == "1"
+# qfuse (QFUSE=on) takes precedence over the donor SwiGLU path for its row range.
+_QFUSE = os.environ.get("QFUSE", "off").strip().lower() in ("1", "on", "true")
 _DONOR_SM120_TRACE = os.environ.get("SGLANG_DONOR_SM120_TRACE") == "1"
 _DONOR_SM120_TRACED: set[tuple[int, bool, str]] = set()
 logger = logging.getLogger(__name__)
@@ -304,6 +306,46 @@ def _run_flashinfer_cutlass(
                     }
 
     oea_kwargs = oea_prologue.call_kwargs(num_rows=x.shape[0])
+    if (
+        _QFUSE
+        and quant_info.quant_type == "fp4"
+        and runner_config.is_gated
+        and runner_config.activation == "silu"
+        and quant_info.moe_ep_size == quant_info.moe_tp_size == 1
+        and quant_info.expert_tier is None
+        and x_sf is None
+        and not enable_alltoall
+        and not oea_kwargs
+        and not policy_active
+        and not envs.FLASHINFER_NVFP4_4OVER6.get()
+        and not (prune_singleton.TAU > 0.0 and prune_singleton.IN_PROLOGUE)
+        and get_device_sm() == 120
+    ):
+        # qfuse reproduces CUTLASS with the unfused finalize and verifies against it.
+        from sglang.kernels.ops.moe.qfuse_moe import try_qfuse_moe
+
+        def stock():
+            return flashinfer_cutlass_fused_moe(
+                output=output,
+                input=x,
+                token_selected_experts=topk_ids.to(torch.int),
+                token_final_scales=topk_weights,
+                fc1_expert_weights=w13_weight,
+                fc2_expert_weights=w2_weight,
+                output_dtype=output_dtype,
+                quant_scales=quant_scales,
+                tune_max_num_tokens=next_power_of_2(x.shape[0]),
+                activation_type=_activation_type(runner_config),
+                use_fused_finalize=False,
+                **({"vt_lens": vt_lens} if vt_lens is not None else {}),
+            )[0]
+
+        result = try_qfuse_moe(
+            x, w13_weight, w2_weight, quant_scales, topk_ids, topk_weights,
+            output_dtype=output_dtype, stock=stock,
+        )
+        if result is not None:
+            return result
     if _DONOR_SM120_SWIGLU and quant_info.quant_type == "fp4":
         gates = {
             "gated_silu": runner_config.is_gated and runner_config.activation == "silu",
