@@ -353,6 +353,15 @@ class Envs:
     # Shard the Qwen4-Exp PLE n-gram embedding within each attention-TP group
     # instead of gathering DP tokens for a global-TP lookup.
     SGLANG_USE_ATTN_TP_NGRAM = EnvBool(False)
+    # Select the FP8 tokenwise QSA indexer. The imported tokenwise path is not
+    # currently available, so this remains opt-in and fails loudly at use.
+    SGLANG_QWEN_DSA_USE_FP8_INDEXER = EnvBool(False)
+    # QSA sparse decode/verify attention via the split-K Triton kernel.
+    SGLANG_OPT_TRITON_DECODE_ATTN = EnvBool(False)
+    # QSA sparse paged prefill reads the KV pool in place.
+    SGLANG_QSA_PAGED_PREFILL = EnvBool(False)
+    # Exact "1" opts into key-split MQA prefill.
+    SGLANG_QSA_MQA_KSPLIT = EnvStr("0")
     # NVFP4 QSA KV: dtype of the scratch the dequantizing gathers write. bf16
     # (default) keeps the true values. fp8 stores value / (6 * global_scale),
     # which always fits E4M3 (E2M1_MAX * block_scale / 6 <= 448) and halves the
@@ -1741,6 +1750,8 @@ class Envs:
     # SGLANG_CACHE_DIR; set to an empty string to keep compilation
     # process-local. Must be trusted: cached objects are loaded into the process.
     SGLANG_CUTE_AOT_CACHE_DIR = EnvStr(lambda: _default_cache_subdir("cute_aot"))
+    # QSA MTP draft: batch per-step decode metadata in one launch.
+    SGLANG_OPT_QSA_DRAFT_META_BATCH = EnvBool(False)
 
     # ===================================================================
     # Kernel development: JIT build cache, diagnostics and benchmarks
