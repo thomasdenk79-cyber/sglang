@@ -46,6 +46,7 @@ from huggingface_hub import (
 from huggingface_hub.errors import HfHubHTTPError
 from pydantic import BaseModel, ConfigDict, ValidationInfo, model_validator
 from tqdm.auto import tqdm
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.srt.configs.load_config import (
     _DEFAULT_LOAD_GROUP,
@@ -755,6 +756,12 @@ def _find_local_hf_snapshot_dir_unlocked(
     try:
         for pattern in allow_patterns:
             matched_files = glob.glob(os.path.join(found_local_snapshot_dir, pattern))
+            if not matched_files and pattern.endswith(".safetensors"):
+                matched_files = safetensors_files_in_index(
+                    folder=found_local_snapshot_dir,
+                    index_file=SAFE_WEIGHTS_INDEX_NAME,
+                    pattern=pattern,
+                )
             for f in matched_files:
                 # os.path.exists returns False for broken symlinks.
                 if not os.path.exists(f):
@@ -960,11 +967,56 @@ def safetensors_files_in_index(folder: str, index_file: str, pattern: str) -> Li
     ]
 
 
+def safetensors_files_holding(
+    folder: str,
+    index_file: str,
+    weight_files: List[str],
+    weight_name_filter: Callable[[str], bool],
+) -> List[str]:
+    """Return files holding a tensor accepted by ``weight_name_filter``.
+
+    Without the index every file is kept, since nothing says where tensors are.
+    """
+    index_path = os.path.join(folder, index_file)
+    if not os.path.isfile(index_path):
+        return weight_files
+    with open(index_path) as f:
+        weight_map = json.load(f)["weight_map"]
+    needed_shards = {
+        os.path.normpath(os.path.join(folder, shard_name))
+        for name, shard_name in weight_map.items()
+        if weight_name_filter(name)
+    }
+    return [path for path in weight_files if os.path.normpath(path) in needed_shards]
+
+
 # For models like Mistral-7B-v0.3, there are both sharded
 # safetensors files and a consolidated safetensors file.
 # Passing both of these to the weight loader functionality breaks.
 # So, we use the index_file to
 # look up which safetensors files should be used.
+def filter_safetensors_files_by_weight_name(
+    hf_weights_files: List[str],
+    hf_folder: str,
+    index_file: str,
+    name_filter: Callable[[str], bool],
+) -> List[str]:
+    """Keep shards holding an accepted weight, failing open without a full index."""
+    index_file_name = os.path.join(hf_folder, index_file)
+    if not os.path.isfile(index_file_name):
+        return hf_weights_files
+    with open(index_file_name) as f:
+        weight_map = json.load(f)["weight_map"]
+    indexed: Set[str] = set()
+    needed: Set[str] = set()
+    for weight_name, shard in weight_map.items():
+        path = os.path.join(hf_folder, shard)
+        indexed.add(path)
+        if name_filter(weight_name):
+            needed.add(path)
+    return [f for f in hf_weights_files if f in needed or f not in indexed]
+
+
 def filter_duplicate_safetensors_files(
     hf_weights_files: List[str],
     hf_folder: str,
