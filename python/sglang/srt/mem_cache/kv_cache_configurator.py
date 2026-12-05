@@ -3208,6 +3208,7 @@ class KVCacheConfigurator:
         )
         from sglang.srt.mem_cache.qsa_kv_pool import (
             QSATokenToKVPool,
+            get_qsa_pending_ring_size,
             resolve_qsa_indexer_dtype,
         )
 
@@ -3257,10 +3258,15 @@ class KVCacheConfigurator:
                 quant_method.ensure_global_scale_rows(
                     max(full_attention_layer_ids) + 1
                 )
+            qsa_ring_size = get_qsa_pending_ring_size(
+                qsa_profile.compress_ratio,
+                max_speculative_num_draft_tokens() or 1,
+            )
             extra_args.update(
                 qsa_index_kv_heads=qsa_profile.kv_heads,
                 qsa_index_head_dim=qsa_profile.head_dim,
                 qsa_compress_ratio=qsa_profile.compress_ratio,
+                qsa_ring_size=qsa_ring_size,
                 qsa_token_topk=qsa_profile.budget,
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
