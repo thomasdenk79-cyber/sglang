@@ -6,6 +6,7 @@ import torch
 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
     FlashInferGDNKernel,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=0, suite="base-a-test-cpu")
@@ -39,6 +40,17 @@ def _make_kernel_without_flashinfer() -> FlashInferGDNKernel:
 
 
 class TestFlashInferGDNAlignment(unittest.TestCase):
+    def setUp(self):
+        # target_verify reads the published exec bag (none-mode WY branch);
+        # publish a dummy config per case and restore on cleanup so the CPU
+        # unit does not hit "config namespace 'exec' not published" (canonical
+        # pattern from test_gdn_prefill_backend_policy.py). exec.mamba exists
+        # with its current fields; the gdn_mtp_cache_mode leaf is absent, so
+        # the getattr default "full" keeps the WY branch off.
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+
     def test_extend_writes_directly_to_preallocated_output(self):
         kernel = _make_kernel_without_flashinfer()
         kernel.use_state_pool = True
