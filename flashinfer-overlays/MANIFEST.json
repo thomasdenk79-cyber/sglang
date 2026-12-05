@@ -3,7 +3,7 @@
     "vt": {
       "files": {
         "data/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh": {
-          "sha256": "1920458c714cdbbbd445bb00c4478e6d4efae6e6b68d1d9e2f8c63353407989a",
+          "sha256": "5ae48973d3da3442f698326c62ed83571c8d75ba5998f2fb4763b9d0429355ce",
           "wheel_sha256": "fd24f5f8234b0736f205dd2540f47dcaf90783a53c2fbbab66d0490c9494dbac"
         },
         "data/csrc/fused_moe/cutlass_backend/flashinfer_cutlass_fused_moe_binding.cu": {
@@ -47,7 +47,7 @@
           "wheel_sha256": "4314cf98ec2f54aaf1b85b8cbc4ab2137c7ed2d3efb0afea006935595acc2747"
         }
       },
-      "tree_sha256": "75af48c7ea78eb1130e54f35bce854623f75c32491ab81acfcb8db1dcb2c0326"
+      "tree_sha256": "e2518b18c6b1584a622758a561e9f4ee84c7f89c163e2ea38c631e02a07cbb38"
     },
     "vtoea": {
       "files": {
@@ -56,7 +56,7 @@
           "wheel_sha256": "added"
         },
         "data/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh": {
-          "sha256": "72c493cf1f188cfe8b628f78466c54412bade5ea5c19a7ea4a22f1c8ed51de11",
+          "sha256": "afb2d6b6d74f11ddcf6a8695943dc451ae23d8e9d71e7feff402d2aa0f14c219",
           "wheel_sha256": "fd24f5f8234b0736f205dd2540f47dcaf90783a53c2fbbab66d0490c9494dbac"
         },
         "data/csrc/fused_moe/cutlass_backend/flashinfer_cutlass_fused_moe_binding.cu": {
@@ -108,7 +108,7 @@
           "wheel_sha256": "7b83362805dabf5d6da80738ab8910be4d0ce60b5dadcbbec2ebdc64594f6525"
         }
       },
-      "tree_sha256": "a36639cdddd885a4cced257279798ec69fdb12032986d5fdd014eeb6c7f954b1"
+      "tree_sha256": "dc4c5ce23239762d966ada0f66fd042ee981158bc346b2a7c5799a3643767ccd"
     }
   },
   "version": "0.6.17"
