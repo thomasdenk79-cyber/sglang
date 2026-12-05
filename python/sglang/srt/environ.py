@@ -3216,7 +3216,7 @@ REMOVED_ENVS: Dict[str, str] = {
 
 def third_party_cache_defaults() -> Dict[str, str]:
     base = os.path.expanduser(envs.SGLANG_CACHE_DIR.get())
-    return {
+    defaults = {
         "TRITON_CACHE_DIR": os.path.join(base, "triton"),
         "TORCHINDUCTOR_CACHE_DIR": os.path.join(base, "inductor"),
         "CUDA_CACHE_PATH": os.path.join(base, "nv"),
@@ -3230,6 +3230,9 @@ def third_party_cache_defaults() -> Dict[str, str]:
         # is the base dir rather than the final cache dir.
         "FLASHINFER_WORKSPACE_BASE": base,
     }
+    if envs.SGLANG_CUTE_DSL_PERSIST.get():
+        defaults["CUTE_DSL_CACHE_DIR"] = os.path.join(base, "cute_dsl")
+    return defaults
 
 
 def redirect_third_party_caches():
