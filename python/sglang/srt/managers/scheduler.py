@@ -7902,6 +7902,11 @@ def run_scheduler_process(
         scheduler = Scheduler(server_args, port_args)
         get_foundry_adapter().log_init_summary()
 
+        # Finish loading the PLE table before reporting ready.
+        from sglang.srt.model_loader import ple_defer
+
+        ple_defer.wait_all("scheduler ready")
+
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
 
