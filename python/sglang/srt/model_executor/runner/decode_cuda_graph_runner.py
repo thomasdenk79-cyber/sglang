@@ -140,6 +140,7 @@ from sglang.srt.model_executor.runner_utils.shared_read_event import make_extern
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
 from sglang.srt.utils import empty_context, get_available_gpu_memory
+from sglang.srt.speculative.adaptive_spec_params import adaptive_capture_bs_for_step
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
@@ -442,7 +443,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.captured_req_width,
             gathered_buffer_required=self.require_gathered_buffer,
         )
-        self.max_bs = max(self.capture_bs)
+        all_capture_bs = self.capture_bs
+        if get_spec().speculative_adaptive:
+            # Each adaptive runtime state captures only the buckets its step
+            # count can reach (adaptive config); the rest stay uncaptured.
+            self.capture_bs = adaptive_capture_bs_for_step(
+                capture_bs=self.capture_bs,
+                step=self.speculative_num_steps,
+                cfg_path=get_spec().speculative_adaptive_config,
+            )
+            self.compile_bs = [bs for bs in self.compile_bs if bs in self.capture_bs]
+        self.max_bs = max(self.capture_bs, default=max(all_capture_bs))
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
         # a target megakernel's verify variants, unless SGLang captures its own
@@ -472,7 +483,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
         self.ragged_verify_mode = (
-            ragged_verify_compact_graphs_enabled(self.model_runner.spec_algorithm)
+            bool(self.capture_bs)
+            and ragged_verify_compact_graphs_enabled(self.model_runner.spec_algorithm)
             and (self.capture_forward_mode == ForwardMode.TARGET_VERIFY)
             and not self.model_runner.is_draft_worker
         )
@@ -821,6 +833,35 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _cache_loc_dtype(self):
         return self.backend.cache_loc_dtype
 
+    def assert_adaptive_graph_coverage(self, required_bs: list[int]) -> None:
+        assert set(required_bs).issubset(self.capture_bs), (
+            f"Missing adaptive graph buckets: steps={self.speculative_num_steps}, "
+            f"required={required_bs}, captured={self.capture_bs}"
+        )
+        lora_variants = ("lora", "nolora") if self.record_nolora_graph else (None,)
+        for bs in required_bs:
+            size = self._capture_graph_size(
+                bs=bs, num_tokens=bs * self.captured_req_width
+            )
+            attention_variants = (
+                self.attention_graph_variants.capture_labels
+                if self._attention_varies_at(bs)
+                else (None,)
+            )
+            for variant_label in lora_variants:
+                for attention_variant in attention_variants:
+                    for logits_variant in self.logits_graph_variants:
+                        key = self._with_logits_variant(
+                            self._make_graph_key(
+                                size, variant_label, attention_variant
+                            ),
+                            logits_variant,
+                        )
+                        assert self.backend.can_run(None, key), (
+                            f"Missing adaptive graph: "
+                            f"steps={self.speculative_num_steps}, key={key}"
+                        )
+
     def _make_graph_key(self, size, variant_label=None, attention_variant=None):
         return ShapeKey(
             size=size,
@@ -997,6 +1038,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def can_run_graph(self, forward_batch: ForwardBatch):
+        if not self.capture_bs:
+            return False
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
             return False
         # Disable for token embedding overrides (dynamic per-request)
@@ -2273,6 +2316,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 last_hidden_states=(
                     output.last_hidden_states[: self.raw_num_token]
                     if output.last_hidden_states is not None
+                    else None
+                ),
+                draft_context_topk_ids=(
+                    output.draft_context_topk_ids[: self.raw_num_token]
+                    if output.draft_context_topk_ids is not None
                     else None
                 ),
             )
