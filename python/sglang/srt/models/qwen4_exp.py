@@ -2,9 +2,12 @@
 
 import math
 import os
-from contextlib import contextmanager, nullcontext
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
+from threading import Lock
 from typing import Any, Dict, Iterable, Optional, Set, Tuple, Union
 
 import msgspec
@@ -119,9 +122,23 @@ _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 if _is_npu:
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
 
+def _copy_ple_rows_threaded(dst, src, pool, num_threads):
+    num_rows = dst.shape[0]
+    num_chunks = min(num_threads, num_rows)
+    futures = []
+    for chunk in range(num_chunks):
+        start = chunk * num_rows // num_chunks
+        end = (chunk + 1) * num_rows // num_chunks
+        futures.append(pool.submit(dst[start:end].copy_, src[start:end]))
+    wait(futures)
+    for future in futures:
+        future.result()
+
+
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.
 _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
+
 
 
 def _ple_table_is_fp8(
@@ -595,6 +612,18 @@ def _use_qwen4_varlen_prefill(
     )
 
 
+def _quant_config_marks_ple_fp8(quant_config: Optional[QuantizationConfig]) -> bool:
+    """ModelOpt MIXED_PRECISION checkpoints (nvidia/Qwen3.8-Flash-Next-NVFP4) declare the
+    PLE table as FP8 in ``quantized_layers`` instead of ``text_config.ple_embedding_dtype``."""
+    layers = getattr(quant_config, "quantized_layers", None) or {}
+    return any(
+        name.endswith("ple.ple_embedding.ngram_embedding")
+        and str(spec.get("quant_algo", "")).upper() == "FP8"
+        for name, spec in layers.items()
+        if isinstance(spec, dict)
+    )
+
+
 def _use_attn_tp_ngram() -> bool:
     return is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()
 
@@ -771,10 +800,22 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 "weight_scale", torch.ones(1, dtype=torch.bfloat16), persistent=True
             )
         if offload_embedding and not get_memory().enable_hi_engram:
+            num_sync_shards = None
+            if os.environ.get("SGLANG_PLE_EARLY_READ") == "1":
+                # Both the decoder and the weight loader receive the text config.
+                text_config = getattr(config, "text_config", config)
+                num_sync_shards = int(
+                    getattr(
+                        text_config,
+                        "split_ngram_parts",
+                        getattr(config, "split_ngram_parts", 512),
+                    )
+                )
             ngram_embedding = Qwen4ExpPinnedHostEmbedding(
                 ngram_embedding,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
                 table_dir=getattr(config, "ple_offload_dir", None),
+                num_sync_shards=num_sync_shards,
             )
         self.ngram_embedding = ngram_embedding
 
@@ -1140,6 +1181,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         *,
         backend: str = "pinned",
         table_dir: Optional[str] = None,
+        num_sync_shards: Optional[int] = None,
     ) -> None:
         nn.Module.__init__(self)
         self._ple_nvfp4 = getattr(embedding, "_ple_nvfp4", False)
@@ -1169,29 +1211,97 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.quant_method = None
 
         source_weight = embedding.weight
-        host_table = allocate_ple_host_table(
-            shape=source_weight.shape,
-            dtype=source_weight.dtype,
-            backend=backend,
-            table_dir=table_dir,
-            # Each TP rank holds a different vocabulary shard of the same shape.
-            tag=(
-                f"rows{self.shard_indices.org_vocab_start_index}"
-                f"-{self.shard_indices.org_vocab_end_index}"
-            ),
-        )
-        # CUDA prefill gathers may stage file-backed rows on the host.
-        table_path = getattr(host_table, "_sglang_ple_file_path", None)
-        self._stages_on_host = (
-            not _is_npu
-            and table_path is not None
+        self._host_weight_pin = None
+        self._host_weight_pin_lock = Lock()
+        self._ple_early = None
+        # SGLANG_PLE_HOST_ALLOC / SGLANG_PLE_HOST_ALLOC_ASYNC select the donor
+        # pinned-host allocators (mmap/THP, background pin, early PLE read).
+        host_alloc = os.environ.get("SGLANG_PLE_HOST_ALLOC", "")
+        async_pin = os.environ.get("SGLANG_PLE_HOST_ALLOC_ASYNC") == "1"
+        if (
+            backend == "pinned"
+            and not _is_npu
+            and (host_alloc or async_pin)
             and torch.cuda.is_available()
-            and device_faults_pageable_pages(torch.cuda.current_device())
-        )
-        # The host copy advises its rows' pages through this descriptor first.
-        self._table_fd = (
-            os.open(table_path, os.O_RDONLY) if self._stages_on_host else None
-        )
+        ):
+            self._stages_on_host = False
+            self._table_fd = None
+            # NVFP4 tables are built on meta (no GPU detour); pinning still needs a real CUDA device context.
+            pin_device = (
+                source_weight.device
+                if source_weight.device.type == "cuda"
+                else torch.device("cuda", torch.cuda.current_device())
+            )
+            shape, dtype = source_weight.shape, source_weight.dtype
+            if not host_alloc:
+                allocate = partial(
+                    self._alloc_torch_pinned_weight,
+                    shape,
+                    dtype,
+                    cuda_device=pin_device if async_pin else None,
+                )
+            elif host_alloc in ("mmap", "mmap_thp", "anon", "anon_thp"):
+                from sglang.srt.mem_cache.pool_host.common import alloc_registered_mmap
+
+                allocate = partial(
+                    alloc_registered_mmap,
+                    shape,
+                    dtype,
+                    thp=host_alloc.endswith("_thp"),
+                    private=host_alloc.startswith("anon"),
+                    cuda_device=pin_device,
+                    release_gil=async_pin,
+                )
+                if os.environ.get("SGLANG_PLE_EARLY_READ") == "1":
+                    from sglang.srt.model_loader import ple_early
+
+                    allocate, self._ple_early = ple_early.wrap_allocate(
+                        allocate,
+                        shape=shape,
+                        dtype=dtype,
+                        org_vocab_size=self.org_vocab_size,
+                        num_sync_shards=num_sync_shards,
+                        tp_start=self.shard_indices.org_vocab_start_index,
+                        tp_end=self.shard_indices.org_vocab_end_index,
+                        cuda_device=pin_device,
+                        release_gil=async_pin,
+                    )
+            else:
+                raise ValueError(f"Invalid SGLANG_PLE_HOST_ALLOC={host_alloc!r}")
+            if async_pin:
+                from sglang.srt.mem_cache.pool_host.common import HostPinTask
+
+                self._host_weight_pin_lock = Lock()
+                self._host_weight_pin = HostPinTask("ple-pin", allocate)
+                # Only expose metadata to the loader until the first row write.
+                weight = torch.empty(shape, dtype=dtype, device="meta")
+            else:
+                weight = allocate()
+            host_table = weight
+        else:
+            host_table = allocate_ple_host_table(
+                shape=source_weight.shape,
+                dtype=source_weight.dtype,
+                backend=backend,
+                table_dir=table_dir,
+                # Each TP rank holds a different vocabulary shard of the same shape.
+                tag=(
+                    f"rows{self.shard_indices.org_vocab_start_index}"
+                    f"-{self.shard_indices.org_vocab_end_index}"
+                ),
+            )
+            # CUDA prefill gathers may stage file-backed rows on the host.
+            table_path = getattr(host_table, "_sglang_ple_file_path", None)
+            self._stages_on_host = (
+                not _is_npu
+                and table_path is not None
+                and torch.cuda.is_available()
+                and device_faults_pageable_pages(torch.cuda.current_device())
+            )
+            # The host copy advises its rows' pages through this descriptor first.
+            self._table_fd = (
+                os.open(table_path, os.O_RDONLY) if self._stages_on_host else None
+            )
         cpu_weight = nn.Parameter(host_table, requires_grad=False)
         for name, value in vars(source_weight).items():
             setattr(cpu_weight, name, value)
@@ -1248,6 +1358,40 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     ) -> None:
         assert param is self.weight_scale
         param.data.copy_(loaded_weight.to(param.dtype))
+
+    @staticmethod
+    def _alloc_torch_pinned_weight(shape, dtype, *, cuda_device=None) -> torch.Tensor:
+        started = time.perf_counter()
+        device_context = (
+            torch.cuda.device(cuda_device) if cuda_device is not None else nullcontext()
+        )
+        with device_context:
+            weight = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+        logger.info(
+            "PLE host table torch pin: bytes=%d in %.3fs",
+            weight.numel() * weight.element_size(),
+            time.perf_counter() - started,
+        )
+        return weight
+
+    def _wait_for_host_weight(self) -> torch.Tensor:
+        if self._host_weight_pin is not None:
+            with self._host_weight_pin_lock:
+                if self._host_weight_pin is not None:
+                    buffer, waited, duration = self._host_weight_pin.join()
+                    weight = nn.Parameter(buffer, requires_grad=False)
+                    vars(weight).update(vars(self.weight))
+                    self.weight = weight
+                    self._host_weight_pin = None
+                    logger.info(
+                        "PLE host weight wait: %.3fs (background %.3fs)", waited, duration
+                    )
+        return self.weight
+
+    def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
+        if param.is_meta:
+            param = self._wait_for_host_weight()
+        super().weight_loader(param, loaded_weight)
 
     def allocate_output(
         self, shape: Tuple[int, ...], device: torch.device
@@ -1842,20 +1986,12 @@ class Qwen4ExpPLELayer(nn.Module):
                     ),
                     group=get_parallel().tp_group,
                 )
-                output = torch.where(
-                    valid_tokens,
-                    output,
-                    torch.zeros_like(output),
-                )
+                output.masked_fill_(~valid_tokens, 0)
             return output
         conv_output = self._short_conv(gated_value_normed, forward_batch, batch)
         output = gated_value + conv_output
         if not batch.use_decode_fast_path:
-            output = torch.where(
-                batch.valid_tokens.unsqueeze(-1),
-                output,
-                torch.zeros_like(output),
-            )
+            output.masked_fill_(~batch.valid_tokens.unsqueeze(-1), 0)
         return _pad_token_rows(output, batch.physical_tokens)
 
 
@@ -2780,6 +2916,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         loaded_weight: torch.Tensor,
         buffers: dict,
         loaded_buffers: Set[str],
+        ple_modules: dict,
     ) -> bool:
         if ".ple.ple_embedding." not in name:
             return False
@@ -2789,14 +2926,20 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         if buffer_name == "token_lookup":
             return True
         if buffer_name == "weight_scale_2":
-            # NVFP4 PLE global scale: one fp32 value on the ngram embedding.
-            buffer = buffers.get(name)
-            if buffer is None or loaded_weight.numel() != 1:
+            # NVFP4 PLE global scale: a single fp32 value on the ngram
+            # embedding (PinnedHost keeps it as a device buffer).
+            ple_mod = ple_modules.get(name[: name.rindex(".ngram_embedding.")])
+            scale = (
+                getattr(ple_mod.ngram_embedding, "weight_scale_2", None)
+                if ple_mod is not None
+                else None
+            )
+            if scale is None or loaded_weight.numel() != 1:
                 return False
             value = loaded_weight.item()
             if not (math.isfinite(value) and value > 0):
                 raise ValueError(f"invalid NVFP4 PLE global scale {value} in {name}")
-            buffer.fill_(value)
+            scale.fill_(value)
             loaded_buffers.add(name)
             return True
         if buffer_name not in {
@@ -2819,7 +2962,13 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         return True
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
+        ple_copy_threads = envs.SGLANG_PLE_COPY_THREADS.get()
+        with ExitStack() as load_context:
+            return self._load_weights(weights, ple_copy_threads, load_context)
+
+    @staticmethod
+    def _stacked_weight_mapping():
+        return [
             ("qkv_proj", "q_proj", "q"),
             ("qkv_proj", "k_proj", "k"),
             ("qkv_proj", "v_proj", "v"),
@@ -2833,6 +2982,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ("in_proj_ba.", "in_proj_a.", 1),
         ]
 
+    def _expert_weight_mappings(self):
         num_experts = getattr(self.config, "num_experts", None)
         # A fused shared expert lives in routed slot `num_experts`, so the
         # mapping has to cover one more expert than the config declares.
@@ -2871,6 +3021,83 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             "_weight_scale",
             "_input_scale",
         )
+        return expert_params_mapping, fused_expert_params_mapping, ignore_suffixes
+
+    @staticmethod
+    def _normalize_load_weight_name(name):
+        if "language_model" in name:
+            name = name.replace("model.language_model.", "model.")
+        if ".self_attn." in name:
+            name = name.replace(".self_attn", "")
+        if name.endswith(".k_proj.k_scale"):
+            return name.replace(".k_proj.k_scale", ".attn.k_scale")
+        if name.endswith(".v_proj.v_scale"):
+            return name.replace(".v_proj.v_scale", ".attn.v_scale")
+        return name
+
+    @staticmethod
+    def _is_fused_expert_checkpoint_weight(name):
+        return "experts.gate_up_proj" in name or "experts.down_proj" in name
+
+    def ple_early_requests(self):
+        requests = [
+            mod.ngram_embedding._ple_early
+            for mod in self.modules()
+            if isinstance(mod, Qwen4ExpNGramEmbedding)
+            and isinstance(mod.ngram_embedding, Qwen4ExpPinnedHostEmbedding)
+        ]
+        return requests if requests and all(req is not None for req in requests) else None
+
+    def make_deferred_ple_copier(self):
+        # Snapshot PLE modules on the model's load thread.
+        from sglang.srt.model_loader import ple_defer
+
+        ple_modules = {
+            name: mod
+            for name, mod in self.named_modules()
+            if isinstance(mod, Qwen4ExpNGramEmbedding)
+        }
+        if not ple_modules or any(
+            not isinstance(mod.ngram_embedding, Qwen4ExpPinnedHostEmbedding)
+            for mod in ple_modules.values()
+        ):
+            return None
+        text_config = getattr(self.config, "text_config", self.config)
+        num_sync_shards = int(
+            getattr(
+                text_config,
+                "split_ngram_parts",
+                getattr(self.config, "split_ngram_parts", 512),
+            )
+        )
+        copy = ple_defer.make_row_copier(
+            ple_modules,
+            num_sync_shards,
+            normalize=self._normalize_load_weight_name,
+            copy_threads=envs.SGLANG_PLE_COPY_THREADS.get(),
+        )
+
+        def tables():
+            return [
+                mod.ngram_embedding._wait_for_host_weight().data
+                for mod in ple_modules.values()
+            ]
+
+        return copy, tables
+
+    def _load_weights(self, weights, ple_copy_threads, load_context):
+        stacked_params_mapping = self._stacked_weight_mapping()
+        num_experts = getattr(self.config, "num_experts", None)
+        num_fused_shared_experts = 0
+        if _use_aiter:
+            for module in self.modules():
+                fused = getattr(module, "num_fused_shared_experts", 0)
+                if fused:
+                    num_fused_shared_experts = fused
+                    break
+        expert_params_mapping, fused_expert_params_mapping, ignore_suffixes = (
+            self._expert_weight_mappings()
+        )
 
         def load_fused_expert_weights(
             name: str,
@@ -2893,6 +3120,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 )
             return True
 
+        ple_copy_pool = None
+
         def copy_ple_rows_to_tp_embedding(
             emb,
             loaded_weight: torch.Tensor,
@@ -2900,18 +3129,46 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             row_end: int,
             param_name: str = "weight",
         ) -> None:
+            nonlocal ple_copy_pool
             tp_start = emb.shard_indices.org_vocab_start_index
             tp_end = emb.shard_indices.org_vocab_end_index
             ov_start = max(row_start, tp_start)
             ov_end = min(row_end, tp_end)
             if ov_start < ov_end:
                 target = getattr(emb, param_name)
+                weight = (
+                    target
+                    if isinstance(target, torch.Tensor)
+                    else target
+                )
                 local_start = ov_start - tp_start
                 src_start = ov_start - row_start
                 n_rows = ov_end - ov_start
-                target.data[local_start : local_start + n_rows].copy_(
+                if (
+                    param_name == "weight"
+                    and isinstance(emb, Qwen4ExpPinnedHostEmbedding)
+                ):
+                    weight = emb._wait_for_host_weight()
+                if (
+                    ple_copy_threads >= 2
+                    and weight.device.type == "cpu"
+                    and loaded_weight.device == weight.device
+                    and loaded_weight.dtype == weight.dtype
+                ):
+                    if ple_copy_pool is None:
+                        ple_copy_pool = load_context.enter_context(
+                            ThreadPoolExecutor(max_workers=ple_copy_threads)
+                        )
+                    _copy_ple_rows_threaded(
+                        weight.data[local_start : local_start + n_rows],
+                        loaded_weight[src_start : src_start + n_rows],
+                        ple_copy_pool,
+                        ple_copy_threads,
+                    )
+                    return
+                weight.data[local_start : local_start + n_rows].copy_(
                     loaded_weight[src_start : src_start + n_rows].to(
-                        device=target.device, dtype=target.dtype
+                        device=weight.device, dtype=weight.dtype
                     )
                 )
 
@@ -3003,7 +3260,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             actual_rows = loaded_weight.shape[0]
             shard_end = shard_start + actual_rows
             copy_ple_rows_to_tp_embedding(
-                emb, loaded_weight, shard_start, shard_end, param_name=suffix
+                emb,
+                loaded_weight,
+                shard_start,
+                shard_end,
+                param_name="weight_scale" if suffix == "weight_scale" else "weight",
             )
             loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.{suffix}")
             if nvfp4:
@@ -3043,14 +3304,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             if "visual" in name and self.language_model_only:
                 skipped_visual_count += 1
                 continue
-            if "language_model" in name:
-                name = name.replace("model.language_model.", "model.")
-            if ".self_attn." in name:
-                name = name.replace(".self_attn", "")
-            if name.endswith(".k_proj.k_scale"):
-                name = name.replace(".k_proj.k_scale", ".attn.k_scale")
-            elif name.endswith(".v_proj.v_scale"):
-                name = name.replace(".v_proj.v_scale", ".attn.v_scale")
+            name = self._normalize_load_weight_name(name)
 
             layer_id = get_layer_id(name)
             if layer_id is not None and (
@@ -3059,7 +3313,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 continue
 
             if self._load_qwen4_exp_ple_buffer(
-                name, loaded_weight, buffers, loaded_buffers
+                name, loaded_weight, buffers, loaded_buffers, ple_modules
             ):
                 continue
             if load_qwen4_exp_ple_shard(name, loaded_weight):
@@ -3100,9 +3354,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     f"mlp.experts.{num_experts}.",
                 )
 
-            is_fused_expert = (
-                "experts.gate_up_proj" in name or "experts.down_proj" in name
-            )
+            is_fused_expert = self._is_fused_expert_checkpoint_weight(name)
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
