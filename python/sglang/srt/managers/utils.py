@@ -228,6 +228,9 @@ class GenerationBatchResult:
     forward_auxiliary_output: Optional[DeviceAuxiliaryOutput] = None
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
 
+    # Accepted target-node top-k snapshot, including bonus; device-only for FIFO.
+    draft_context_topk_ids: Optional[torch.Tensor] = None
+
     @property
     def has_sampled_token_ids(self) -> bool:
         """True when this iter produced next tokens (sampled, or a beam placeholder);
