@@ -92,7 +92,7 @@ def _reference_row_metadata(row_seq_lens, row_req_pool, req_to_token, max_pages)
         ring[:, k] = (req * RING + (member % RING)).to(torch.int32)
 
     idx = torch.arange(max_pages, dtype=torch.int64)
-    limit = min(max_pages, stride // FULL_PAGE)
+    limit = min(max_pages, -(-stride // FULL_PAGE))
     table = torch.zeros((rows, max_pages), dtype=torch.int32)
     valid = idx < limit
     gathered = req_to_token[req][:, (idx * FULL_PAGE).clamp(max=stride - 1)]
@@ -153,10 +153,10 @@ def _run_kernel(page_parallel, row_seq_lens, row_req_pool, req_to_token, max_pag
 class TestRowMetadataParity(unittest.TestCase):
     """Flag on vs flag off must be bit-identical on every output buffer."""
 
-    def _inputs(self, rows, max_pages, num_reqs=8):
+    def _inputs(self, rows, max_pages, num_reqs=8, row_tokens=None):
         dev = "cuda"
         torch.manual_seed(1234)
-        stride = max_pages * FULL_PAGE
+        stride = row_tokens if row_tokens is not None else max_pages * FULL_PAGE
         req_to_token = torch.randint(
             0, 1 << 20, (num_reqs, stride), dtype=torch.int32, device=dev
         )
@@ -185,6 +185,13 @@ class TestRowMetadataParity(unittest.TestCase):
             self.assertTrue(
                 torch.equal(got[key].cpu(), want[key]), f"{key} differs from reference"
             )
+
+    def test_unaligned_row_width_writes_trailing_page_start(self):
+        rows, max_pages, row_tokens = 4, 16, 140
+        seq, req, r2t = self._inputs(rows, max_pages, row_tokens=row_tokens)
+        got = _run_kernel(True, seq, req, r2t, max_pages)
+        self.assertTrue(torch.all(got["page_table"][:, 3:] == -7))
+        self.assertFalse(torch.all(got["page_table"][:, 2] == -7))
 
 
 if __name__ == "__main__":

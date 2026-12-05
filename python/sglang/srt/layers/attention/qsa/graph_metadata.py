@@ -239,7 +239,7 @@ def _qsa_graph_row_metadata_kernel(
     # compressed slots as page_id * (FULL_PAGE // RATIO) + block_in_page.
     table_row = page_table_ptr + row.to(tl.int64) * max_pages
     offs = tl.arange(0, PAGE_BLOCK)
-    row_width_pages = req_to_token_row_stride // FULL_PAGE
+    row_width_pages = (req_to_token_row_stride + FULL_PAGE - 1) // FULL_PAGE
     page_limit = tl.minimum(max_pages, row_width_pages)
     if PAGE_BOUND:
         # The scoring kernel walks pages while page * FULL_PAGE < seq_len, so
@@ -407,7 +407,7 @@ def _qsa_draft_steps_metadata_kernel(
 
     table_row = page_table_ptr + row.to(tl.int64) * max_pages
     offs = tl.arange(0, PAGE_BLOCK)
-    row_width_pages = req_to_token_row_stride // FULL_PAGE
+    row_width_pages = (req_to_token_row_stride + FULL_PAGE - 1) // FULL_PAGE
     page_limit = tl.minimum(max_pages, row_width_pages)
     if PAGE_BOUND:
         page_limit = tl.minimum(page_limit, (seq_len + FULL_PAGE - 1) // FULL_PAGE)

@@ -446,6 +446,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             Tuple[int, int, torch.dtype, torch.device],
             Tuple[torch.Tensor, torch.Tensor],
         ] = {}
+        # Captured graphs retain raw pointers to these packed buffers. Keep every
+        # graph-owned pair alive when a larger eager batch replaces the live one.
+        self._fa2_graph_scratch: Dict[
+            int, Tuple[torch.Tensor, torch.Tensor]
+        ] = {}
         self._graph_seq_lens = None
         self._graph_token_to_batch = None
         self._graph_cu_seqlens_q = None
@@ -1079,7 +1084,15 @@ class QwenSparseAttnBackend(AttentionBackend):
                 "QSA backend requires a ModelRunner to initialize CUDA graph state"
             )
         self._cuda_graph_max_tokens = max_num_tokens
-        max_blocks = math.ceil(self.max_context_len / self.compress_ratio)
+        req_to_token = getattr(
+            self.req_to_token_pool, "req_to_token", self.req_to_token
+        )
+        row_width_tokens = (
+            req_to_token.shape[1]
+            if req_to_token is not None
+            else self.max_context_len
+        )
+        max_blocks = math.ceil(row_width_tokens / self.compress_ratio)
         max_pages = max(
             1,
             math.ceil(max_blocks / self.token_to_kv_pool.qsa_compressed_page_size),
@@ -1452,7 +1465,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         # Page-table entries are full-KV page ids from the token-slot rows.
         page_table = metadata.graph_compressed_page_table
         max_pages = page_table.shape[1]
-        row_width_pages = self.req_to_token.shape[1] // full_page
+        row_width = self.req_to_token.shape[1]
+        row_width_pages = -(-row_width // full_page)
         num_pages = min(max_pages, row_width_pages)
         table = (
             self.req_to_token[req_indices, : num_pages * full_page : full_page].long()
@@ -1878,6 +1892,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         head_dim: int,
         dtype: torch.dtype,
         device: torch.device,
+        in_graph: bool,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         key = (num_kv_heads, head_dim, dtype, device)
         buffers = self._fa2_scratch.get(key)
@@ -1888,6 +1903,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 torch.empty(shape, dtype=dtype, device=device),
             )
             self._fa2_scratch[key] = buffers
+        if in_graph:
+            self._fa2_graph_scratch[buffers[0].data_ptr()] = buffers
         return buffers[0][:capacity], buffers[1][:capacity]
 
     def _get_trtllm_sparse_tables(self, batch, pages_per_row, page, device):
@@ -1957,6 +1974,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             head_dim,
             packed_dtype,
             k_buffer.device,
+            in_graph=metadata.is_cuda_graph,
         )
         row_requests = (
             metadata.row_req_pool_indices
@@ -2149,6 +2167,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             kv_head_dim,
             torch.float8_e4m3fn,
             k_buffer.device,
+            in_graph=metadata.is_cuda_graph,
         )
         qwen_sparse_kv_extraction_compact_nvfp4_triton(
             k_buffer,
@@ -2496,6 +2515,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             kv_head_dim,
             scratch_dtype,
             k_buffer.device,
+            in_graph=metadata.is_cuda_graph,
         )
         row_requests = (
             metadata.row_req_pool_indices

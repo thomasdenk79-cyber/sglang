@@ -1,4 +1,5 @@
 import sys
+import weakref
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -2172,6 +2173,67 @@ def test_qsa_graph_layout_covers_speculative_rows_and_padded_tail():
         extend_len=0,
         num_padding=0,
     )
+
+
+def test_qsa_graph_page_table_sized_from_allocated_row_width(monkeypatch):
+    ratio, full_page = 4, 64
+    configured_ctx, allocated_row = 128, 192
+    real_zeros = torch.zeros
+
+    def _unpinned_zeros(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return real_zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", _unpinned_zeros)
+    backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+    backend.device = torch.device("cpu")
+    backend.compress_ratio = ratio
+    backend.max_context_len = configured_ctx
+    backend.req_to_token = torch.zeros((4, allocated_row), dtype=torch.int32)
+    backend.req_to_token_pool = SimpleNamespace(req_to_token=backend.req_to_token)
+    backend.token_to_kv_pool = SimpleNamespace(
+        qsa_compressed_page_size=full_page // ratio
+    )
+    backend.init_cuda_graph_state(max_bs=4, max_num_tokens=4)
+    assert backend._graph_compressed_page_table.shape == (4, 3)
+    assert backend.max_context_len == configured_ctx
+
+
+def test_qsa_graph_page_table_rounds_up_an_unaligned_row():
+    full_page = 64
+    row_tokens = 140
+    assert -(-row_tokens // full_page) == 3
+    assert (3 - 1) * full_page < row_tokens <= 3 * full_page
+
+
+def test_qsa_fa2_graph_scratch_outlives_eager_growth():
+    backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+    backend._fa2_scratch = {}
+    backend._fa2_graph_scratch = {}
+    dev = torch.device("cpu")
+    num_kv_heads, head_dim, dtype = 2, 8, torch.bfloat16
+    key = (num_kv_heads, head_dim, dtype, dev)
+
+    captured_k, captured_v = backend._get_fa2_scratch(
+        4, num_kv_heads, head_dim, dtype, dev, in_graph=True
+    )
+    captured = backend._fa2_scratch[key]
+    captured_ptrs = (captured[0].data_ptr(), captured[1].data_ptr())
+    weak_k, weak_v = weakref.ref(captured[0]), weakref.ref(captured[1])
+    assert captured_ptrs[0] in backend._fa2_graph_scratch
+    del captured_k, captured_v, captured
+
+    backend._get_fa2_scratch(
+        8, num_kv_heads, head_dim, dtype, dev, in_graph=False
+    )
+    assert backend._fa2_scratch[key][0].data_ptr() != captured_ptrs[0]
+    assert weak_k() is not None and weak_v() is not None
+    assert backend._fa2_graph_scratch[captured_ptrs[0]] is not None
+
+    eager = backend._get_fa2_scratch(
+        4, 3, 4, torch.float16, dev, in_graph=False
+    )[0]
+    assert eager.data_ptr() not in backend._fa2_graph_scratch
 
 
 if __name__ == "__main__":
