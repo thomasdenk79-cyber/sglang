@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 """Per-forward-call control context.
 
 Owns ForwardContext — a frozen dataclass holding control configs the model
@@ -34,7 +36,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.mem_cache.kv.router import KVLayerRouter
     from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
-    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +55,8 @@ class ForwardContext:
     tbo_parent_token_range: Optional[tuple[int, int]] = None
     # This DP rank's first parent row when the child's MoE sees gathered rows.
     tbo_parent_dp_offset: Optional[int] = None
+    # Phase of the running batch, published by forward_batch_context.
+    forward_mode: Optional[ForwardMode] = None
 
 
 _current: Optional[ForwardContext] = None
@@ -95,6 +99,32 @@ def get_req_to_token_pool() -> ReqToTokenPool:
     return get_attn_backend().req_to_token_pool
 
 
+def get_gemv_m_limit(max_m: int) -> int:
+    """Only decode/target verify may opt into GEMV rows above the legacy 16."""
+    mode = _current.forward_mode if _current is not None else None
+    if mode is not None and (mode.is_decode() or mode.is_target_verify()):
+        return max_m
+    return min(16, max_m)
+
+
+@contextmanager
+def forward_batch_context(forward_batch):
+    """Publish phase without changing the active (possibly draft) backend."""
+    if _current is None:
+        # Standalone callers without a runtime context keep the safe 16-row cap.
+        yield
+        return
+    mode = getattr(forward_batch, "_original_forward_mode", None)
+    if mode is None:
+        mode = getattr(forward_batch, "forward_mode", None)
+    ctx = replace(_current, forward_mode=mode)
+    prev = set_forward_context(ctx)
+    try:
+        yield
+    finally:
+        set_forward_context(prev)
+
+
 @contextmanager
 def forward_context(
     ctx: ForwardContext, *, forward_batch: Optional[ForwardBatch] = None
@@ -111,6 +141,8 @@ def forward_context(
             moe_num_token_non_padded=_current.moe_num_token_non_padded,
             moe_dp_real_rows=_current.moe_dp_real_rows,
         )
+    if ctx.forward_mode is None and _current is not None:
+        ctx = replace(ctx, forward_mode=_current.forward_mode)
     prev = set_forward_context(ctx)
     try:
         yield
