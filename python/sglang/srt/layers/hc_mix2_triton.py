@@ -44,6 +44,7 @@ scale, both exact w.r.t. the split. ``SGLANG_HC_MIX2_FP8=1`` turns it on in
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable
 
@@ -54,7 +55,28 @@ import triton.language as tl
 
 from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
 
+logger = logging.getLogger(__name__)
+
 _HC_MIX2_MAX_ROWS = 16
+# Wide decode/verify rows are deliberately not a padded catch-all: C8 graph
+# buckets observed on T1 are 32/64, while 17/33 must retain the original
+# CUTLASS/CUDA fallback. The exact candidate reuses the proven 16-row tile for
+# each row chunk, rather than changing the split-K reduction order.
+_HC_MIX2_EXACT_WIDE = os.environ.get("SGLANG_HC_MIX2_EXACT_WIDE", "0") == "1"
+_HC_MIX2_TRACE = os.environ.get("SGLANG_HC_MIX2_TRACE", "0") == "1"
+_HC_MIX2_EXACT_ROWS = (32, 64)
+_TRACED_HC_MIX2_ROUTES: set[tuple[int, int, str]] = set()
+
+
+def hc_mix2_exact_rows() -> tuple[int, ...]:
+    return _HC_MIX2_EXACT_ROWS if _HC_MIX2_EXACT_WIDE else ()
+
+
+def hc_mix2_supported_rows(*, exact_wide: bool = False) -> tuple[int, ...]:
+    """Rows served by the original 16-row tile or the exact C8 buckets."""
+    if exact_wide:
+        return (*range(1, _HC_MIX2_MAX_ROWS + 1), *_HC_MIX2_EXACT_ROWS)
+    return tuple(range(1, _HC_MIX2_MAX_ROWS + 1))
 
 
 class HCMix2Config(msgspec.Struct, frozen=True):
@@ -302,6 +324,7 @@ def _hc_down_kernel(
     t_raw_ptr,
     s_down_ptr,
     num_rows,
+    row_start,
     K,
     HS,
     LOWRANK,
@@ -336,14 +359,18 @@ def _hc_down_kernel(
         for s0 in range(0, HS, BLOCK_S):
             s = s0 + offs_s
             xs = tl.load(
-                x_ptr + offs_m[:, None] * K + (branch_base + s)[None, :],
+                x_ptr
+                + (row_start + offs_m[:, None]) * K
+                + (branch_base + s)[None, :],
                 mask=mask_m[:, None] & (s < HS)[None, :],
                 other=0.0,
             ).to(tl.float32)
             acc_sq += tl.sum(xs * xs, axis=1)
         inv_rms = tl.rsqrt(acc_sq / HS + eps)
     else:
-        inv_rms = tl.load(inv_rms_ptr + offs_m * HC + c, mask=mask_m, other=1.0)
+        inv_rms = tl.load(
+            inv_rms_ptr + (row_start + offs_m) * HC + c, mask=mask_m, other=1.0
+        )
 
     n = nb * BLOCK_N + tl.arange(0, BLOCK_N)
     mask_n = n < LOWRANK
@@ -352,13 +379,15 @@ def _hc_down_kernel(
         k = k0 + g * BLOCK_K + offs_k
         if READ_NORMED:
             normed = tl.load(
-                normed_ptr + offs_m[:, None] * K + k[None, :],
+                normed_ptr
+                + (row_start + offs_m[:, None]) * K
+                + k[None, :],
                 mask=mask_m[:, None],
                 other=0.0,
             )
         else:
             x = tl.load(
-                x_ptr + offs_m[:, None] * K + k[None, :],
+                x_ptr + (row_start + offs_m[:, None]) * K + k[None, :],
                 mask=mask_m[:, None],
                 other=0.0,
             ).to(tl.float32)
@@ -368,7 +397,9 @@ def _hc_down_kernel(
             )
             if nb == 0:
                 tl.store(
-                    normed_ptr + offs_m[:, None] * K + k[None, :],
+                    normed_ptr
+                    + (row_start + offs_m[:, None]) * K
+                    + k[None, :],
                     normed,
                     mask=mask_m[:, None],
                 )
@@ -384,7 +415,7 @@ def _hc_down_kernel(
         # atomics, and scaling is linear, so applying it here is exact.
         acc = acc * tl.load(s_down_ptr + n, mask=mask_n, other=0.0)[None, :]
     tl.atomic_add(
-        t_raw_ptr + offs_m[:, None] * LOWRANK + n[None, :],
+        t_raw_ptr + (row_start + offs_m[:, None]) * LOWRANK + n[None, :],
         acc,
         mask=mask_m[:, None] & mask_n[None, :],
         sem="relaxed",
@@ -401,6 +432,7 @@ def _hc_up_kernel(
     out_ptr,
     s_up_ptr,
     num_rows,
+    row_start,
     K,
     HS,
     LOWRANK,
@@ -432,7 +464,9 @@ def _hc_up_kernel(
         r = r0 + offs_r
         mask_r = r < LOWRANK
         a = tl.load(
-            t_raw_ptr + offs_m[:, None] * LOWRANK + r[None, :],
+            t_raw_ptr
+            + (row_start + offs_m[:, None]) * LOWRANK
+            + r[None, :],
             mask=mask_m[:, None] & mask_r[None, :],
             other=0.0,
         )
@@ -456,7 +490,7 @@ def _hc_up_kernel(
     gate = tl.sigmoid(tl.reshape(acc, (ROWS, HC, BLOCK_J)))
     xg = tl.load(
         normed_ptr
-        + offs_m[:, None, None] * K
+        + (row_start + offs_m[:, None, None]) * K
         + offs_c[None, :, None] * HS
         + j[None, None, :],
         mask=mask_m[:, None, None] & mask_j[None, None, :],
@@ -464,7 +498,7 @@ def _hc_up_kernel(
     ).to(tl.float32)
     out = tl.sum(gate * xg, axis=1) * inv_hc
     tl.store(
-        out_ptr + offs_m[:, None] * HS + j[None, :],
+        out_ptr + (row_start + offs_m[:, None]) * HS + j[None, :],
         out.to(out_ptr.dtype.element_ty),
         mask=mask_m[:, None] & mask_j[None, :],
     )
@@ -507,6 +541,8 @@ def hc_norm_mix2_supported(
     hc: int,
     hs: int,
     config: HCMix2Config | None = None,
+    *,
+    exact_wide: bool | None = None,
 ) -> bool:
     if config is None:
         config = (
@@ -514,11 +550,17 @@ def hc_norm_mix2_supported(
             if w_down.dtype == torch.float8_e4m3fn
             else _DEFAULT_CONFIG
         )
+    if exact_wide is None:
+        exact_wide = _HC_MIX2_EXACT_WIDE
+    rows = hyper_input.shape[0] if hyper_input.dim() == 2 else -1
+    # WIP: parked until the chunked exact implementation is proven. Keep the
+    # supported-row contract unchanged so this patch cannot activate early.
+    rows_ok = 1 <= rows <= _HC_MIX2_MAX_ROWS
     if not (
         hyper_input.is_cuda
         and hyper_input.dim() == 2
         and hyper_input.dtype == torch.bfloat16
-        and 1 <= hyper_input.shape[0] <= _HC_MIX2_MAX_ROWS
+        and rows_ok
         and hyper_input.shape[1] == hc * hs
         and hyper_input.is_contiguous()
         and hs % (config.block_k * config.block_g) == 0
@@ -580,6 +622,7 @@ def hc_norm_mix2(
     apply_inputs: tuple | None = None,
     *,
     after_normed: Callable[[torch.Tensor], None] | None = None,
+    exact_wide: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-branch Gemma RMSNorm followed by the gated low-rank mix.
 
@@ -719,6 +762,7 @@ def hc_norm_mix2(
         t_raw,
         s_down,
         rows,
+        0,
         k,
         hs,
         lowrank,
@@ -747,6 +791,7 @@ def hc_norm_mix2(
         mixed,
         s_up,
         rows,
+        0,
         k,
         hs,
         lowrank,
