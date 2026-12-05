@@ -264,6 +264,20 @@ class GateGemvMode(IntEnum):
     FUSED = 2
 
 
+class HCGateEarly(IntEnum):
+    """Where the HyperConnection combine gate is computed.
+
+    OFF:    after the block, as the first half of the split combine (today)
+    FUSED:  in the HC mix K0 branch CTAs, which already hold the normed row,
+            so no gate kernel is launched at all
+    MOVED:  the same split gate kernel, launched right after the mix
+    """
+
+    OFF = 0
+    FUSED = 1
+    MOVED = 2
+
+
 class ToolStrictLevel(IntEnum):
     """
     Defines the strictness levels for tool call parsing and validation.
@@ -1718,6 +1732,29 @@ class Envs:
     # Let the channel-wise masked DeepGEMM path use the JIT kernel that fuses
     # SiLU+Mul with per-token fp8 quantization; set to 0 to fall back to Triton.
     SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA = EnvBool(True)
+    # Route decode-size HC mix through the fused CuTe split-K GEMM pair
+    # instead of the persistent Triton mix.
+    SGLANG_HC_MIX_CUDA = EnvBool(True)
+    # Split the HC combine gate dot across CTAs instead of one CTA per row.
+    SGLANG_HC_COMBINE_SPLIT = EnvBool(True)
+    # Compute the HC combine gate at mix time instead of after the block, so
+    # only the apply stage is left on the boundary's post-block critical path.
+    # MOVED is worth -12..-20 us/step at W4 on its own (the gate's own median
+    # drops 2.0 -> 1.5 us next to the mix) and is what SGLANG_SHARED_GATE_EARLY
+    # and SGLANG_HC_APPLY_MIX_FUSED need. FUSED measured +114 us/step: K0 has
+    # only M*hc CTAs, so four more dependent row loads and block reductions
+    # cost it 1.5 -> 4.3 us, far more than the 2 us gate launch it removes.
+    SGLANG_HC_GATE_EARLY = EnvInt(HCGateEarly.OFF)
+    # Compute the shared-expert gate before the routed experts and fold the
+    # `routed + gate * shared` join into the HC combine's apply stage.
+    SGLANG_SHARED_GATE_EARLY = EnvBool(False)
+    # Fold the HC combine's apply stage into the next boundary's HC mix K0,
+    # whose branch CTAs already own exactly the row slice the apply writes.
+    SGLANG_HC_APPLY_MIX_FUSED = EnvBool(False)
+    # H2: the same fold at the layer->layer boundary -- layer L's MoE combine
+    # becomes the prologue of layer L+1's attention HC mix K0. Needs the
+    # combine deferred across the model loop, so it is a separate flag.
+    SGLANG_HC_LAYER_APPLY_FUSED = EnvBool(False)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
