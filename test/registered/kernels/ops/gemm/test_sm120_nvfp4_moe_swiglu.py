@@ -192,7 +192,13 @@ class TestSm120Nvfp4MoeSwiglu(CustomTestCase):
             SWIGLU_MAX_TOKENS + 1, num_experts, top_k, hidden, gen
         )
         args = (w["w13"], w["w2"], scales, ids, weights)
-        self.assertIsNone(try_nvfp4_moe_swiglu(x, *args, output_dtype=torch.bfloat16))
+        out = torch.empty_like(x)
+        self.assertIs(
+            try_nvfp4_moe_swiglu(
+                x, *args, output_dtype=torch.bfloat16, out=out
+            ),
+            out,
+        )
         self.assertIsNone(
             try_nvfp4_moe_swiglu(x[:4].half(), *args, output_dtype=torch.float16)
         )
