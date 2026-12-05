@@ -3,7 +3,7 @@
 import unittest
 from types import SimpleNamespace
 
-from sglang.test.ci.ci_register import register_cpu_ci  # noqa: F401  (re-arm below)
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
@@ -14,12 +14,7 @@ from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (  # noqa:
 )
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 
-# register_cpu_ci(est_time=5, suite="base-a-test-cpu")  # DEFERRED (A04-style):
-# TestValidateGdnMtpCacheMode is red until ServerArgs carries the
-# gdn_mtp_cache_mode field + _validate_gdn_mtp_cache_mode validator (missing in
-# REF 0bacb363cf5 itself; A06 RUNTIME rows arg_groups/fields/exec_.py and
-# server_args.py). Re-arm this registration when A06 lands the validator. The
-# two gdn_flashinfer classes below are green on CPU today.
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def make_server_args(
