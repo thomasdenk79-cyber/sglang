@@ -366,6 +366,7 @@ class ServerArgs:
         "KimiK31ForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
         "Step5ForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
     )
 
     # The attention-backend allow-list is enforced via

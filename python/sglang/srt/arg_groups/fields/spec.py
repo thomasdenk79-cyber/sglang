@@ -49,6 +49,12 @@ class Spec(msgspec.Struct):
         Optional[str],
         "The specific draft model version to use. It can be a branch name, a tag name, or a commit id. If unspecified, will use the default version.",
     ] = None
+    speculative_draft_model_override_args: A[
+        Optional[str],
+        "A dictionary in JSON string format used to override the speculative "
+        "draft model configuration. When unset, the draft inherits "
+        "--json-model-override-args for backward compatibility.",
+    ] = None
     speculative_draft_load_format: A[
         Optional[str],
         Arg(
@@ -277,6 +283,9 @@ class Spec(msgspec.Struct):
         Optional[str],
         "Path to a JSON config file for adaptive speculative decoding tuning knobs.",
     ] = None
+    _speculative_adaptive_initial_steps: A[
+        Optional[int], Arg(no_cli=True, resolvable=True)
+    ] = None
     spec_trace_dir: A[
         Optional[str], "Directory to write decoupled speculative decoding trace files."
     ] = None
@@ -300,6 +309,15 @@ class Spec(msgspec.Struct):
         int,
         "The max trie depth for ngram speculative decoding.",
     ] = 18
+    speculative_ngram_chain_min_size: A[
+        int, "Minimum suffix n-gram size for NGRAM_CHAIN."
+    ] = 4
+    speculative_ngram_chain_max_size: A[
+        int, "Maximum suffix n-gram size for NGRAM_CHAIN."
+    ] = 12
+    speculative_ngram_chain_window_size: A[
+        int, "Maximum request-local history tokens retained by NGRAM_CHAIN."
+    ] = 32768
     speculative_ngram_capacity: A[
         int,
         "The cache capacity for ngram speculative decoding.",
