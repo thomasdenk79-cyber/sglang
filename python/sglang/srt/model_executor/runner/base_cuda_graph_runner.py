@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2026 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -20,10 +22,14 @@ import gc
 import logging
 from abc import abstractmethod
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
+
+import torch
 
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.cp_decode_attn_tp import can_defer_cp_decode_attn_tp
 from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
@@ -43,6 +49,32 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_startup_gc_started: ContextVar[bool | None] = ContextVar(
+    "_startup_gc_started", default=None
+)
+
+
+@contextmanager
+def graph_capture_gc_phase():
+    """Coalesce explicit collections across startup captures on this thread."""
+    if (
+        envs.SGLANG_GRAPH_GC_COLLECT.get() != "once"
+        or _startup_gc_started.get() is not None
+    ):
+        yield
+        return
+
+    token = _startup_gc_started.set(False)
+    try:
+        yield
+    finally:
+        started = _startup_gc_started.get()
+        _startup_gc_started.reset(token)
+        if started:
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
 
 @contextmanager
 def freeze_gc(enable_cudagraph_gc: bool):
@@ -52,7 +84,11 @@ def freeze_gc(enable_cudagraph_gc: bool):
     objects and pause automatic collection until capture ends. A heap frozen
     before the capture, as after warmup, is frozen again after it.
     """
-    gc.collect()
+    started = _startup_gc_started.get()
+    if not started:
+        gc.collect()
+        if started is not None:
+            _startup_gc_started.set(True)
     should_freeze = not enable_cudagraph_gc
     gc_was_enabled = gc.isenabled()
     heap_was_frozen = gc.get_freeze_count() > 0
@@ -68,7 +104,8 @@ def freeze_gc(enable_cudagraph_gc: bool):
             if gc_was_enabled:
                 gc.enable()
             gc.unfreeze()
-            gc.collect()
+            if started is None:
+                gc.collect()
             if heap_was_frozen:
                 gc.freeze()
 
