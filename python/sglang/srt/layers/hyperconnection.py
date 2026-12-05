@@ -447,11 +447,16 @@ class GatedResidual(HyperConnectionBase):
             and self.config.hc_per_branch_norm
             and not self._quantized_mix
             and hyper_input.dim() == 2
-            and 1 <= hyper_input.shape[0] <= 16
             and hyper_input.shape[-1] == self.hc_count * self.hidden_size
         ):
             return False
-        from sglang.srt.layers.hc_mix2_triton import hc_norm_mix2_supported
+        from sglang.srt.layers.hc_mix2_triton import (
+            hc_mix2_max_rows,
+            hc_norm_mix2_supported,
+        )
+
+        if not 1 <= hyper_input.shape[0] <= hc_mix2_max_rows():
+            return False
 
         w_down, w_up, _, _ = self._mix2_weights()
         return hc_norm_mix2_supported(
