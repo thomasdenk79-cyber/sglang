@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -150,12 +152,29 @@ def _compile_unless_batch_invariant(**compile_kwargs):
 # computes the whole gate in fp32); the epsilon underflows to zero in float16.
 _RENORMALIZE_SUM_EPSILON = 1e-20
 
+# The softmax router treats this as a read-only correction bias. Reuse one
+# device allocation instead of launching torch.zeros for every MoE layer.
+_ZERO_BIAS_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
+
+
+def _get_zero_bias(num_experts: int, device: torch.device) -> torch.Tensor:
+    key = (num_experts, device)
+    zero_bias = _ZERO_BIAS_CACHE.get(key)
+    if zero_bias is None:
+        zero_bias = torch.zeros(num_experts, dtype=torch.float32, device=device)
+        _ZERO_BIAS_CACHE[key] = zero_bias
+    return zero_bias
+
 # Experimental: skip the HIP padded-token routing-weight masking entirely.
 # Padded (CUDA-graph) rows are discarded downstream and the MoE combine is
 # per-token, so zeroing their weights is in principle unnecessary. Gated off by
 # default because it is a numerics-affecting change that must be validated with
 # an accuracy run before becoming the default.
 _skip_hip_pad_mask = get_bool_env_var("SGLANG_MORI_NO_PAD_MASK", "False")
+
+# Packed-key softmax router for bf16 logits (moe_router_softmax_fast.py): the Triton
+# router's weights and ids bit for bit, one warp reduction per pick. Default off.
+_router_fast_topk = get_bool_env_var("SGLANG_ROUTER_FAST_TOPK", "False")
 
 
 def _use_rocm_triton_softmax_topk(
@@ -1318,17 +1337,26 @@ def fused_topk(
         # ===== END TO BE REFACTORED ====
         elif _is_cuda or use_rocm_triton:
             # Unified Triton router (subsumes the AOT topk_softmax CUDA kernel).
+            from sglang.kernels.ops.moe import moe_router_softmax_fast as _rfast
             from sglang.kernels.ops.moe.moe_fused_gate import (
                 moe_fused_gate as _jit_moe_fused_gate,
             )
 
-            topk_weights, topk_ids = _jit_moe_fused_gate(
-                gating_output,
-                None,
-                topk,
-                scoring_func="softmax",
-                renormalize=renormalize,
+            zero_bias = _get_zero_bias(
+                gating_output.shape[1], gating_output.device
             )
+            if _router_fast_topk and _rfast.covered(gating_output, zero_bias, topk):
+                topk_weights, topk_ids = _rfast.route_softmax_fast(
+                    gating_output, zero_bias, topk, renormalize=renormalize
+                )
+            else:
+                topk_weights, topk_ids = _jit_moe_fused_gate(
+                    gating_output,
+                    None,
+                    topk,
+                    scoring_func="softmax",
+                    renormalize=renormalize,
+                )
         else:
             topk_softmax(
                 topk_weights,
