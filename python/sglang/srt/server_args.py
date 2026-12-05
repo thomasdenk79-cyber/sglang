@@ -520,10 +520,11 @@ class ServerArgs:
         No-op unless the mode is ``"none"``: the default ``"full"`` boots
         unchanged. The ReplaySSM guard runs before the draft-chain guard so a
         ReplaySSM + wide-topk configuration reports the mutual exclusion, not
-        the chain error. ``_validate_gdn_mtp_cache_mode`` is deliberately not
-        re-checking ``choices``: argparse owns that surface.
+        the chain error. The chain guard accepts only an unset or ``1`` topk;
+        any other value (tree widths, ``0``, negatives) is a wide/invalid draft
+        chain. ``choices`` stays on the argparse surface.
         """
-        if getattr(self, "gdn_mtp_cache_mode", "full") != "none":
+        if self.gdn_mtp_cache_mode != "none":
             return
         if self.enable_linear_replayssm_spec or self.enable_linear_replayssm:
             raise ValueError(
@@ -531,7 +532,7 @@ class ServerArgs:
                 "(--enable-linear-replayssm / --enable-linear-replayssm-spec): "
                 "RecoverSSM and ReplaySSM both claim the verify-commit path."
             )
-        if (self.speculative_eagle_topk or 1) > 1:
+        if self.speculative_eagle_topk not in (None, 1):
             raise ValueError(
                 "--gdn-mtp-cache-mode=none requires a linear draft chain: "
                 f"--speculative-eagle-topk={self.speculative_eagle_topk} must be 1 "
