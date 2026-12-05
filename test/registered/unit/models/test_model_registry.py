@@ -49,8 +49,13 @@ class TestLazyDefaultModels(CustomTestCase):
         self.addCleanup(patcher.stop)
         patcher.start()
         # The state ``registry.py`` builds when SGLANG_EXTERNAL_MODEL_PACKAGE is set.
+        # U2 adaptation (REF defect repair): REF renamed the lazy-load flag
+        # ``_default_models_loaded`` to ``_builtin_pending`` but left this
+        # registered CPU test constructing the dataclass with the old kwarg;
+        # the lazy state is ``_builtin_pending=True``. Keep the suite green
+        # against the byte-exact REF registry.
         self.registry = _ModelRegistry(
-            models=dict(EXTERNAL_MODELS), _default_models_loaded=False
+            models=dict(EXTERNAL_MODELS), _builtin_pending=True
         )
 
     def _fake_import(self, package_name, strict=False):
