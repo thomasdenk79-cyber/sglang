@@ -516,9 +516,34 @@ class ServerArgs:
             (type(self), msgspec.structs.asdict(self), dict(self.__dict__)),
         )
 
+    def _validate_gdn_mtp_cache_mode(self) -> None:
+        """Validate the RecoverSSM contract of ``gdn_mtp_cache_mode=none``.
+
+        No-op unless the mode is ``"none"``: the default ``"full"`` boots
+        unchanged. The ReplaySSM guard runs before the draft-chain guard so a
+        ReplaySSM + wide-topk configuration reports the mutual exclusion, not
+        the chain error. ``_validate_gdn_mtp_cache_mode`` is deliberately not
+        re-checking ``choices``: argparse owns that surface.
+        """
+        if getattr(self, "gdn_mtp_cache_mode", "full") != "none":
+            return
+        if self.enable_linear_replayssm_spec or self.enable_linear_replayssm:
+            raise ValueError(
+                "--gdn-mtp-cache-mode=none is mutually exclusive with ReplaySSM "
+                "(--enable-linear-replayssm / --enable-linear-replayssm-spec): "
+                "RecoverSSM and ReplaySSM both claim the verify-commit path."
+            )
+        if (self.speculative_eagle_topk or 1) > 1:
+            raise ValueError(
+                "--gdn-mtp-cache-mode=none requires a linear draft chain: "
+                f"--speculative-eagle-topk={self.speculative_eagle_topk} must be 1 "
+                "(or unset)."
+            )
+
     def check_server_args(self):
         from sglang.srt.arg_groups.validation_hook import check_server_args
 
+        self._validate_gdn_mtp_cache_mode()
         check_server_args(self)
 
 
