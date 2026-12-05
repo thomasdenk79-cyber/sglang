@@ -100,6 +100,8 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.layers.quantization.nvfp4_csf import decode_csf_weight_scales
 from sglang.srt.layers.quantization.unquant import finalize_gfx115_weight_padding
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_loader.utils import (
@@ -133,6 +135,7 @@ from sglang.srt.model_loader.weight_utils import (
     multi_thread_pt_weights_iterator,
     np_cache_weights_iterator,
     pt_weights_iterator,
+    safetensors_files_in_index,
     safetensors_weights_iterator,
     set_runai_streamer_env,
 )
@@ -634,6 +637,12 @@ class DefaultModelLoader(BaseModelLoader):
         hf_weights_files: List[str] = []
         for pattern in allow_patterns:
             hf_weights_files += glob.glob(os.path.join(hf_folder, pattern))
+            if not hf_weights_files and pattern.endswith(".safetensors"):
+                # Some checkpoints (FP4-Local) keep their shards in a subfolder
+                # the index names.
+                hf_weights_files += safetensors_files_in_index(
+                    hf_folder, index_file or SAFE_WEIGHTS_INDEX_NAME, pattern
+                )
             if len(hf_weights_files) > 0:
                 if pattern.endswith(".safetensors"):
                     use_safetensors = True
@@ -1144,11 +1153,32 @@ class DefaultModelLoader(BaseModelLoader):
             and quant_config.get_name() == "modelopt_fp4"
             and not quant_config.is_checkpoint_nvfp4_serialized
         )
-        is_mxfp8 = quant_config is not None and quant_config.get_name() == "mxfp8"
-        if is_mxfp8:
+        # Decode CSF scales before any rename, so they arrive as plain `weight_scale`.
+        if (
+            isinstance(quant_config, ModelOptMixedPrecisionConfig)
+            and quant_config.has_csf_scales
+        ):
+            weights = decode_csf_weight_scales(
+                weights, scale_encoding_of=quant_config.scale_encoding_of
+            )
+        quant_name = quant_config.get_name() if quant_config is not None else None
+        if quant_name in ("mxfp8", "modelopt_mixed"):
+            # Only MXFP8 layers rename their ue8m0 block scale onto block-quant's
+            # `weight_scale_inv`; every other algo keeps `weight_scale` real.
             weights = (
                 (
-                    f"{name}_inv" if name.endswith(".weight_scale") else name,
+                    (
+                        name + "_inv"
+                        if name.endswith(".weight_scale")
+                        and (
+                            quant_name != "modelopt_mixed"
+                            or quant_config.resolve_quant_algo(
+                                name.removesuffix(".weight_scale")
+                            )
+                            == "MXFP8"
+                        )
+                        else name
+                    ),
                     loaded_weight,
                 )
                 for name, loaded_weight in weights
