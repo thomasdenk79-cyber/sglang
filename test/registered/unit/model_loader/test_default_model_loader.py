@@ -172,6 +172,36 @@ class TestDefaultCheckpointSelection(CustomTestCase):
 
 
 class TestDefaultModelLoader(CustomTestCase):
+    def test_weight_name_filter_shard_bridge(self):
+        with tempfile.TemporaryDirectory() as model_path:
+            index_name = "model.safetensors.index.json"
+            keep = os.path.join(model_path, "keep.safetensors")
+            drop = os.path.join(model_path, "drop.safetensors")
+            with open(os.path.join(model_path, index_name), "w") as f:
+                json.dump(
+                    {"weight_map": {"model.keep": "keep.safetensors", "model.drop": "drop.safetensors"}},
+                    f,
+                )
+            source = DefaultModelLoader.Source(
+                model_path,
+                None,
+                weight_name_filter=lambda name: name.endswith("keep"),
+            )
+            with loader_mod.envs.SGLANG_STARTUP_WEIGHT_SHARD_FILTER.override(True):
+                self.assertEqual(
+                    DefaultModelLoader._maybe_filter_shards_by_name(
+                        source, model_path, [keep, drop], True
+                    ),
+                    [keep],
+                )
+            with loader_mod.envs.SGLANG_STARTUP_WEIGHT_SHARD_FILTER.override(False):
+                self.assertEqual(
+                    DefaultModelLoader._maybe_filter_shards_by_name(
+                        source, model_path, [keep, drop], True
+                    ),
+                    [keep, drop],
+                )
+
     def test_mistral_honors_index_opt_out(self):
         """safetensors_index_file=None must skip the consolidated index too."""
         with tempfile.TemporaryDirectory() as model_path:
