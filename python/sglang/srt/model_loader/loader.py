@@ -46,6 +46,7 @@ from sglang.srt.constants import GIB_BYTES
 from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
+from sglang.srt.model_loader.h2d_stager import staged_h2d
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -143,6 +144,7 @@ from sglang.srt.model_loader.weight_utils import (
     set_runai_streamer_env,
 )
 from sglang.srt.platforms import current_platform
+from sglang.srt.utils.common import temp_set_env
 from sglang.srt.utils import (
     get_bool_env_var,
     get_device_capability,
@@ -1271,10 +1273,22 @@ class DefaultModelLoader(BaseModelLoader):
             )
 
         weights = monokernel_weights_iterator(model=model, weights=weights)
-        model.load_weights(weights)
-        if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
-            torch.cuda.synchronize()
-            torch.cuda.empty_cache()
+        if is_nvfp4_online or is_modelopt_fp4_online:
+            with temp_set_env(
+                FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH="1",
+                FLASHINFER_NVFP4_4OVER6="1",
+                FLASHINFER_NVFP4_4OVER6_E4M3_USE_256="0",
+                FLASHINFER_NVFP4_4OVER6_ERR_MODE="MSE",
+                FLASHINFER_NVFP4_4OVER6_ERR_USE_FAST_MATH="1",
+            ):
+                with staged_h2d(envs.SGLANG_MOE_STAGED_H2D.get()):
+                    model.load_weights(weights)
+            if target_device.type == "cuda":
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+        else:
+            with staged_h2d(envs.SGLANG_MOE_STAGED_H2D.get()):
+                model.load_weights(weights)
 
         # Used in tests to verify memory savings when using online quantization.
         if is_cuda_alike():
