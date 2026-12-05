@@ -545,6 +545,27 @@ if is_blackwell_supported() and is_flashinfer_available():
         )
 
 
+@register_custom_op(
+    op_name="sm120_mxfp8_smallm_linear",
+    mutates_args=[],
+    fake_impl=lambda q_input, x_scale, weight, weight_scale, allow_splitk: (
+        q_input.new_empty((q_input.shape[0], weight.shape[0]), dtype=torch.bfloat16)
+    ),
+)
+def sm120_mxfp8_smallm_linear(
+    q_input: torch.Tensor,
+    x_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    allow_splitk: bool,
+) -> torch.Tensor:
+    from sglang.kernels.ops.gemm.sm120_mxfp8_smallm import sm120_mxfp8_smallm_gemm
+
+    return sm120_mxfp8_smallm_gemm(
+        q_input, x_scale, weight, weight_scale, allow_splitk=allow_splitk
+    )
+
+
 if is_sm90_supported() and is_flashinfer_available():
     # FlashInfer SM90 DeepGEMM with automatic swapAB optimization for small M
     from flashinfer.gemm import fp8_blockscale_gemm_sm90
@@ -1293,9 +1314,11 @@ def flashinfer_mxfp8_blockscaled_linear(
     bias: Optional[torch.Tensor] = None,
     output_dtype: Optional[torch.dtype] = None,
     backend: str = "cutlass",
+    weight_scale_linear: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """MXFP8 dense linear via FlashInfer mm_mxfp8. `weight_scale` must be the layout
-    the backend expects, prepared at load time."""
+    the backend expects, prepared at load time. `weight_scale_linear` (row-major
+    [N, K/32] UE8M0) enables the SM120 small-M kernel (SGLANG_MXFP8_SMALLM)."""
     input_2d = input.view(-1, input.shape[-1])
     output_shape = [*input.shape[:-1], weight.shape[0]]
 
@@ -1307,6 +1330,38 @@ def flashinfer_mxfp8_blockscaled_linear(
         raise ValueError(f"K={k} must be divisible by 32 for MXFP8.")
     if weight.dtype != torch.float8_e4m3fn:
         raise TypeError("MXFP8 weight must be FP8 E4M3.")
+
+    if (
+        weight_scale_linear is not None
+        and input_scale is None
+        and backend == "cutlass"
+        and bias is None
+        and input_2d.dtype == torch.bfloat16
+        and output_dtype in (None, torch.bfloat16)
+    ):
+        from sglang.kernels.ops.gemm.sm120_mxfp8_smallm import (
+            smallm_mode,
+            use_mxfp8_smallm,
+        )
+
+        mode = smallm_mode()
+        m, n = input_2d.shape[0], weight.shape[0]
+        if (
+            mode
+            and weight.is_contiguous()
+            and use_mxfp8_smallm(m, n, k, mode)
+        ):
+            q_input, x_scale_u8 = flashinfer_mxfp8_quantize(
+                input_2d, is_sf_swizzled_layout=False, alignment=32
+            )
+            output = sm120_mxfp8_smallm_linear(
+                q_input,
+                x_scale_u8.view(m, k // 32),
+                weight,
+                weight_scale_linear.view(torch.uint8).view(n, k // 32),
+                mode == 2,
+            )
+            return output.view(*output_shape)
 
     if input_scale is None:
         q_input, x_scale_u8 = flashinfer_mxfp8_quantize(

@@ -1191,6 +1191,8 @@ class Fp8LinearMethod(LinearMethodBase):
             extra_kwargs = {}
             if backend.is_flashinfer_cutlass() or backend.is_flashinfer_cutedsl():
                 weight_scale = layer.weight_scale_inv_swizzled
+                if backend.is_flashinfer_cutlass() and not isinstance(x, tuple):
+                    extra_kwargs["weight_scale_linear"] = layer.weight_scale_inv
             elif backend.is_flashinfer_trtllm():
                 weight_scale = layer.weight_scale_inv_shuffled
             elif backend.is_deep_gemm():
