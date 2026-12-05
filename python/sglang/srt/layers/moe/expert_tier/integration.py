@@ -123,7 +123,12 @@ def validate_layer(layer, *, backend=None, method_type=None, in_prologue=None, a
         from sglang.srt.layers.moe.prune_singleton import IN_PROLOGUE
         in_prologue = IN_PROLOGUE
     if armed is None:
-        from sglang.srt.layers.moe.oea_prologue import ARMED
+        try:
+            from sglang.srt.layers.moe.oea_prologue import ARMED
+        except ModuleNotFoundError as exc:
+            if exc.name != "sglang.srt.layers.moe.oea_prologue":
+                raise
+            ARMED = False
         armed = ARMED
     checks = (
         (backend.is_flashinfer_cutlass(), 'backend must be flashinfer_cutlass'),

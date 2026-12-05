@@ -29,7 +29,6 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
     register_fused_func,
 )
-from sglang.srt.layers.moe.prune_singleton import maybe_prune_singleton_routes
 from sglang.srt.runtime_context import (
     get_disagg,
     get_parallel,
@@ -340,7 +339,10 @@ def _run_flashinfer_cutlass(
     topk_output = dispatch_output.topk_output
     topk_weights = topk_output.topk_weights.to(torch.float32)
     topk_ids = topk_output.topk_ids
-    maybe_prune_singleton_routes(topk_ids, topk_weights)
+    if float(os.environ.get("SGLANG_MOE_PRUNE_SINGLETON_TAU", "0") or "0") > 0.0:
+        from sglang.srt.layers.moe.prune_singleton import maybe_prune_singleton_routes
+
+        maybe_prune_singleton_routes(topk_ids, topk_weights)
     x, x_sf, output_dtype, output_col = _prepare_input(
         dispatch_output, quant_info, runner_config
     )
