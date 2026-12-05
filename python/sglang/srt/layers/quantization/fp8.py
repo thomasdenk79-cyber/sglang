@@ -158,6 +158,18 @@ _W8A16_GEMV_ENABLED = _os.environ.get("SGLANG_FP8_W8A16_GEMV", "0") == "1"
 _W8A16_GEMV_MAX_M = int(_os.environ.get("SGLANG_FP8_W8A16_GEMV_MAX_M", "16"))
 if _W8A16_GEMV_MAX_M > 32:
     raise ValueError("SGLANG_FP8_W8A16_GEMV_MAX_M must be <= 32")
+_W8A16_WIDE_ENABLED = any(
+    _os.environ.get(name, "0").lower() in ("1", "true", "yes", "on")
+    for name in ("QWEN_J_WIDE_FP8LIN", "QWEN_I_WIDE_LMHEAD")
+)
+
+
+def _is_lm_head(layer) -> bool:
+    from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+
+    return isinstance(layer, ParallelLMHead)
+
+
 _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_npu = is_npu()
@@ -1556,6 +1568,10 @@ class Fp8LinearMethod(LinearMethodBase):
             from sglang.srt.layers.quantization.w8a16_gemv import prealloc
 
             prealloc(layer.weight.device)
+        if _W8A16_WIDE_ENABLED and layer.weight.dtype == torch.float8_e4m3fn:
+            from sglang.kernels.ops.gemm import hillclimb_wide_gemm
+
+            hillclimb_wide_gemm.prealloc(layer.weight.device)
 
     def _w8a16_gemv_ok(self, layer: torch.nn.Module, x: torch.Tensor) -> bool:
         """Whether `apply` would route this call through the W8A16 Triton GEMV."""
@@ -1573,6 +1589,29 @@ class Fp8LinearMethod(LinearMethodBase):
             and layer.weight.dtype == torch.float8_e4m3fn
             and layer.weight_scale.numel() == layer.weight.shape[1]
         )
+
+    def _w8a16_wide_tag(
+        self, layer: torch.nn.Module, x: torch.Tensor
+    ) -> Optional[str]:
+        """Wide-verify rows (17..128) the GEMV does not take (ported from Pennyroyal
+        226930aa9de, Lesilva `optional-wide-verify`): opt-in per layer kind."""
+        if not (
+            _W8A16_WIDE_ENABLED
+            and not self.use_marlin
+            and not self.block_quant
+            and not self.use_mxfp8
+            and isinstance(x, torch.Tensor)
+            and layer.weight.dtype == torch.float8_e4m3fn
+        ):
+            return None
+        from sglang.kernels.ops.gemm import hillclimb_wide_gemm as hw
+
+        tag = "I" if _is_lm_head(layer) else "J"
+        if not (hw.i_enabled() if tag == "I" else hw.j_enabled()):
+            return None
+        if not hw.supported(x, layer.weight.t(), layer.weight_scale):
+            return None
+        return tag
 
     def apply_into(
         self,
@@ -1630,6 +1669,14 @@ class Fp8LinearMethod(LinearMethodBase):
             from sglang.srt.layers.quantization.w8a16_gemv import w8a16_gemv
 
             y = w8a16_gemv(x, layer.weight.t(), layer.weight_scale)
+            if bias is not None:
+                y = y + bias
+            return y
+        wide_tag = self._w8a16_wide_tag(layer, x)
+        if wide_tag is not None:
+            from sglang.kernels.ops.gemm.hillclimb_wide_gemm import w8a16_gemv_wide
+
+            y = w8a16_gemv_wide(x, layer.weight.t(), layer.weight_scale, tag=wide_tag)
             if bias is not None:
                 y = y + bias
             return y
