@@ -55,6 +55,16 @@ import triton.language as tl
 from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
 
 _HC_MIX2_MAX_ROWS = 16
+# QWEN_EP_HC_WIDE=1 (Lesilva lever E', via Pennyroyal 226930aa9de): serve
+# 17..128 rows (NEXTN verify of up to 8 requests x 16 draft tokens) with the
+# same three kernels, ROWS padded to a 32/64/128 bucket. Rows <= 16 untouched.
+_HC_MIX2_WIDE = os.environ.get("QWEN_EP_HC_WIDE", "0").lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+_HC_MIX2_WIDE_MAX_ROWS = 128
 
 
 class HCMix2Config(msgspec.Struct, frozen=True):
@@ -134,6 +144,34 @@ _DEFAULT_CONFIG = _env_config()
 # `SGLANG_HC_MIX2_FP8_BLOCK_N` etc. override the fp8 geometry only; the bare
 # `SGLANG_HC_MIX2_FP8` flag (read in hyperconnection.py) turns the path on.
 _DEFAULT_CONFIG_FP8 = _env_config(_FP8_BASE, "SGLANG_HC_MIX2_FP8_")
+
+# Wide-row K1/K2 geometry for the default fp8 config, from the donor's sweep
+# (64 distinct FP8 weight copies, CUDA-graph replay); 128 reuses the 64 tile.
+_FP8_WIDE_GEOM = {
+    32: dict(block_n=64, block_k=128, block_g=4, down_warps=4, down_stages=4,
+             block_j=16, block_r=64, up_warps=4, up_stages=4),
+    64: dict(block_n=32, block_k=128, block_g=2, down_warps=8, down_stages=2,
+             block_j=16, block_r=32, up_warps=8, up_stages=4),
+    128: dict(block_n=32, block_k=128, block_g=2, down_warps=8, down_stages=2,
+              block_j=16, block_r=32, up_warps=8, up_stages=4),
+}
+
+
+def hc_mix2_max_rows() -> int:
+    return _HC_MIX2_WIDE_MAX_ROWS if _HC_MIX2_WIDE else _HC_MIX2_MAX_ROWS
+
+
+def _rows_bucket(rows: int) -> int:
+    if rows <= _HC_MIX2_MAX_ROWS:
+        return _HC_MIX2_MAX_ROWS
+    return 32 if rows <= 32 else (64 if rows <= 64 else 128)
+
+
+def _wide_config(config: HCMix2Config, bucket: int) -> HCMix2Config:
+    if bucket <= _HC_MIX2_MAX_ROWS or config is not _DEFAULT_CONFIG_FP8:
+        return config
+    return msgspec.structs.replace(config, **_FP8_WIDE_GEOM[bucket])
+
 
 @triton.jit
 def _hc_branch_stats_kernel(
@@ -514,11 +552,13 @@ def hc_norm_mix2_supported(
             if w_down.dtype == torch.float8_e4m3fn
             else _DEFAULT_CONFIG
         )
+    if hyper_input.dim() == 2:
+        config = _wide_config(config, _rows_bucket(hyper_input.shape[0]))
     if not (
         hyper_input.is_cuda
         and hyper_input.dim() == 2
         and hyper_input.dtype == torch.bfloat16
-        and 1 <= hyper_input.shape[0] <= _HC_MIX2_MAX_ROWS
+        and 1 <= hyper_input.shape[0] <= hc_mix2_max_rows()
         and hyper_input.shape[1] == hc * hs
         and hyper_input.is_contiguous()
         and hs % (config.block_k * config.block_g) == 0
@@ -619,7 +659,9 @@ def hc_norm_mix2(
     rows, k = hyper_input.shape
     lowrank = w_down.shape[0]
     device = hyper_input.device
-    rows_pad = _HC_MIX2_MAX_ROWS
+    assert rows <= hc_mix2_max_rows()
+    rows_pad = _rows_bucket(rows)
+    config = _wide_config(config, rows_pad)
 
     mixed = torch.empty((rows, hs), dtype=hyper_input.dtype, device=device)
     redundant_stats = config.stats_mode == "redundant"
