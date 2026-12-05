@@ -173,6 +173,37 @@ class TestQSANVFP4HostPools(CustomTestCase):
                     HybridCacheController.attach_storage_backend(fake, backend)
 
 
+class TestQSANVFP4HiCacheDraftPlan(CustomTestCase):
+    """Packed MTP needs NVFP4 drafts; other drafts get an exact sidecar or fail."""
+
+    def _decide(self, target, drafts):
+        from sglang.srt.speculative.base_spec_worker import (
+            _needs_hicache_draft_sidecar,
+        )
+
+        return _needs_hicache_draft_sidecar(target, tuple(drafts))
+
+    def _nvfp4(self):
+        return SimpleNamespace(full_kv_pool=_nvfp4_device_pool(layer_num=1))
+
+    def test_nvfp4_drafts_stay_packed(self):
+        self.assertFalse(self._decide(self._nvfp4(), [self._nvfp4()]))
+        plain = SimpleNamespace(quant_method=None)
+        self.assertFalse(self._decide(plain, [plain]))
+
+    def test_plain_draft_of_nvfp4_target_uses_sidecar(self):
+        draft = SimpleNamespace(quant_method=None)
+        self.assertTrue(self._decide(self._nvfp4(), [draft]))
+
+    def test_inexact_draft_layouts_fail_closed(self):
+        plain = SimpleNamespace(quant_method=None)
+        with self.assertRaisesRegex(NotImplementedError, "mixed pools"):
+            self._decide(self._nvfp4(), [plain, self._nvfp4()])
+        qsa_draft = SimpleNamespace(quant_method=None, qsa_compressed_k_buffer_pool=[])
+        with self.assertRaisesRegex(NotImplementedError, "compressed index keys"):
+            self._decide(self._nvfp4(), [qsa_draft])
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA HiCache kernels")
 class TestQSANVFP4HiCacheRoundtripGPU(CustomTestCase):
     """Device -> host -> device restores packed rows and scales byte-exactly."""

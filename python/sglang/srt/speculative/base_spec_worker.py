@@ -59,6 +59,33 @@ def _can_pack_hicache_mtp(
     return is_nextn_mtp or is_dspark_dsv4
 
 
+def _needs_hicache_draft_sidecar(target_pool, draft_pools: tuple) -> bool:
+    """Whether an NVFP4 QSA target needs its MTP draft in a sidecar host pool.
+
+    Packed MTP shares the target's host rows and scale sidecar, so it needs
+    NVFP4 drafts of the same geometry (checked by the host pool). A draft with
+    another KV format gets its own host pool, which mirrors only the draft's
+    full-attention KV: anything else must fail closed.
+    """
+    from sglang.srt.mem_cache.pool_host.mha import is_qsa_nvfp4_kv_pool
+
+    if not is_qsa_nvfp4_kv_pool(target_pool) or all(
+        is_qsa_nvfp4_kv_pool(pool) for pool in draft_pools
+    ):
+        return False
+    if len(draft_pools) != 1 or is_qsa_nvfp4_kv_pool(draft_pools[0]):
+        raise NotImplementedError(
+            "HiCache with NVFP4 target KV needs all MTP drafts in NVFP4 or one "
+            f"non-NVFP4 draft KV pool, got {len(draft_pools)} mixed pools."
+        )
+    if hasattr(draft_pools[0], "qsa_compressed_k_buffer_pool"):
+        raise NotImplementedError(
+            "HiCache draft sidecars do not mirror QSA compressed index keys; "
+            "use the target --kv-cache-dtype for the MTP draft."
+        )
+    return True
+
+
 class EagleDraftWorkerBase(ABC):
     # topk=1 chain constants for draft_forward's fast path; None when topk > 1.
     _topk1_parents_prealloc: Optional[torch.Tensor] = None
@@ -312,6 +339,12 @@ class BaseSpecWorker(ABC):
                 "HiCache does not support Inkling MTP draft state yet."
             )
 
+        if _needs_hicache_draft_sidecar(
+            target_model_runner.token_to_kv_pool, draft_pools
+        ):
+            return HiCacheDraftPlan(
+                mode=HiCacheDraftMode.SIDECAR, device_pools=draft_pools
+            )
         if _can_pack_hicache_mtp(spec_algorithm, draft_runners):
             target_model_runner.mtp_draft_device_pools = draft_pools
             return HiCacheDraftPlan(
