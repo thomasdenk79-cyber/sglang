@@ -28,6 +28,7 @@ from typing import Any, NoReturn
 
 import msgspec
 
+from sglang._front_timing import front_phase
 from sglang.srt.arg_groups.arg_utils import (
     add_cli_args_from_dataclass,
     is_record,
@@ -796,6 +797,7 @@ def prepare_server_args(argv: list[str]) -> ServerArgs:
     Returns:
         The server arguments.
     """
+    front_phase("launcher_imports_done")
     parser = argparse.ArgumentParser(prog="sglang serve")
     ServerArgs.add_cli_args(parser)
 
