@@ -58,9 +58,24 @@ case "$FLASH_NEXT_EDITION" in
   hyperpro) EDITION_OEA=1 ;;
   *) echo "[serve-fast] FLASH_NEXT_EDITION must be normal or hyperpro" >&2; exit 2 ;;
 esac
+# U2-A10 exact profile (canonical env, set explicitly as the launcher defaults; asserted by
+# test/registered/unit/misc/test_u2_a10_exact_profile.py): FLASH_NEXT_EDITION=normal, OEA=0
+# (=> SGLANG_OEA_K0=0), SGLANG_MOE_PRUNE_SINGLETON_TAU=0, SGLANG_MOE_PRUNE_IN_PROLOGUE=0,
+# SGLANG_GDN_QKVZ_NVFP4=0, SGLANG_HC_MIX2_FP8=0 with SGLANG_HC_MIX2=0 (the hc_mix2_triton
+# kernel row is DEFER and its imports are function-local inside hyperconnection.py, so the
+# fused mix has no fallback here), SGLANG_LMHEAD_NVFP4=0 (no target-head requant; the NVFP4
+# draft lm head and the token-map shortlist are draft-side only). No FR-Spec token map: the
+# only speculative-token-map is the reviewed tokenmaps/public_49152.pt. Flipping one of these
+# is a deliberate lossy opt-in by the later cards, never a default; an externally set value
+# still wins, which is how the frozen G2 control arm is pinned to the same canonical env.
 export CONC="${CONC:-4}"
-export DISPLAY_RESERVE_GB="${DISPLAY_RESERVE_GB:-7}" GPU_MEMORY_GB="${GPU_MEMORY_GB:-95.6}"
-export WA_MEM_FRACTION="${WA_MEM_FRACTION:-0.96}" FLASH_NEXT_HICACHE_GB="${FLASH_NEXT_HICACHE_GB:-32}"
+# U2-A10 exact-profile launch identity. The lab GPU is headless: 4.2 GiB is the measured
+# display/Vulkan reserve on the serving RTX PRO 6000 (95.6 GiB total, GPU_MEMORY_GB below),
+# and the Astra provisional test-release base is 0.85, so the wa effective fraction resolves
+# to 0.85 - 4.2/95.6 = 0.806066945607 with exactly one subtraction (reduced, fixed headroom
+# per plan.md until QFN-R01-MEMACCT; run-u2.sh passes the same values explicitly).
+export DISPLAY_RESERVE_GB="${DISPLAY_RESERVE_GB:-4.2}" GPU_MEMORY_GB="${GPU_MEMORY_GB:-95.6}"
+export WA_MEM_FRACTION="${WA_MEM_FRACTION:-0.85}" FLASH_NEXT_HICACHE_GB="${FLASH_NEXT_HICACHE_GB:-32}"
 export FLASH_NEXT_PD_INTERVAL="${FLASH_NEXT_PD_INTERVAL:-0}"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"
 export PYTHONNOUSERSITE=1
@@ -151,6 +166,7 @@ print(max(bs * (max(table[keys[max(0, bisect.bisect_right(keys, bs)-1)]]) + 1)
   export SGLANG_EXPERT_TIER_SKIP_EMPTY=0 SGLANG_RND_PLE_META=1
 fi
 OEA="${OEA:-$EDITION_OEA}"
+export OEA  # U2-A10: exported so the --print JSON can show the exact profile (normal ⇒ 0)
 EDITION_DL_TAU_BY_S='3:0.1,7:0.2,15:0.4,31:0.5'
 EDITION_DL_STEPUP=1
 EDITION_VT_TAU=''
@@ -178,12 +194,12 @@ if [ "$PROFILE" = wa ] && [ "$CONC" != 1 ]; then
   fi
   WA_GRAPH_BS=()
   for ((bs=1; bs<=CONC; bs++)); do WA_GRAPH_BS+=("$bs"); done
-  WA_MEM_FRACTION="${WA_MEM_FRACTION:-0.96}"
+  WA_MEM_FRACTION="${WA_MEM_FRACTION:-0.85}"
   export SGLANG_FP8_W8A16_GEMV_MAX_M="${SGLANG_FP8_W8A16_GEMV_MAX_M:-32}"
   export SGLANG_NVFP4_GEMV_MAX_M="${SGLANG_NVFP4_GEMV_MAX_M:-32}"
-  # OUTPUT-CHANGING: target GDN in_proj_qkvz through the NVFP4 GEMV for small decode batches (an FP8 copy stays for
-  # prefill). Costs about 0.55 GB of KV pool; falls back to FP8 by itself on a shape mismatch or OOM. Off: SGLANG_GDN_QKVZ_NVFP4=0
-  export SGLANG_GDN_QKVZ_NVFP4="${SGLANG_GDN_QKVZ_NVFP4:-1}"
+  # U2-A10: SGLANG_GDN_QKVZ_NVFP4 (OUTPUT-CHANGING target GDN in_proj_qkvz through the NVFP4
+  # GEMV, ~0.55 GB of KV pool, FP8 copy stays for prefill) is exact-off by default in the
+  # unconditional group below; set it to 1 to opt back in.
   export SGLANG_OPT_MAMBA_NONE_MODE_SIZING="${SGLANG_OPT_MAMBA_NONE_MODE_SIZING:-1}"
 fi
 if [ "$CONC" != 1 ]; then
@@ -246,11 +262,11 @@ fi
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF-expandable_segments:True}"
 export SGLANG_FP8_W8A16_GEMV=1 SGLANG_GDN_BA_TRITON_GEMV=1
 export SGLANG_KV_FP8_FUSED_STORE=${SGLANG_KV_FP8_FUSED_STORE:-1}
-export SGLANG_HC_MIX2=${SGLANG_HC_MIX2:-1}
+export SGLANG_HC_MIX2=${SGLANG_HC_MIX2:-0}  # U2-A10 exact: off while the hc_mix2_triton row is DEFER (no fallback there)
 export FLASHINFER_GDN_WY_STRIDED_QKV=${FLASHINFER_GDN_WY_STRIDED_QKV:-1}
 export SGLANG_DRAFT_LOGITS_OUT=${SGLANG_DRAFT_LOGITS_OUT:-1}
 export SGLANG_ROUTER_GEMV=${SGLANG_ROUTER_GEMV:-1}
-export SGLANG_HC_MIX2_FP8=${SGLANG_HC_MIX2_FP8:-1}
+export SGLANG_HC_MIX2_FP8=${SGLANG_HC_MIX2_FP8:-0}  # U2-A10 exact profile default
 export SGLANG_SHARED_GATEUP_FUSED=${SGLANG_SHARED_GATEUP_FUSED:-1}
 export SGLANG_DRAFT_SKIP_VOCAB_WEIGHTS=${SGLANG_DRAFT_SKIP_VOCAB_WEIGHTS:-1}
 export SGLANG_QSA_META_PAGE_PARALLEL=${SGLANG_QSA_META_PAGE_PARALLEL:-1}
@@ -270,8 +286,10 @@ if [ "${E_DRAFT:-1}" = 1 ] && [ "$PROFILE" != ngram ]; then
   export SGLANG_RND_DRAFT_CTX_TOPK=${SGLANG_RND_DRAFT_CTX_TOPK:-0}
 fi
 export SGLANG_MTP_LMHEAD_NVFP4=${SGLANG_MTP_LMHEAD_NVFP4:-0}
-export SGLANG_MOE_PRUNE_SINGLETON_TAU=${SGLANG_MOE_PRUNE_SINGLETON_TAU:-${PRUNE_TAU:-0.08}}
-export SGLANG_MOE_PRUNE_IN_PROLOGUE=${SGLANG_MOE_PRUNE_IN_PROLOGUE:-1}
+# U2-A10 exact profile: pruning is a lossy opt-in (prune_singleton stays inert at tau 0).
+export SGLANG_MOE_PRUNE_SINGLETON_TAU=${SGLANG_MOE_PRUNE_SINGLETON_TAU:-${PRUNE_TAU:-0}}
+export SGLANG_MOE_PRUNE_IN_PROLOGUE=${SGLANG_MOE_PRUNE_IN_PROLOGUE:-0}
+export SGLANG_GDN_QKVZ_NVFP4=${SGLANG_GDN_QKVZ_NVFP4:-0}  # OUTPUT-CHANGING opt-in: set 1 for the target GDN NVFP4 GEMV
 export SGLANG_LMHEAD_NVFP4=${SGLANG_LMHEAD_NVFP4:-0}
 export FLASHINFER_MOE_PACK_GROUPS=${FLASHINFER_MOE_PACK_GROUPS:-1}
 export SGLANG_TRITON_PDL=${SGLANG_TRITON_PDL:-1}
@@ -439,7 +457,10 @@ if [ "$PROFILE" = wa ]; then
   done
 fi
 
-[ "$PROFILE" = wa ] && [ "${CONTEXT_LENGTH:-0}" -gt 262144 ] && WA_MEM_FRACTION="${WA_LONG_MEM_FRACTION:-0.96}"
+# U2-A10 exact profile guard: the long-context branch must not silently re-base the fraction
+# to 0.96 (Astra review, conflict C5). WA_LONG_MEM_FRACTION is honoured only when the caller
+# sets it explicitly; the exact profile keeps the single 0.85 base, asserted CONTEXT_LENGTH<=262144.
+[ "$PROFILE" = wa ] && [ "${CONTEXT_LENGTH:-0}" -gt 262144 ] && WA_MEM_FRACTION="${WA_LONG_MEM_FRACTION:-$WA_MEM_FRACTION}"
 # Reserve is GiB; use the last effective fraction, just as the measured launcher did.
 # No hardware probing or ML imports are needed to resolve a launch.
 WA_EFFECTIVE_MEM_FRACTION="$("$PYTHON" -I -B -c '
