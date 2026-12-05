@@ -27,6 +27,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_exec, get_memory, get_schedule
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
 from sglang.srt.utils.common import rank0_log
+from sglang.srt.utils.custom_op import register_custom_op
 
 _is_hip = is_hip()
 
@@ -67,6 +68,32 @@ elif is_cpu():
 
 
 _GDN_AB_STASH_DIRECT = os.environ.get("SGLANG_GDN_AB_STASH_DIRECT", "0") == "1"
+
+
+def _gdn_causal_conv1d_update_decode(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    activation: Optional[str],
+    conv_state_indices: torch.Tensor,
+) -> torch.Tensor:
+    return causal_conv1d_update(
+        x,
+        conv_state,
+        weight,
+        bias,
+        activation,
+        conv_state_indices=conv_state_indices,
+    )
+
+
+_gdn_causal_conv1d_update_decode_op = register_custom_op(
+    _gdn_causal_conv1d_update_decode,
+    op_name="gdn_causal_conv1d_update_decode",
+    mutates_args=["conv_state"],
+    out_shape="x",
+)
 
 
 def use_track_state_snapshot(kernel) -> bool:
@@ -593,7 +620,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replayssm_g = layer_cache.replayssm_g
 
         assert isinstance(mixed_qkv, torch.Tensor)
-        mixed_qkv = causal_conv1d_update(
+        conv_update = (
+            _gdn_causal_conv1d_update_decode_op
+            if torch.compiler.is_compiling()
+            else causal_conv1d_update
+        )
+        mixed_qkv = conv_update(
             mixed_qkv,
             conv_states,
             layer.conv_weights,
