@@ -92,6 +92,7 @@ from sglang.srt.mem_cache.memory_pool import (
     PageMajorMHATokenToKVPool,
     ReqToTokenPool,
     UnlimitedOCRV2KVPool,
+    conv_window_dedup_enabled,
     get_minimax_sparse_index_dtype,
     spec_intermediate_bytes_per_req,
 )
@@ -494,6 +495,7 @@ class KVCacheConfigurator:
     kv_shard_size: int = field(init=False)
     kv_shard_spec: Optional[PageShardSpec] = field(init=False)
     kv_shard_group: Optional[GroupCoordinator] = field(init=False)
+    _none_mode_sizes: Optional[Any] = field(init=False, default=None)
     draft_owns_its_depth: bool = field(init=False)
     draft_swa_full_capacity: bool = field(init=False)
     modelslim_cache_layout: Optional[Any] = field(init=False, default=None)
@@ -2208,6 +2210,7 @@ class KVCacheConfigurator:
             elif self.mambaish_config:
                 token_to_kv_pool = self._build_hybrid_linear_kv_pool(
                     max_total_num_tokens=sizes.max_total_num_tokens,
+                    max_running_requests=sizes.max_running_requests,
                     req_to_token_pool=req_to_token_pool,
                     state_pool=None if state is None else state.pool,
                     mha_pool_class=mha_pool_class,
@@ -3128,6 +3131,7 @@ class KVCacheConfigurator:
         self,
         *,
         max_total_num_tokens: int,
+        max_running_requests: int,
         req_to_token_pool: ReqToTokenPool,
         state_pool,
         mha_pool_class: type,
@@ -3920,6 +3924,40 @@ class KVCacheConfigurator:
             )
         return config
 
+    def _none_mode_intermediate_sizes(self, num_layers: int) -> tuple[int, int] | None:
+        if not (
+            envs.SGLANG_OPT_MAMBA_NONE_MODE_SIZING.get()
+            and get_exec().mamba.gdn_mtp_cache_mode == "none"
+            and self.hybrid_gdn_config is not None
+        ):
+            return None
+        params = self.mambaish_config.mamba2_cache_params
+        num_draft_tokens = max_speculative_num_draft_tokens()
+        assert num_draft_tokens is not None
+        dedup = (
+            not params.shape.disable_conv_window_dedup
+            and conv_window_dedup_enabled(
+                is_npu=self.device == "npu",
+                is_cpu=self.device == "cpu",
+                speculative_eagle_topk=get_spec().speculative_eagle_topk,
+                is_kda=params.is_kda,
+            )
+        )
+        window_len = params.shape.conv_kernel - 1
+        conv_dims = sum(math.prod(shape) // window_len for shape in params.shape.conv)
+        conv_columns = (
+            num_draft_tokens + window_len - 1 if dedup else num_draft_tokens * window_len
+        )
+        conv_bytes = num_layers * conv_dims * conv_columns * params.dtype.conv.itemsize
+        # FlashInfer recovery keeps post-conv q/k/v and two per-value-head gates.
+        recovery_bytes = (
+            num_layers
+            * num_draft_tokens
+            * (conv_dims + 2 * params.shape.temporal[0])
+            * self.model_dtype.itemsize
+        )
+        return conv_bytes + recovery_bytes, conv_bytes
+
     def _linear_lossless_verify_enabled(self) -> bool:
         """Whether GDN target-verify keeps (u, k, g) tuples instead of snapshots.
 
@@ -3972,6 +4010,18 @@ class KVCacheConfigurator:
         difference as idle memory instead of KV cache, so ask memory_pool, which
         owns the allocation, for the real size.
         """
+        none_mode_sizes = getattr(self, "_none_mode_sizes", None)
+        if none_mode_sizes is not None:
+            # SGLANG_OPT_MAMBA_NONE_MODE_SIZING: gdn_mtp_cache_mode=none keeps
+            # only conv windows and recovery inputs per request (+ padding row).
+            per_req_bytes, padding_bytes = none_mode_sizes
+            new_bytes = per_req_bytes * (n_slots - 1) + padding_bytes
+            logger.info(
+                "Mamba none-mode intermediate reservation: old=%d bytes, new=%d bytes",
+                stage_per_req * n_slots * get_spec().speculative_num_draft_tokens,
+                new_bytes,
+            )
+            return new_bytes
         if not self._linear_lossless_verify_enabled():
             # Charge the same adaptive-aware maximum draft width the pool
             # builders use, so the budget stays exact when a published draft
@@ -4259,6 +4309,13 @@ class KVCacheConfigurator:
             assert get_spec().speculative_num_draft_tokens is not None
             assert get_schedule().max_running_requests is not None
 
+        none_mode_sizes = (
+            self._none_mode_intermediate_sizes(max_stage_mamba_layers)
+            if has_spec_dec and not replayssm_active
+            else None
+        )
+        self._none_mode_sizes = none_mode_sizes
+
         # A PD decode (or a role-switch launch that builds the decode pool shape)
         # sizes the mamba pools from the decode-side demand, not from K alone:
         # HybridMambaDecodeReqToTokenPool raises the main pool to
@@ -4347,41 +4404,52 @@ class KVCacheConfigurator:
                     1, get_schedule().max_running_requests // self.attn_dp_size
                 )
                 # Joint solve: main_state + intermediate = mamba_budget.
-                # When the pool guard above is on, price the pre-allocation
-                # scratch rows into the budget first (at the snapshot cost the
-                # freed block below gives back); it is zero whenever the pools
-                # do not allocate those rows, so the common PD decode solve
-                # is unchanged.
-                budget_for_solve = (
-                    mamba_budget_bytes - spec_pre_alloc_rows * per_req * D
-                )
-                max_mamba_cache_size = int(
-                    (budget_for_solve - per_req * (1 + D) - extra_per_slot)
-                    // (per_req * (1 + D / ratio) + extra_per_slot)
-                )
-                if self._linear_lossless_verify_enabled():
-                    # The solve prices each running request's verify scratch as
-                    # D full-state snapshots; the tuple verify needs far less.
-                    # Spend the difference on slots while they still cap the
-                    # running requests (ratio slots each, up to max_reqs) and
-                    # leave the rest to the KV cache, so neither shrinks.
-                    capped_reqs = min(max_reqs, max_mamba_cache_size // ratio)
-                    tuple_row = self._spec_intermediate_bytes(
-                        1, per_req, pp_layer_scale
+                if none_mode_sizes is not None:
+                    intermediate_per_req, padding_bytes = none_mode_sizes
+                    budget_for_solve = (
+                        mamba_budget_bytes
+                        - spec_pre_alloc_rows * intermediate_per_req
                     )
-                    # Only rows the solve priced above can free budget: the
-                    # guarded pre-allocation rows count here exactly when the
-                    # pools allocate (and the budget now carries) them.
-                    freed = (capped_reqs + spec_pre_alloc_rows + 1) * (
-                        per_req * D - tuple_row
+                    max_mamba_cache_size = int(
+                        (
+                            budget_for_solve
+                            - per_req
+                            - padding_bytes
+                            - extra_per_slot
+                        )
+                        // (per_req + extra_per_slot + intermediate_per_req / ratio)
                     )
-                    extra_reqs = min(
-                        max_reqs - capped_reqs,
-                        freed // (ratio * (per_req + extra_per_slot) + tuple_row),
+                else:
+                    # When the pool guard above is on, price the pre-allocation
+                    # scratch rows into the budget first (at the snapshot cost
+                    # the freed block below gives back); it is zero whenever the
+                    # pools do not allocate those rows.
+                    budget_for_solve = (
+                        mamba_budget_bytes - spec_pre_alloc_rows * per_req * D
                     )
-                    max_mamba_cache_size = max(
-                        max_mamba_cache_size, ratio * (capped_reqs + extra_reqs)
+                    max_mamba_cache_size = int(
+                        (budget_for_solve - per_req * (1 + D) - extra_per_slot)
+                        // (per_req * (1 + D / ratio) + extra_per_slot)
                     )
+                    if self._linear_lossless_verify_enabled():
+                        # The solve prices each running request's verify scratch as
+                        # D full-state snapshots; the tuple verify needs far less.
+                        # Spend the difference on slots while they still cap the
+                        # running requests (ratio slots each, up to max_reqs).
+                        capped_reqs = min(max_reqs, max_mamba_cache_size // ratio)
+                        tuple_row = self._spec_intermediate_bytes(
+                            1, per_req, pp_layer_scale
+                        )
+                        freed = (capped_reqs + spec_pre_alloc_rows + 1) * (
+                            per_req * D - tuple_row
+                        )
+                        extra_reqs = min(
+                            max_reqs - capped_reqs,
+                            freed // (ratio * (per_req + extra_per_slot) + tuple_row),
+                        )
+                        max_mamba_cache_size = max(
+                            max_mamba_cache_size, ratio * (capped_reqs + extra_reqs)
+                        )
                 get_context().override(
                     "mamba_pool.memory_budget_spec",
                     max_mamba_cache_size=max_mamba_cache_size,

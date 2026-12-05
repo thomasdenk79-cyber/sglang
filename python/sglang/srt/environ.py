@@ -2271,6 +2271,7 @@ class Envs:
     # still writes. Requires --enable-hierarchical-cache. Off keeps the
     # donated GPU slot and the previous ratio.
     SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT = EnvBool(False)
+    SGLANG_OPT_MAMBA_NONE_MODE_SIZING = EnvBool(False)
 
     # ===================================================================
     # CUDA graphs and execution buffers
