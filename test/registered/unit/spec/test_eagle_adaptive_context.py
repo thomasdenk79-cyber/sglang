@@ -30,6 +30,17 @@ class TestEagleAdaptiveContext(CustomTestCase):
             "worker_state"
         )
         worker._draft_worker = SimpleNamespace(
+            # U2 adaptation (see reports/U2-A09.md): the REF worker isolates
+            # each adaptive state's draft capture on the draft runner's own
+            # workspace and private input buffers, so the stub gains the
+            # draft runner attributes that block touches.
+            draft_runner=SimpleNamespace(
+                init_new_workspace=False,
+                attn_backend=object(),
+                _get_attention_backend=Mock(
+                    side_effect=lambda init_new_workspace: object()
+                ),
+            ),
             parallel_layout=SimpleNamespace(tp_group=object()),
             init_attention_backend=Mock(
                 side_effect=lambda: self.record("draft_backend")
@@ -39,12 +50,21 @@ class TestEagleAdaptiveContext(CustomTestCase):
             cuda_graph_runner=object(),
             draft_extend_attn_backend=object(),
             cuda_graph_runner_for_draft_extend=object(),
+            # U2 adaptation (U2-A09): the REF state record carries the A06
+            # QSA-MTP shared sparse indices through to apply_runtime_state.
+            qsa_mtp_shared_sparse_indices=object(),
         )
         worker._target_worker = SimpleNamespace(
             model_runner=SimpleNamespace(
                 init_new_workspace=False,
                 attn_backend=object(),
                 decode_cuda_graph_runner=object(),
+                # U2 adaptation (U2-A09): the REF init_cuda_graphs sizes the
+                # adaptive candidate states from the launch batch width.
+                max_running_requests=64,
+                # U2 adaptation (U2-A09): the REF adaptive build offers the
+                # state's width to the GDN recovery graphs after capture.
+                maybe_capture_gdn_recovery_graphs=Mock(),
                 _get_attention_backend=Mock(
                     side_effect=lambda **kwargs: self.record("target_backend")
                 ),
@@ -104,7 +124,13 @@ class TestEagleAdaptiveContext(CustomTestCase):
             patch.object(
                 eagle,
                 "DecodeCudaGraphRunner",
-                side_effect=lambda *args, **kwargs: self.record("target_graph"),
+                side_effect=lambda *args, **kwargs: (
+                    # U2 adaptation (U2-A09): the REF adaptive build hands the
+                    # new graph runner's capture buckets to the GDN recovery
+                    # capture, so the stub runner must expose capture_bs.
+                    self.record("target_graph"),
+                    SimpleNamespace(capture_bs=[16, 32, 48, 64]),
+                )[-1],
             ),
             patch.object(eagle, "log_info_on_rank0"),
         ):
