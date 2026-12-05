@@ -23,6 +23,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
 )
 from sglang.srt.layers.attention.qsa.mqa import (
     HAS_TILELANG,
+    QSA_MQA_GROUP_ROW_CHOICES,
     qsa_mqa_decode,
     qsa_mqa_prefill,
     qsa_mqa_prefill_relative,
@@ -47,6 +48,34 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
     return min(rows, max_padded_rows)
+
+
+def _grouped_verify_rows(is_target_verify: bool, forward_batch, rows: int) -> int:
+    """Contiguous verify rows of one request that grouped MQA scoring may share.
+
+    Only a uniform target-verify window (topk == 1, no ragged layout) qualifies:
+    the graph layout kernel and ``_speculative_row_to_request`` both fill such a
+    batch as ``[request, draft]`` with the fixed width ``draft_token_num``, so a
+    row block whose size divides that width lies inside one request and shares
+    its compressed page table. The adaptive draft length changes the width per
+    step; the largest supported group dividing the current width is used and
+    any other width keeps the per-row scorer. Host-side spec fields only, so this
+    never reads a device tensor.
+    """
+    if not is_target_verify or rows == 0:
+        return 1
+    spec_info = getattr(forward_batch, "spec_info", None)
+    if spec_info is None or getattr(spec_info, "ragged_verify_layout", None) is not None:
+        return 1
+    if int(getattr(spec_info, "topk", 1) or 1) != 1:
+        return 1
+    width = int(getattr(spec_info, "draft_token_num", 0) or 0)
+    if width <= 0 or rows % width:
+        return 1
+    for group in QSA_MQA_GROUP_ROW_CHOICES:
+        if width % group == 0:
+            return group
+    return 1
 
 
 def _prefill_max_row_keys(indexer_metadata, forward_batch) -> Optional[int]:
@@ -553,6 +582,7 @@ class QSAIndexer(MultiPlatformOp):
         max_model_len: int,
         query_positions: torch.Tensor,
         sequence_lengths: torch.Tensor,
+        group_rows: int = 1,
     ) -> torch.Tensor:
         logits = qsa_mqa_decode(
             q,
@@ -560,6 +590,8 @@ class QSAIndexer(MultiPlatformOp):
             compressed_page_table,
             compressed_lengths,
             max_model_len,
+            group_rows=group_rows,
+            score_heads=self.index_n_heads,
         )
         if logits.is_cuda and self.block_topk == 512:
             # Decode rows start at zero, so lengths are the compressed lengths
@@ -679,6 +711,7 @@ class QSAIndexer(MultiPlatformOp):
                 max_model_len,
                 logical_positions,
                 indexer_metadata.get_seqlens_int32(),
+                _grouped_verify_rows(is_target_verify, forward_batch, q.shape[0]),
             )
 
         compressed_keys, row_starts, row_ends, sequence_lengths = (
