@@ -25,6 +25,7 @@ def speculative_sampling_classic_kernel(
     UniformSamplesFinal,
     TargetProbs,
     DraftProbs,
+    VTLens,
     # Strides
     stride_cand_b,
     stride_cand_s,
@@ -44,9 +45,15 @@ def speculative_sampling_classic_kernel(
     BLOCK_V: tl.constexpr,
     BLOCK_VERIFICATION: tl.constexpr = False,
     BLOCK_REDUCE: tl.constexpr = 4096,
+    HAS_VT: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     cur_prob_row = 0
+    verification_slots = NUM_SLOTS
+    if HAS_VT:
+        verification_slots = (
+            tl.minimum(tl.maximum(tl.load(VTLens + pid), 0), NUM_SLOTS - 1) + 1
+        )
 
     cand_ptr_base = Candidates + pid * stride_cand_b
     idx_ptr_base = RetriveIndex + pid * stride_idx_b
@@ -140,7 +147,7 @@ def speculative_sampling_classic_kernel(
         step = 1
         continue_verifying = 1
         # At each token-verification loop entry, cur_prob_row == num_accept == step - 1.
-        while (step < NUM_SLOTS) and (continue_verifying == 1):
+        while (step < verification_slots) and (continue_verifying == 1):
             draft_token = tl.load(cand_ptr_base + step * stride_cand_s)
             p = tl.load(
                 TargetProbs
@@ -172,13 +179,14 @@ def speculative_sampling_classic_kernel(
 
     tl.store(AcceptTokenNum + pid, num_accept)
 
-    # Final Sampling
-    all_drafts_accepted = num_accept == NUM_SLOTS - 1
+    # Final Sampling. Hitting the VT cap also samples pure target p at the
+    # last accepted row.
+    all_drafts_accepted = num_accept == verification_slots - 1
     coin_final = tl.load(UniformSamplesFinal + pid)
 
     tp_base_ptr = TargetProbs + (pid * stride_tp_b) + (cur_prob_row * stride_tp_s)
     # DraftProbs has only num_steps rows (TargetProbs has num_steps + 1). When
-    # all drafts are accepted cur_prob_row == num_steps is out of bounds for
+    # all uncapped drafts are accepted cur_prob_row == num_steps is out of bounds for
     # DraftProbs, but the all-accepted branch samples pure target p and never
     # dereferences this pointer; on rejection cur_prob_row <= num_steps - 1.
     dp_base_ptr_safe = DraftProbs + (pid * stride_dp_b) + (cur_prob_row * stride_dp_s)
@@ -1141,6 +1149,7 @@ def chain_speculative_sampling_triton(
     deterministic,  # not used
     *,
     block_verification: bool = False,
+    vt_lens: torch.Tensor | None = None,
 ):
     batch_size, num_slots = candidates.shape
     vocab_size = target_probs.shape[-1]
@@ -1148,6 +1157,19 @@ def chain_speculative_sampling_triton(
     block_reduce = min(triton.next_power_of_2(vocab_size), 32768)
     num_warps = 8 if block_verification and block_reduce > 4096 else 4
     block_v = 4096
+    if vt_lens is not None:
+        if (
+            vt_lens.shape != (batch_size,)
+            or vt_lens.dtype != torch.int32
+            or not vt_lens.is_contiguous()
+            or not vt_lens.is_cuda
+            or vt_lens.device != candidates.device
+        ):
+            raise ValueError(
+                "vt_lens must be contiguous CUDA int32 [batch_size] on the candidates device"
+            )
+        if block_verification:
+            raise ValueError("vt_lens is not supported with block verification")
 
     # The split path keeps partial sums in fp32 scratch, which is the classic kernel's
     # accumulation type, and so its result bit for bit, only for fp32 p and q.
@@ -1155,7 +1177,8 @@ def chain_speculative_sampling_triton(
     # split/classic kernel time at batch 128 on GB300, cold L2, vocab 129280-163840,
     # was 0.82-1.65 at 5 slots and 1.39-3.47 at 9 slots (random to all-accept coins).
     if (
-        block_verification
+        vt_lens is None
+        and block_verification
         and target_probs.dtype == draft_probs.dtype == torch.float32
         and batch_size < 128
     ):
@@ -1175,7 +1198,7 @@ def chain_speculative_sampling_triton(
         )
         return
 
-    if not block_verification:
+    if not block_verification and vt_lens is None:
         num_tiles = triton.cdiv(vocab_size, block_v)
         if _should_split_final_sampling(
             batch_size, num_tiles, target_probs.device
@@ -1209,6 +1232,7 @@ def chain_speculative_sampling_triton(
         uniform_samples_for_final_sampling,
         target_probs,
         draft_probs,
+        vt_lens if vt_lens is not None else candidates,
         candidates.stride(0),
         candidates.stride(1),
         retrive_index.stride(0),
@@ -1226,5 +1250,6 @@ def chain_speculative_sampling_triton(
         BLOCK_V=block_v,
         BLOCK_VERIFICATION=block_verification,
         BLOCK_REDUCE=block_reduce,
+        HAS_VT=vt_lens is not None,
         num_warps=num_warps,
     )
