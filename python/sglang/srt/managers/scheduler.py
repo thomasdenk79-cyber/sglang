@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -398,6 +400,9 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
+from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+    graph_capture_gc_phase,
+)
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
@@ -1291,19 +1296,23 @@ class Scheduler(
     @torch.no_grad()
     def init_all_cuda_graphs(self):
         """Capture cuda graphs for all workers."""
-        self.tp_worker.init_cuda_graphs()
-        if model_execution_config(ModelRole.DRAFT) is not None:
-            # The target's graphs took memory: every rank, including stages
-            # without a draft, refreshes the shared DeepGEMM budget here.
-            from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
-                refresh_deep_gemm_layout_memory_budget,
-            )
+        validate = getattr(self.draft_worker, "validate_dl_length_storage", None)
+        if validate is not None:
+            validate()
+        with graph_capture_gc_phase():
+            self.tp_worker.init_cuda_graphs()
+            if model_execution_config(ModelRole.DRAFT) is not None:
+                # The target's graphs took memory: every rank, including stages
+                # without a draft, refreshes the shared DeepGEMM budget here.
+                from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+                    refresh_deep_gemm_layout_memory_budget,
+                )
 
-            refresh_deep_gemm_layout_memory_budget(
-                self.tp_worker.model_runner, only_if_initialized=True
-            )
-        if self.draft_worker is not None:
-            self.draft_worker.init_cuda_graphs()
+                refresh_deep_gemm_layout_memory_budget(
+                    self.tp_worker.model_runner, only_if_initialized=True
+                )
+            if self.draft_worker is not None:
+                self.draft_worker.init_cuda_graphs()
 
     def init_model_execution_configs(self):
         model_configs = {ModelRole.TARGET: self.model_config}
