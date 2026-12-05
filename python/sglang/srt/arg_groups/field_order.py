@@ -609,5 +609,10 @@ POSITIONAL_FIELD_ORDER = (
     "allowed_local_media_paths",
     "qwen4_exp_dense_fp8",
     "gdn_mtp_cache_mode",
+    "speculative_draft_model_override_args",
+    "_speculative_adaptive_initial_steps",
+    "speculative_ngram_chain_min_size",
+    "speculative_ngram_chain_max_size",
+    "speculative_ngram_chain_window_size",
 )
 # fmt: on

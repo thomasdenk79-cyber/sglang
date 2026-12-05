@@ -242,6 +242,17 @@ def disable_breakable_cudagraph_if_incompatible(server_args: Any):
                 ).is_multimodal_breakable_cuda_graph_supported
             ),
         ),
+        # HyperBoost: Qwen4-Exp runs prefill eagerly; the 58-shape breakable
+        # capture OOMs next to the ~1.4M-token NVFP4 KV pool.
+        (
+            "Qwen4-Exp (HyperBoost eager prefill)",
+            lambda: any(
+                a.startswith("Qwen4Exp")
+                for a in (
+                    model_config_of(server_args).hf_config.architectures or []
+                )
+            ),
+        ),
     ]
     for name, predicate in rules:
         if predicate():
