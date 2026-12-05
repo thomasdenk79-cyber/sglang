@@ -291,6 +291,12 @@ class SWAKVPool(BaseSWAKVPool):
             layer_id_override=layer_id_pool,
         )
 
+    def get_v_head_dim(self):
+        lead = self.full_kv_pool if self.full_layer_nums > 0 else self.swa_kv_pool
+        if hasattr(lead, "get_v_head_dim"):
+            return lead.get_v_head_dim()
+        return lead.get_value_buffer(lead.start_layer).shape[-1]
+
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
         layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
         assert not is_swa_layer

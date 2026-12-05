@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 import triton
@@ -233,26 +233,8 @@ class TritonAttnBackend(AttentionBackend):
         # The decode kernel's "// Lv" stride trick requires attn_logits.shape[-1]
         # to exactly match the layer's v_head_dim, so hybrid SWA models with
         # differing SWA/full v_head_dim need a second buffer for SWA layers.
-        full_v_head_dim = model_runner.model_config.v_head_dim
-        swa_v_head_dim = model_runner.model_config.swa_v_head_dim
-        if self.sliding_window_size is not None and swa_v_head_dim != full_v_head_dim:
-            self.v_head_dim = full_v_head_dim
-            self.swa_v_head_dim = swa_v_head_dim
-        elif mambaish_config(model_runner.model_config) is not None:
-            # For hybrid linear models, layer_id = 0 may not be full attention
-            # (e.g. NemotronH's full-attn layers are [5,12,19,...]). mambaish_config
-            # unions mamba2 (NemotronH/FalconH1/...), hybrid-GDN, kimi-linear, and
-            # linear-attn specs, so we ask get_v_head_dim() instead of indexing
-            # layer 0, which is not guaranteed to be a full-attention layer.
-            self.v_head_dim = model_runner.token_to_kv_pool.get_v_head_dim()
-            self.swa_v_head_dim = None
-        else:
-            # Use start_layer instead of 0 to handle pipeline parallelism.
-            # In PP, start_layer may be > 0, so layer 0 isn't in this stage's buffer.
-            self.v_head_dim = model_runner.token_to_kv_pool.get_value_buffer(
-                model_runner.token_to_kv_pool.start_layer
-            ).shape[-1]
-            self.swa_v_head_dim = None
+        self.v_head_dim, other_v_head_dims = self._value_widths(model_runner)
+        self.swa_v_head_dim = other_v_head_dims[0] if other_v_head_dims else None
         self.max_context_len = model_runner.model_config.context_len
         self.device = model_runner.device
         self.device_core_count = get_device_core_count(model_runner.gpu_id)
@@ -357,6 +339,28 @@ class TritonAttnBackend(AttentionBackend):
             Lq=head_dim, Lv=head_dim
         )
         self.extend_attention_block_m = block_m
+
+    def _value_widths(self, model_runner: ModelRunner) -> Tuple[int, Tuple[int, ...]]:
+        """Return full and any distinct SWA value widths without reading KV data."""
+        model_config = model_runner.model_config
+        pool = model_runner.token_to_kv_pool
+        full_v_head_dim = model_config.v_head_dim
+        swa_v_head_dim = model_config.swa_v_head_dim
+        if self.sliding_window_size is not None and swa_v_head_dim != full_v_head_dim:
+            return full_v_head_dim, (swa_v_head_dim,)
+        if mambaish_config(model_config) is not None:
+            # Layer zero need not be full attention in hybrid linear models.
+            return pool.get_v_head_dim(), ()
+        if hasattr(pool, "layers_mapping") and pool.start_layer in pool.layers_mapping:
+            _, is_swa_layer = pool.layers_mapping[pool.start_layer]
+            sub_pool = pool.swa_kv_pool if is_swa_layer else pool.full_kv_pool
+            if hasattr(sub_pool, "get_v_head_dim"):
+                return sub_pool.get_v_head_dim(), ()
+        if hasattr(pool, "get_v_head_dim"):
+            return pool.get_v_head_dim(), ()
+        # Legacy pool fallback: use start_layer rather than assuming layer zero
+        # exists on this pipeline-parallel stage.
+        return pool.get_value_buffer(pool.start_layer).shape[-1], ()
 
     def get_num_kv_splits(
         self,
