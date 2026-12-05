@@ -1818,6 +1818,9 @@ class Envs:
     # SGLANG_CACHE_DIR; set to an empty string to keep compilation
     # process-local. Must be trusted: cached objects are loaded into the process.
     SGLANG_CUTE_AOT_CACHE_DIR = EnvStr(lambda: _default_cache_subdir("cute_aot"))
+    # Index-shared MTP draft rows put the drafted tail right after the valid frozen
+    # entries; the packed sparse attention path attends only a valid prefix.
+    SGLANG_ENABLE_QSA_SHARED_TAIL_PREFIX = EnvBool(False)
     # QSA MTP draft: batch per-step decode metadata in one launch.
     SGLANG_OPT_QSA_DRAFT_META_BATCH = EnvBool(False)
     # RecoverSSM verify commit: conv-window rollback plus the PLE short-conv and
