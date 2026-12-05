@@ -398,6 +398,8 @@ class Envs:
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.
     SGLANG_QSA_HIP_SPLITK_DECODE = EnvBool(True)
+    # Low-row Qwen3.5/Qwen4-Exp MoE router projection via a BF16 Triton GEMV.
+    SGLANG_ROUTER_GEMV = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
