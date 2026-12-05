@@ -440,6 +440,16 @@ _use_sm107_splitk_tactics = False
 _active_warp_splitk_tactics = _BF16_WARP_SPLITK_TUNED_TACTICS
 
 
+_logged_bf16_gemm_shapes = set()
+
+
+def _log_bf16_gemm_shape(m: int, n: int, k: int) -> None:
+    key = (m, n, k)
+    if key not in _logged_bf16_gemm_shapes:
+        _logged_bf16_gemm_shapes.add(key)
+        logger.info("BF16_GEMM_SHAPE m=%d n=%d k=%d", m, n, k)
+
+
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:
     key = (m, n, k)
     return key in _BF16_SPLITK_TUNED_TACTICS or key in _active_warp_splitk_tactics
@@ -721,6 +731,8 @@ def _bf16_gemm_dispatch_impl(
     if output is not None:
         return output if addend is None else output.add_(addend)
     m = x.numel() // x.shape[-1]
+    if envs.SGLANG_BF16_GEMM_LOG_SHAPES.get():
+        _log_bf16_gemm_shape(m, weight.shape[0], weight.shape[1])
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
     ):
@@ -1211,6 +1223,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run an inference-only BF16 linear into caller-owned storage."""
+        if envs.SGLANG_BF16_GEMM_LOG_SHAPES.get() and x.ndim == 2:
+            _log_bf16_gemm_shape(
+                x.shape[0], layer.weight.shape[0], layer.weight.shape[1]
+            )
         if (
             x.ndim == 2
             and output.dtype == torch.bfloat16
