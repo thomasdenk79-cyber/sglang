@@ -83,10 +83,15 @@ class TestU2TrCompat(unittest.TestCase):
 
     def test_install_is_a_noop_without_tactic_rows(self):
         # The default launcher environment keeps SGLANG_TACTIC_ROWS at 0;
-        # install() must return None and touch nothing (no flashinfer import).
+        # install() must return None and import nothing new (the flashinfer
+        # chain is only touched on the active path; compare against a
+        # snapshot so in-process imports by sibling modules cannot lie).
+        before = {k for k in __import__("sys").modules if k.startswith("flashinfer")}
         with tr_env(SGLANG_TACTIC_ROWS="0"):
             self.assertIsNone(self.tr.install())
-        self.assertNotIn("flashinfer.jit.core", __import__("sys").modules)
+        self.assertEqual(
+            {k for k in __import__("sys").modules if k.startswith("flashinfer")},
+            before)
 
     def test_rejects_missing_jit_switches(self):
         with tr_env(SGLANG_TACTIC_ROWS="1"):
