@@ -14,6 +14,7 @@
 """DetokenizerManager is a process that detokenizes the token ids."""
 
 import logging
+import os
 import signal
 import traceback
 from collections import defaultdict
@@ -490,6 +491,10 @@ def run_detokenizer_process(
     detokenizer_manager_class=DetokenizerManager,
 ):
     kill_itself_when_parent_died()
+    if os.environ.get("SGLANG_IMPORT_GC_OFF", "0") == "1":
+        import gc
+
+        gc.enable()  # Its imports ran with GC off
     setproctitle.setproctitle("sglang::detokenizer")
     load_plugins()
     configure_logger(server_args)
