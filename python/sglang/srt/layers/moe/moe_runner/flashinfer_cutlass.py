@@ -54,6 +54,19 @@ def _trace_donor_sm120(rows: int, route: str) -> None:
         logger.info("Donor SM120 SwiGLU route=%s rows=%d capture=%s", route, *key[:2])
 
 
+_QFUSE_TRACE = os.environ.get("SGLANG_QFUSE_TRACE") == "1"
+_QFUSE_TRACED: set[tuple[int, bool, str]] = set()
+
+
+def _trace_qfuse(rows: int, route: str) -> None:
+    if not _QFUSE_TRACE or len(_QFUSE_TRACED) >= 256:
+        return
+    key = (rows, torch.cuda.is_current_stream_capturing(), route)
+    if key not in _QFUSE_TRACED:
+        _QFUSE_TRACED.add(key)
+        logger.info("qfuse route=%s rows=%d capture=%s", route, *key[:2])
+
+
 def _try_donor_sm120(*args, **kwargs) -> Optional[torch.Tensor]:
     global _DONOR_SM120_SWIGLU
     try:
@@ -306,46 +319,58 @@ def _run_flashinfer_cutlass(
                     }
 
     oea_kwargs = oea_prologue.call_kwargs(num_rows=x.shape[0])
-    if (
-        _QFUSE
-        and quant_info.quant_type == "fp4"
-        and runner_config.is_gated
-        and runner_config.activation == "silu"
-        and quant_info.moe_ep_size == quant_info.moe_tp_size == 1
-        and quant_info.expert_tier is None
-        and x_sf is None
-        and not enable_alltoall
-        and not oea_kwargs
-        and not policy_active
-        and not envs.FLASHINFER_NVFP4_4OVER6.get()
-        and not (prune_singleton.TAU > 0.0 and prune_singleton.IN_PROLOGUE)
-        and get_device_sm() == 120
-    ):
-        # qfuse reproduces CUTLASS with the unfused finalize and verifies against it.
-        from sglang.kernels.ops.moe.qfuse_moe import try_qfuse_moe
+    if _QFUSE and quant_info.quant_type == "fp4":
+        gates = {
+            "gated_silu": runner_config.is_gated and runner_config.activation == "silu",
+            "tp_ep_1": quant_info.moe_ep_size == quant_info.moe_tp_size == 1,
+            "no_tier": quant_info.expert_tier is None,
+            "no_x_sf": x_sf is None,
+            "no_alltoall": not enable_alltoall,
+            "no_oea": not oea_kwargs,
+            "no_policy": not policy_active,
+            "no_4over6": not envs.FLASHINFER_NVFP4_4OVER6.get(),
+            "sm120": get_device_sm() == 120,
+        }
+        reason = "skip:" + ",".join(k for k, ok in gates.items() if not ok)
+        if all(gates.values()):
+            # qfuse reproduces CUTLASS with the unfused finalize and verifies against it.
+            from sglang.kernels.ops.moe.qfuse_moe import try_qfuse_moe
 
-        def stock():
-            return flashinfer_cutlass_fused_moe(
-                output=output,
-                input=x,
-                token_selected_experts=topk_ids.to(torch.int),
-                token_final_scales=topk_weights,
-                fc1_expert_weights=w13_weight,
-                fc2_expert_weights=w2_weight,
-                output_dtype=output_dtype,
-                quant_scales=quant_scales,
-                tune_max_num_tokens=next_power_of_2(x.shape[0]),
-                activation_type=_activation_type(runner_config),
-                use_fused_finalize=False,
-                **({"vt_lens": vt_lens} if vt_lens is not None else {}),
-            )[0]
+            before_launch = None
+            if prune_singleton.TAU > 0.0 and prune_singleton.IN_PROLOGUE:
+                # qfuse has no routing prologue; apply the same singleton mask
+                # beforehand (idempotent, so the CUTLASS reference may reapply it).
+                def before_launch():
+                    prune_singleton.prune_singleton_routes_(
+                        topk_ids, topk_weights, prune_singleton.TAU,
+                        prune_singleton.MIN_RANK, prune_singleton.MIN_ROWS,
+                        prune_singleton.MAX_ROWS, vt_lens,
+                    )
 
-        result = try_qfuse_moe(
-            x, w13_weight, w2_weight, quant_scales, topk_ids, topk_weights,
-            output_dtype=output_dtype, stock=stock,
-        )
-        if result is not None:
-            return result
+            def stock():
+                return flashinfer_cutlass_fused_moe(
+                    output=output,
+                    input=x,
+                    token_selected_experts=topk_ids.to(torch.int),
+                    token_final_scales=topk_weights,
+                    fc1_expert_weights=w13_weight,
+                    fc2_expert_weights=w2_weight,
+                    output_dtype=output_dtype,
+                    quant_scales=quant_scales,
+                    tune_max_num_tokens=next_power_of_2(x.shape[0]),
+                    activation_type=_activation_type(runner_config),
+                    use_fused_finalize=False,
+                    **({"vt_lens": vt_lens} if vt_lens is not None else {}),
+                )[0]
+
+            result, reason = try_qfuse_moe(
+                x, w13_weight, w2_weight, quant_scales, topk_ids, topk_weights,
+                output_dtype=output_dtype, stock=stock, before_launch=before_launch,
+            )
+            if result is not None:
+                _trace_qfuse(x.shape[0], reason)
+                return result
+        _trace_qfuse(x.shape[0], reason)
     if _DONOR_SM120_SWIGLU and quant_info.quant_type == "fp4":
         gates = {
             "gated_silu": runner_config.is_gated and runner_config.activation == "silu",

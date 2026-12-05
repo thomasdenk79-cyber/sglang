@@ -24,6 +24,7 @@ Environment (read once at import; everything is off unless ``QFUSE=on``):
   QFUSE_VERIFY             1 (default): compare each layer once against CUTLASS
                            outside graph capture before taking the fast path
   SGLANG_QFUSE_BUILD_DIR   JIT build directory (default: torch extensions dir)
+  SGLANG_QFUSE_TRACE       1: log each distinct (rows, capture, route/skip reason)
 """
 
 from __future__ import annotations
@@ -133,27 +134,27 @@ def select(num_tokens: int) -> Optional[str]:
     return None
 
 
-def shapes_ok(x, w13, w2, scales, ids, weights, output_dtype) -> bool:
+def shape_mismatch(x, w13, w2, scales, ids, weights, output_dtype) -> Optional[str]:
+    """Name of the first unsupported operand property, or None when qfuse fits."""
     w13, w2 = w13.view(torch.uint8), w2.view(torch.uint8)
     num_experts = w13.shape[0]
-    return (
-        x.ndim == 2
-        and x.is_cuda
-        and x.dtype == output_dtype == torch.bfloat16
-        and x.shape[1] == H
-        and w13.shape == (NUM_EXPERTS, 2 * I, H // 2)
-        and w2.shape == (NUM_EXPERTS, H, I // 2)
-        and ids.ndim == 2
-        and ids.shape == (x.shape[0], TOPK)
-        and weights.shape == ids.shape
-        and scales[1].view(torch.uint8).numel() == num_experts * 2 * I * H // 16
-        and scales[4].view(torch.uint8).numel() == num_experts * H * I // 16
-        and scales[2].numel() == num_experts
-        and scales[5].numel() == num_experts
-        and scales[0].numel() in (1, num_experts)
-        and scales[3].numel() in (1, num_experts)
-        and scales[0].dtype == scales[3].dtype == torch.float32
+    checks = (
+        ("x", x.ndim == 2 and x.is_cuda and x.shape[1] == H),
+        ("dtype", x.dtype == output_dtype == torch.bfloat16),
+        ("w13", tuple(w13.shape) == (NUM_EXPERTS, 2 * I, H // 2)),
+        ("w2", tuple(w2.shape) == (NUM_EXPERTS, H, I // 2)),
+        ("topk", ids.ndim == 2 and tuple(ids.shape) == (x.shape[0], TOPK)),
+        ("weights", tuple(weights.shape) == tuple(ids.shape)),
+        ("w13_sf", scales[1].view(torch.uint8).numel() == num_experts * 2 * I * H // 16),
+        ("w2_sf", scales[4].view(torch.uint8).numel() == num_experts * H * I // 16),
+        ("alpha", scales[2].numel() == num_experts and scales[5].numel() == num_experts),
+        ("gs", scales[0].numel() in (1, num_experts) and scales[3].numel() in (1, num_experts)),
+        ("gs_dtype", scales[0].dtype == scales[3].dtype == torch.float32),
     )
+    for name, ok in checks:
+        if not ok:
+            return name
+    return None
 
 
 def _rel_l2(got: torch.Tensor, ref: torch.Tensor) -> float:
@@ -161,28 +162,36 @@ def _rel_l2(got: torch.Tensor, ref: torch.Tensor) -> float:
     return float((got_f - ref_f).norm() / ref_f.norm().clamp_min(1e-30))
 
 
-def try_qfuse_moe(x, w13, w2, scales, ids, weights, *, output_dtype, stock):
-    """Run qfuse for eligible decode-size calls, else return None.
+def try_qfuse_moe(
+    x, w13, w2, scales, ids, weights, *, output_dtype, stock, before_launch=None
+):
+    """Run qfuse for eligible decode-size calls.
 
+    Returns ``(result, reason)``; ``result`` is None when the caller must fall back.
     ``stock`` is a zero-argument callable producing the CUTLASS result; it is used
-    for the one-time per-layer verification (outside CUDA-graph capture).
+    for the one-time per-layer verification, which must happen on an eager call
+    before CUDA-graph capture of that row count. ``before_launch`` runs right
+    before any kernel launch (e.g. routing masks CUTLASS applies in its prologue).
     """
     path = select(x.shape[0])
-    if path is None or not shapes_ok(x, w13, w2, scales, ids, weights, output_dtype):
-        return None
+    if path is None:
+        return None, "skip:rows"
+    bad = shape_mismatch(x, w13, w2, scales, ids, weights, output_dtype)
+    if bad is not None:
+        return None, "skip:" + bad
     capturing = torch.cuda.is_current_stream_capturing()
     if _prealloc_device[0] != x.device:
         if capturing:
-            return None
+            return None, "skip:capture_before_prealloc"
         prealloc(x)
     run = nvfp4_moe_tc_decode if path == "tc" else nvfp4_moe_decode
-    if not VERIFY:
-        return run(x, ids, weights, w13, w2, scales)
     key = (path, w13.data_ptr())
-    ok = _verified.get(key)
+    ok = _verified.get(key) if VERIFY else True
     if ok is None:
         if capturing:
-            return None
+            return None, "skip:capture_unverified"
+        if before_launch is not None:
+            before_launch()
         ref = stock()
         got = run(x, ids, weights, w13, w2, scales)
         if path == "tc":
@@ -196,5 +205,9 @@ def try_qfuse_moe(x, w13, w2, scales, ids, weights, *, output_dtype, stock):
             "qfuse %s layer %#x rows=%d verified=%s rel_l2=%.3g",
             path, key[1], x.shape[0], ok, err,
         )
-        return ref
-    return run(x, ids, weights, w13, w2, scales) if ok else None
+        return ref, "verify:" + path
+    if not ok:
+        return None, "skip:rejected"
+    if before_launch is not None:
+        before_launch()
+    return run(x, ids, weights, w13, w2, scales), path
