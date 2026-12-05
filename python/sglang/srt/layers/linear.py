@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/layers/linear.py"""
@@ -145,6 +147,7 @@ WEIGHT_LOADER_V2_SUPPORTED = [
     "GPTQLinearMethod",
     "ModelOptFp8LinearMethod",
     "ModelOptFp4LinearMethod",
+    "Qwen4ExpDenseFp8LinearMethod",
     "PetitNvFp4LinearMethod",
     "HummingLinearMethod",
     "QuarkLinearMethod",
@@ -1119,6 +1122,11 @@ class QKVParallelLinear(ColumnParallelLinear):
         kv_parallel_group: Optional[LinearParallelGroup] = None,
     ):
         self.with_bias = bias
+        # Its sibling MergedColumnParallelLinear records this and QKVParallelLinear
+        # did not, so anything identifying a layer by `layer.prefix` silently saw ""
+        # for every attention qkv -- which is exactly how N1 stage C came to pack the
+        # 36 GDN projections and none of the attention ones without erroring.
+        self.prefix = prefix
         self.hidden_size = hidden_size
         self.head_size = head_size
         self.v_head_size = v_head_size if v_head_size is not None else head_size
