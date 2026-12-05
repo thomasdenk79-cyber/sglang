@@ -129,6 +129,12 @@ def apply_logit_scale(
     return logits
 
 
+# Let the lm_head GEMV write straight into the shared next-token logits buffer
+# instead of producing a bf16 result that `_copy_logits_to_buffer` then widens
+# with a separate elementwise kernel (14 launches / ~38 us per W16 decode step).
+# Bit-identical: the GEMV still rounds its fp32 accumulator to bf16 first.
+_DRAFT_LOGITS_OUT = os.environ.get("SGLANG_DRAFT_LOGITS_OUT", "0") == "1"
+
 _UNQUANTIZED_LM_HEAD_METHODS = {
     "UnquantizedEmbeddingMethod",
     "UnquantizedLinearMethod",
@@ -336,6 +342,9 @@ class LogitsProcessorOutput:
 
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
+
+    # Sorted target-verify top-k token ids, before sampling. shape: [rows, k]
+    draft_context_topk_ids: Optional[torch.Tensor] = None
 
     def own_customized_info(self) -> None:
         """Copy this forward's typed customized_info rows to the host.
@@ -619,6 +628,13 @@ class LogitsProcessor(nn.Module):
         super().__init__()
         self.config = config
         self.vocab_size = config.vocab_size
+        self._draft_ctx_topk = 0
+        if os.environ.get("SGLANG_RND_DRAFT_CTX_TOPK", "0") != "0":
+            from sglang.srt.speculative.draft_context_vocab import (
+                get_draft_context_topk,
+            )
+
+            self._draft_ctx_topk = get_draft_context_topk(self.vocab_size)
         self.logit_scale = logit_scale
         self._lm_head_vp_group = lm_head_vp_group()
         self._lm_head_vp_spans_replicas = (
@@ -941,13 +957,21 @@ class LogitsProcessor(nn.Module):
             )
 
             # Decode mode or extend mode without return_logprob.
-            return LogitsProcessorOutput(
+            logits_output = LogitsProcessorOutput(
                 next_token_logits=sampled_logits,
                 hidden_states=hidden_states_to_store,
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
                 beam_normalizer=beam_normalizer,
             )
+            if (
+                self._draft_ctx_topk
+                and logits_metadata.forward_mode.is_target_verify()
+            ):
+                logits_output.draft_context_topk_ids = torch.topk(
+                    sampled_logits, k=self._draft_ctx_topk, dim=-1, sorted=True
+                ).indices
+            return logits_output
 
         logprobs_result, sampled_logits = self.input_logprob_processor.forward(
             pruned_states=pruned_states,
@@ -970,7 +994,12 @@ class LogitsProcessor(nn.Module):
             last_hidden_states=last_hidden_states_to_store,
             mm_input_embeds=logits_metadata.mm_input_embeds,
         )
-        logprobs_result.write_input_to(logits_output)
+        if logits_metadata.extend_return_logprob:
+            logprobs_result.write_input_to(logits_output)
+        if self._draft_ctx_topk and logits_metadata.forward_mode.is_target_verify():
+            logits_output.draft_context_topk_ids = torch.topk(
+                sampled_logits, k=self._draft_ctx_topk, dim=-1, sorted=True
+            ).indices
         return logits_output
 
     def _is_lm_head_vp(self, lm_head: VocabParallelEmbedding) -> bool:
@@ -1584,6 +1613,16 @@ class LogitsProcessor(nn.Module):
                     logits / self.final_logit_softcapping
                 )
 
+        ctxv = getattr(lm_head, "_rnd_ctx_vocab", None)
+        if ctxv is not None:
+            from sglang.srt.utils.async_probe import maybe_detect_inf, maybe_detect_nan
+
+            # Probe all real logits before introducing legal -inf filler masks.
+            maybe_detect_inf(logits, "draft head before context vocabulary mask")
+            maybe_detect_nan(logits, "draft head before context vocabulary mask")
+            # Captured by both draft graphs; state and head addresses stay fixed.
+            # Filler copies must not gain probability mass in RS/softmax paths.
+            ctxv.mask_logits(logits)
         return logits
 
     def _can_gather_softcap_fused(
@@ -1752,6 +1791,12 @@ class LogitsProcessor(nn.Module):
             # This is a LoRA-wrapped module, use its forward method
             logits = lm_head(hidden_states)
         elif should_apply_lm_head_quant_method(lm_head, quant_method):
+            if out is not None:
+                apply_into = getattr(quant_method, "apply_into", None)
+                if apply_into is not None:
+                    written = apply_into(lm_head, hidden_states, out, embedding_bias)
+                    if written is not None:
+                        return written
             logits = quant_method.apply(lm_head, hidden_states, embedding_bias)
         elif hasattr(lm_head, "weight"):
             # Normal linear layer

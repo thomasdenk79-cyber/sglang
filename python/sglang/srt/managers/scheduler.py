@@ -4290,6 +4290,12 @@ class Scheduler(
     def _finish_generate_request(self, req: Req) -> None:
         # Expected here too: the grammar queue holds it before it is queued.
         self.invariant_checker.expect_output(req)
+        error_msg = self._vt_grammar_refusal(req)
+        if error_msg is not None:
+            req.set_finish_with_abort(error_msg)
+            self._add_request_to_queue(req)
+            return
+
         added_to_grammar_queue = self.grammar_manager.process_req_with_grammar(req)
         if not added_to_grammar_queue:
             self._add_request_to_queue(req)
@@ -4389,6 +4395,32 @@ class Scheduler(
         # grammar queue holds back is enqueued (and matched) steps later, so take
         # the same match here or the stages' trees drift apart in between.
         req.init_next_round_input(self.tree_cache, cow_mamba=False)
+
+    def _vt_grammar_refusal(self, req: Req) -> Optional[str]:
+        # Grammar-constrained requests run on the 2-D draft VT path (SGLANG_RND_VT_GRAMMAR=1, the default).
+        # SGLANG_RND_VT_GRAMMAR=0 (read and checked when the draft worker starts) keeps the legacy refusal: such a
+        # request alone gets an error, before it is queued.
+        refuse = getattr(self, "_vt_grammar_refuse", None)
+        if refuse is None:
+            inner = getattr(self.draft_worker, "draft_worker", None) if self.draft_worker is not None else None
+            refuse = self._vt_grammar_refuse = bool(getattr(inner, "_vt_enabled", False)) and not bool(
+                getattr(inner, "_vt_grammar", True)
+            )
+        if not refuse:
+            return None
+        params = req.sampling_params
+        if (
+            params.json_schema is None
+            and params.regex is None
+            and params.ebnf is None
+            and params.structural_tag is None
+            and not getattr(self.grammar_manager, "_enable_strict_thinking", False)
+        ):
+            return None
+        return (
+            "Grammar-constrained generation (response_format, forced or strict tool calls) is not available "
+            "while the 2-D VT path is on; restart this entry with STACK_D=0 to use it."
+        )
 
     def handle_batch_generate_request(
         self,
