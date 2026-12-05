@@ -1828,6 +1828,26 @@ class Envs:
     # RecoverSSM verify commit: conv-window rollback plus the PLE short-conv and
     # n-gram commits (accept and track sets) in one launch; bit-exact word copy.
     SGLANG_OPT_COMMIT_GLUE_FUSED = EnvBool(False)
+    # --- U2-A09 SPEC: sparse rejection-sampling and adaptive draft knobs ---
+    # Support cap of the truncated rejection-sampling draft proposal; 0 = the
+    # untruncated proposal (A/B only: it also samples greedy requests' drafts).
+    SGLANG_RS_DRAFT_TOPK = EnvInt(64)
+    SGLANG_RS_DRAFT_TEMP_SCALE = EnvFloat(1.0)
+    SGLANG_RS_DRAFT_ONEHOT_ABOVE = EnvFloat(0.0)
+    SGLANG_RS_GREEDY_FAST = EnvBool(False)
+    SGLANG_RS_DUMP_DIR = EnvStr("")
+    SGLANG_RS_BLOCK_VERIFY = EnvBool(False)
+    # Honor min_p in the sampling verify and the RS draft proposal, as the
+    # non-speculative sampler does; off = the verify's top-k/top-p only.
+    SGLANG_SPEC_MIN_P = EnvBool(False)
+    # Target-only sampling verify on the top-KP logits instead of full-vocabulary
+    # probabilities, when every request has top_k <= 248; off = the dense verify.
+    SGLANG_OPT_SPEC_SPARSE_VERIFY = EnvBool(False)
+    # Sparse draft proposal and chain rejection sampling; requires truncated RS.
+    SGLANG_OPT_SPEC_SPARSE_RS = EnvBool(False)
+    # FlashInfer radix top-k in that verify instead of torch.topk; the FlashInfer cache
+    # must already hold a built topk module, or the first call JIT-compiles it.
+    SGLANG_OPT_SPEC_SPARSE_TOPK = EnvBool(False)
 
     # ===================================================================
     # Kernel development: JIT build cache, diagnostics and benchmarks
