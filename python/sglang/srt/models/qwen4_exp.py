@@ -2255,12 +2255,14 @@ class Qwen4ExpLayerExtensionMixin:
                     )
                 self.ple.forward_idle(forward_batch)
             else:
-                ple_query = (
-                    hidden_states if residual is None else hidden_states + residual
-                )
-                hidden_states = hidden_states + self.ple(
-                    ple_query, forward_batch, ple_batch
-                )
+                # The old `residual` is consumed only to form this PLE query;
+                # `mix` below creates the new residual state. Reuse the current
+                # activation for both additions to avoid two full-width tensors
+                # during long prefill.
+                if residual is not None:
+                    hidden_states.add_(residual)
+                ple_output = self.ple(hidden_states, forward_batch, ple_batch)
+                hidden_states.add_(ple_output)
 
         hidden_states, residual = self.attn_hyper_connection.mix(
             hidden_states, gate_stream=gate_stream
