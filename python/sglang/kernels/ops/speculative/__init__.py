@@ -37,6 +37,8 @@ _TRITON_KERNELS = [
     ("spec_tree", "verify_tree_greedy_func"),
     ("topk1", "draft_topk1_postprocess"),
     ("uno_tree", "build_uno_tree_proposal"),
+    ("topk1", "draft_extend_select_topk1"),
+    ("topk1", "build_chain_tree_topk1"),
     ("ragged_verify_kernels", "pad_verify_lens_to_bucket"),
     ("ragged_verify_kernels", "build_qo_indptr"),
     ("lilicorr", "lilicorr_topk_lse"),
