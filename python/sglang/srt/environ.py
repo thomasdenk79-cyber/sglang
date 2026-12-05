@@ -358,6 +358,9 @@ class Envs:
     # which always fits E4M3 (E2M1_MAX * block_scale / 6 <= 448) and halves the
     # scratch; consumers fold the descale back like an FP8 pool's k/v scale.
     SGLANG_QSA_NVFP4_SCRATCH = EnvStr("bf16")
+    # Startup: decode CSF-compressed NVFP4 weight scales with numpy instead of
+    # torch ops (byte-identical, ~3x less dispatch overhead per stream pair).
+    SGLANG_STARTUP_CSF_FAST_DECODE = EnvBool(False)
     # NVFP4 QSA decode kernel. "" (default) keeps the gather paths; "cake" runs
     # FlashInfer v0.7.4's Cake SM120 kernel on the pool in place (no scratch).
     # Needs SGLANG_QSA_CAKE_PATH (scripts/cake_qsa/build_cake_qsa_sm120.py);

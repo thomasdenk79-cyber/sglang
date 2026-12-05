@@ -968,6 +968,20 @@ def filter_safetensors_files_by_weight_name(
     return kept or hf_weights_files
 
 
+def safetensors_files_in_index(folder: str, index_file: str, pattern: str) -> List[str]:
+    """Return indexed shard paths, including shards stored below the model root."""
+    index_path = os.path.join(folder, index_file)
+    if not os.path.isfile(index_path):
+        return []
+    with open(index_path, encoding="utf-8") as f:
+        weight_map = json.load(f)["weight_map"]
+    return [
+        os.path.join(folder, shard)
+        for shard in sorted(set(weight_map.values()))
+        if fnmatch.fnmatch(shard, pattern)
+    ]
+
+
 # For models like Mistral-7B-v0.3, there are both sharded
 # safetensors files and a consolidated safetensors file.
 # Passing both of these to the weight loader functionality breaks.
