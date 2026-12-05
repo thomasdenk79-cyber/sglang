@@ -30,6 +30,7 @@ from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
 from sglang.srt.speculative.eagle_utils import (
+    _cap_vt_chain_edges,
     build_tree_kernel_efficient,
     eagle_prepare_for_verify,
     eagle_sample,
@@ -179,6 +180,8 @@ def prepare_for_draft_extend(
     widened_out_cache_loc: Optional[torch.Tensor] = None,
     widened_positions: Optional[torch.Tensor] = None,
     iteration_ids: Optional[IterationIds] = None,
+    # Kept for the donor call sites; upstream always fuses the lengths on GPU.
+    fused_lens: bool = False,
 ):
     """``iteration_ids``: the iteration's plan, whose window the draft extend
     writes again (the verify window); a widened window plans its own."""
@@ -446,6 +449,11 @@ def build_eagle_verify_input(
     num_draft_tokens: int,
     tree_mask_mode: TreeMaskMode,
     device: str,
+    chain_topk1: bool = False,
+    draft_support_probs: Optional[torch.Tensor] = None,
+    draft_support_tokens: Optional[torch.Tensor] = None,
+    vt_confidence: Optional[torch.Tensor] = None,
+    target_attn_backend=None,
 ) -> EagleVerifyInput:
     """Shared draft() tail: idle input, tree-mask build, EagleVerifyInput assembly.
 
@@ -464,7 +472,25 @@ def build_eagle_verify_input(
     # Write straight into the backend's buffer when it owns one and this batch
     # fits; an eager batch past the captured max_bs falls back to allocating.
     bs = batch.seq_lens.shape[0]
-    target_attn_backend = target_worker.model_runner.attn_backend
+    vt_lens = None
+    if vt_confidence is not None:
+        from sglang.srt.speculative.vt_kernels import compute_lengths
+
+        from sglang.srt.speculative.dl_policy import dl_hostw_enabled, dl_tau
+
+        if bs != 1 or topk != 1 or num_draft_tokens != num_steps + 1:
+            raise ValueError("VT/HOSTW requires one unpadded topk=1 draft chain")
+
+        if dl_tau() > 0:
+            from sglang.srt.speculative.vt_kernels import length_buffer
+
+            vt_lens = length_buffer(vt_confidence.device)
+            if dl_hostw_enabled():
+                vt_lens = vt_lens[:bs]
+        else:
+            vt_lens = compute_lengths(vt_confidence, num_steps)
+    if target_attn_backend is None:
+        target_attn_backend = target_worker.model_runner.attn_backend
     verify_mask = target_attn_backend.verify_mask
     if verify_mask is None:
         tree_mask_buf, mask_mode, fill_mask = None, tree_mask_mode, True
@@ -517,6 +543,7 @@ def build_eagle_verify_input(
             mask_mode,
             tree_mask_buf,
             fill_prefix_mask=fill_mask,
+            chain_topk1=chain_topk1,
         )
     (
         tree_mask,
@@ -544,6 +571,9 @@ def build_eagle_verify_input(
         draft_probs=draft_probs,
         prepared_out_cache_loc=prepared_out_cache_loc,
         prepared_mrope_positions=prepared_mrope_positions,
+        draft_support_probs=draft_support_probs,
+        draft_support_tokens=draft_support_tokens,
+        vt_lens=vt_lens,
     )
 
 
@@ -711,6 +741,9 @@ def run_eagle_verify(
             target_worker,
         )
 
+    if verify_input.draft_reserved_token_num is not None and not batch.forward_mode.is_idle() and not can_run_cuda_graph:
+        raise RuntimeError("HOSTW requires a registered target verify graph for this batch")
+
     # Cover post-prepare rebinds: draft_token, plan_stream-allocated out_cache_loc.
     record_stream_each((batch.input_ids, batch.out_cache_loc), fwd_stream)
 
@@ -742,10 +775,14 @@ def run_eagle_verify(
             ),
         )
 
-    # Must stay ahead of the target verify launch below.
+    # Must stay ahead of the target verify launch below. With VT the bitmask covers
+    # only rows 0..L, the rows acceptance can reach (same cap as eagle_sample);
+    # without VT (vt_lens None) the tree is passed through unchanged.
     host_tree = (
         HostVerifyTree.from_device(
-            verify_input.retrieve_next_token,
+            _cap_vt_chain_edges(
+                verify_input.retrieve_next_token, getattr(verify_input, "vt_lens", None)
+            ),
             verify_input.retrieve_next_sibling,
             verify_input.draft_token.view(verify_input.retrieve_next_token.shape),
         )
@@ -775,7 +812,13 @@ def run_eagle_verify(
     # The post-verify graphs skip the c128 cleanup below. They replay only rounds
     # no stage edits, so commit never cuts their accept.
     post = None
-    if post_verify_graphs is not None and not clears_c128:
+    # VT caps and draft-context ids need the eager accept path below.
+    if (
+        post_verify_graphs is not None
+        and not clears_c128
+        and getattr(verify_input, "vt_lens", None) is None
+        and not getattr(verify_input, "draft_context_vocab", False)
+    ):
         post = post_verify_graphs.run(
             batch=batch,
             verify_input=verify_input,
@@ -840,6 +883,19 @@ def run_eagle_verify(
         accept.accept_lens,
         accept.accept_index,
     )
+    context_topk_ids = None
+    if (
+        getattr(verify_input, "draft_context_vocab", False)
+        and not batch.forward_mode.is_idle()
+        and getattr(logits_output, "draft_context_topk_ids", None) is not None
+    ):
+        from sglang.srt.speculative.draft_context_vocab import select_context_topk_rows
+
+        # accept_lens includes the bonus. Gather the actual tree path before
+        # compaction, and own the IDs before a later target graph reuses them.
+        context_topk_ids = select_context_topk_rows(
+            logits_output.draft_context_topk_ids, accept_index, accept_lens
+        )
     fused_commit_outputs = predict.is_cuda and not batch.forward_mode.is_idle()
     prepared_commit_steps = prepared_draft_inputs = None
     if fused_commit_outputs and topk == 1:
@@ -874,7 +930,7 @@ def run_eagle_verify(
             batch.req_pool_indices,
             batch.seq_lens,
             accept_lens,
-            num_draft_tokens,
+            verify_input.draft_reserved_token_num or num_draft_tokens,
         )
 
     # Update mamba state for hybrid GDN models after verification
@@ -945,4 +1001,5 @@ def run_eagle_verify(
         kv_weight_version_record=forward_batch_output.kv_weight_version_record,
         extra_keep_alive_refs=[verify_forward_batch],
         prepared_draft_extend_inputs=prepared_draft_inputs,
+        draft_context_topk_ids=context_topk_ids,
     )

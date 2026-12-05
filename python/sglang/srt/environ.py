@@ -1848,6 +1848,21 @@ class Envs:
     # FlashInfer radix top-k in that verify instead of torch.topk; the FlashInfer cache
     # must already hold a built topk module, or the first call JIT-compiles it.
     SGLANG_OPT_SPEC_SPARSE_TOPK = EnvBool(False)
+    # Draft tail glue, bit-exact: no eager input copy in the draft graph, fp32 draft
+    # logits, fused draft-extend select + argmax, one-kernel chain tree (topk=1).
+    SGLANG_OPT_DRAFT_TAIL = EnvBool(False)
+    # Draft-extend position-0 confidence from the fused argmax pass instead of
+    # torch top1_prob. Needs SGLANG_OPT_DRAFT_TAIL; not bit-exact (fp32 order).
+    SGLANG_OPT_DRAFT_TAIL_FUSED_CONF = EnvBool(False)
+    # Sparse-RS draft-extend tail, bit-exact: the proposal kernel reads each request's
+    # last accepted logits row and copies its hidden row; no select_index gathers.
+    SGLANG_OPT_RS_EXTEND_TAIL = EnvBool(False)
+    # Position-0 confidence from that proposal pass instead of torch top1_prob. Needs
+    # SGLANG_OPT_RS_EXTEND_TAIL; rounding-level on p0 only (fp32 order), drafts unchanged.
+    SGLANG_OPT_RS_EXTEND_FUSED_CONF = EnvBool(False)
+    # gpu_only draft extend: prefix_lens, extend_lens and the post-write seq_lens in
+    # one launch instead of five torch ops; bit-exact. ForwardBatch.init_new unchanged.
+    SGLANG_OPT_DRAFT_EXTEND_LENS = EnvBool(False)
 
     # ===================================================================
     # Kernel development: JIT build cache, diagnostics and benchmarks
