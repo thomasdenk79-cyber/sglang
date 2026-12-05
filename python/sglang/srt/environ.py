@@ -369,6 +369,8 @@ class Envs:
     SGLANG_USE_ATTN_TP_NGRAM = EnvBool(False)
     # Select the FP8 tokenwise QSA indexer. The imported tokenwise path is not
     # currently available, so this remains opt-in and fails loudly at use.
+    # Fuse the W16 Qwen4-Exp MTP entry norms, projections, and residual add.
+    SGLANG_MTP_ENTRY_FUSED = EnvBool(False)
     SGLANG_QWEN_DSA_USE_FP8_INDEXER = EnvBool(False)
     # QSA sparse decode/verify attention via the split-K Triton kernel.
     SGLANG_OPT_TRITON_DECODE_ATTN = EnvBool(False)
@@ -1600,6 +1602,9 @@ class Envs:
     # checkpoint_weight_name_filter accepts (e.g. an MTP draft needs 3 of 206
     # shards). Requires model.safetensors.index.json; off reads every shard.
     SGLANG_STARTUP_WEIGHT_SHARD_FILTER = EnvBool(False)
+    # Startup: persist the Qwen4-Exp MTP fc_embed_table (SGLANG_MTP_EMBED_TABLE)
+    # under SGLANG_CACHE_DIR and reuse it when every input tensor matches.
+    SGLANG_STARTUP_MTP_EMBED_TABLE_CACHE = EnvBool(False)
     # Also autotune one EXTEND-shaped dummy at max_prefill_tokens during
     # warmup. Opt-in: the extra forward needs transient activation headroom
     # that small-VRAM or tightly-packed configs may not have.
@@ -1709,6 +1714,9 @@ class Envs:
     # becomes the prologue of layer L+1's attention HC mix K0. Needs the
     # combine deferred across the model loop, so it is a separate flag.
     SGLANG_HC_LAYER_APPLY_FUSED = EnvBool(False)
+    # GDN verify front, stream placement only: the MOVED combine gate forks onto the
+    # GDN alt stream after HC mix K0, and qkvz takes the alt stream so b/a launches first.
+    SGLANG_OPT_GDN_FRONT_OVERLAP = EnvBool(False)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -2125,6 +2133,14 @@ class Envs:
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
     # capacity).
     SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH = EnvBool(False)
+    # Build the MTP draft's embed_tokens / lm_head as 1-row placeholders. The
+    # EAGLE/NEXTN worker overwrites both with the target's tensors before the
+    # first forward (eagle_worker_v2.init_lm_head), so the draft's own
+    # [vocab, hidden] pair only raises the start-up peak. Off by default: the
+    # freed bytes are inside the mem_fraction_static budget, so the KV pool
+    # grows to claim them and a deployment tuned against the old (wasteful)
+    # footprint loses that much runtime headroom.
+    SGLANG_DRAFT_SKIP_VOCAB_WEIGHTS = EnvBool(False)
 
     # ===================================================================
     # Multimodal processing
