@@ -1,0 +1,13 @@
+qfuse SM120 NVFP4 decode MoE kernels, ported from
+  Lesilva/qwen38-flashnext-nvfp4-kv (https://github.com/Lesilva/qwen38-flashnext-nvfp4-kv),
+  extras/qfuse/csrc, Copyright 2026 Lesilva, Apache License 2.0.
+
+qf_moe.cu is a modified copy of serve/qwenfast/qf_moe.cu from
+  SSHdotCodes/qwen-3.8-flash-next-pro6000 @ b19f075,
+  Copyright 2026 SSHdotCodes contributors, Apache License 2.0.
+
+qf_moe_tc.cu adapts NVIDIA's SGLang PR #53370 (inkling2/moe_lowm_sm120.cuh),
+  Copyright SGLang contributors, Apache License 2.0.
+
+The kernel sources are unchanged from Lesilva main; bind.cpp drops the
+unused gemv_bf16 binding. The SGLang tree carries the Apache-2.0 license text.
