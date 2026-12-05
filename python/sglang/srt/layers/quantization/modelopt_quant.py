@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/modelopt.py
@@ -71,7 +73,12 @@ from sglang.srt.layers.quantization.utils import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import alias_or_bind_derived_param, copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
+from sglang.srt.qwen4_exp_dense_fp8 import (
+    QWEN4_EXP_DENSE_FP8_CATEGORIES,
+    parse_qwen4_exp_dense_fp8_categories,
+    select_qwen4_exp_dense_fp8_category,
+)
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_platform
 from sglang.srt.utils.common import round_up
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.device import get_cuda_version, get_device_capability, is_cuda
@@ -317,6 +324,11 @@ class ModelOptQuantConfig(QuantizationConfig):
         # MIXED_PRECISION's W4A16 sub-config.
         self.is_w4a16 = False
 
+    def _get_excluded_linear_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> LinearMethodBase:
+        return UnquantizedLinearMethod()
+
     def _get_quant_method(
         self,
         layer: torch.nn.Module,
@@ -333,7 +345,7 @@ class ModelOptQuantConfig(QuantizationConfig):
             if is_layer_skipped(
                 prefix, self.exclude_modules, self.packed_modules_mapping
             ) or self.is_layer_excluded(prefix):
-                return UnquantizedLinearMethod()
+                return self._get_excluded_linear_method(layer, prefix)
             return Linear(self)
         elif self.kv_cache_quant_algo and isinstance(layer, RadixAttention):
             return ModelOptFp8KVCacheMethod(self)
@@ -692,6 +704,58 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         )
 
 
+class Qwen4ExpDenseFp8LinearMethod(Fp8LinearMethod):
+    def __init__(
+        self, quant_config: ModelOptFp4Config, category: str, fp8_config: Fp8Config
+    ) -> None:
+        self.modelopt_quant_config = quant_config
+        self.category = category
+        super().__init__(fp8_config)
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        skip_block_quant_check: bool = False,
+        **extra_weight_attrs,
+    ) -> None:
+        super().create_weights(
+            layer=layer,
+            input_size_per_partition=input_size_per_partition,
+            output_partition_sizes=output_partition_sizes,
+            input_size=input_size,
+            output_size=output_size,
+            params_dtype=params_dtype,
+            skip_block_quant_check=skip_block_quant_check,
+            **extra_weight_attrs,
+        )
+        output_size_per_partition = sum(output_partition_sizes)
+        weight_elements = output_size_per_partition * input_size_per_partition
+        before_bytes = weight_elements * torch.empty(
+            (), dtype=params_dtype
+        ).element_size()
+        per_channel_scale = (
+            self.cutlass_fp8_supported
+            or self.use_marlin
+            or self.use_aiter_fp8_per_token
+        )
+        scale_elements = output_size_per_partition if per_channel_scale else 1
+        after_bytes = weight_elements + scale_elements * 4
+        self.modelopt_quant_config._record_qwen4_exp_dense_fp8_module(
+            category=self.category,
+            before_bytes=before_bytes,
+            after_bytes=after_bytes,
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        self.modelopt_quant_config._log_qwen4_exp_dense_fp8_summary_once()
+
+
 class ModelOptFp8KVCacheMethod(BaseKVCacheMethod):
     """
     Handles loading FP8 kv-cache scaling factors from modelopt quantized checkpoints.
@@ -1041,7 +1105,6 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
 
     def scale_encoding_of(self, prefix: str) -> Optional[str]:
         """Return the scale encoding of the closest quantized layer for prefix."""
-        # Walk up, since per-expert names (`...experts.7.gate_proj`) are not keys.
         name = prefix
         while name:
             for candidate in self._quantized_layer_prefix_candidates(name):
@@ -1098,6 +1161,14 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 "language_model.model." + prefix[len("model.language_model.") :]
             )
             candidates.append("model." + prefix[len("model.language_model.") :])
+        elif prefix.startswith("visual."):
+            # QAD checkpoints key the vision tower `model.visual.*` while some
+            # VL models (bailing_mm_v3 et al.) pass `visual.*` to get_quant_method.
+            candidates.append("model." + prefix)
+        elif prefix.startswith("model.visual."):
+            # QAD packages key the vision tower either way; the loader resolves
+            # `model.visual.*` scale names through this candidate.
+            candidates.append(prefix[len("model.") :])
         elif prefix.startswith("model."):
             # VL models such as Qwen4-Exp name the text stack `model.layers.*`
             # while ModelOpt keys it `model.language_model.layers.*`.
@@ -1159,6 +1230,25 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             }
         )
 
+    def _qwen4_exp_dense_fp8_or_unquantized(self, prefix: str) -> LinearMethodBase:
+        """Excluded (BF16) modules of mixed checkpoints honour --qwen4-exp-dense-fp8 like
+        ModelOptFp4Config does (e.g. lm_head -> per-row FP8 for the draft context vocab)."""
+        try:
+            enabled = get_model().qwen4_exp_dense_fp8
+        except Exception:
+            enabled = None
+        if enabled:
+            if not hasattr(self, "_qwen4_exp_dense_fp8_stats"):
+                self._qwen4_exp_dense_fp8_config = None
+                self._qwen4_exp_dense_fp8_stats = {}
+                self._qwen4_exp_dense_fp8_summary_logged = False
+            categories = parse_qwen4_exp_dense_fp8_categories(enabled)
+            self._qwen4_exp_dense_fp8_categories = categories
+            category = select_qwen4_exp_dense_fp8_category(prefix, categories)
+            if category is not None:
+                return self._qwen4_exp_dense_fp8_linear_method(category)
+        return UnquantizedLinearMethod()
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
@@ -1175,7 +1265,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             if is_layer_skipped(
                 prefix, self.exclude_modules, self.packed_modules_mapping
             ) or self.is_layer_excluded(prefix):
-                return UnquantizedLinearMethod()
+                return self._qwen4_exp_dense_fp8_or_unquantized(prefix)
             if quant_algo == "FP8":
                 return ModelOptFp8LinearMethod(self.fp8_config)
             if quant_algo in _BLOCK_FP8_ALGOS:
@@ -1677,6 +1767,94 @@ class ModelOptFp4Config(ModelOptQuantConfig):
                 if use_per_token_activation is None
                 else use_per_token_activation
             )
+        self._qwen4_exp_dense_fp8_config: Optional[Fp8Config] = None
+        self._qwen4_exp_dense_fp8_categories = frozenset()
+        self._qwen4_exp_dense_fp8_stats: Dict[str, List[int]] = {}
+        self._qwen4_exp_dense_fp8_summary_logged = False
+
+    def qwen4_exp_dense_fp8_category(self, prefix: str) -> Optional[str]:
+        if not self.is_checkpoint_nvfp4_serialized:
+            return None
+        if not (
+            is_layer_skipped(
+                prefix, self.exclude_modules, self.packed_modules_mapping
+            )
+            or self.is_layer_excluded(prefix)
+        ):
+            return None
+
+        enabled_categories = parse_qwen4_exp_dense_fp8_categories(
+            get_model().qwen4_exp_dense_fp8
+        )
+        self._qwen4_exp_dense_fp8_categories = enabled_categories
+        return select_qwen4_exp_dense_fp8_category(prefix, enabled_categories)
+
+    def _qwen4_exp_mtp_dense_category(self, prefix: str) -> Optional[str]:
+        """`mtp_dense` category for the non-serialized MTP draft config.
+
+        The draft registers its modules without an "mtp" prefix segment
+        (weights are remapped mtp.* -> model.*), so one is prepended for the
+        category selector's MTP rules.
+        """
+        try:
+            enabled = get_model().qwen4_exp_dense_fp8
+        except Exception:
+            return None
+        if enabled is None:
+            return None
+        enabled_categories = parse_qwen4_exp_dense_fp8_categories(enabled)
+        self._qwen4_exp_dense_fp8_categories = enabled_categories
+        if "mtp" not in prefix.split("."):
+            prefix = f"mtp.{prefix}"
+        return select_qwen4_exp_dense_fp8_category(prefix, enabled_categories)
+
+    def _qwen4_exp_dense_fp8_linear_method(self, category: str) -> LinearMethodBase:
+        if self._qwen4_exp_dense_fp8_config is None:
+            self._qwen4_exp_dense_fp8_config = Fp8Config(
+                is_checkpoint_fp8_serialized=False,
+                activation_scheme="dynamic",
+                packed_modules_mapping=self.packed_modules_mapping,
+            )
+        return Qwen4ExpDenseFp8LinearMethod(
+            quant_config=self,
+            category=category,
+            fp8_config=self._qwen4_exp_dense_fp8_config,
+        )
+
+    def _get_excluded_linear_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> LinearMethodBase:
+        category = self.qwen4_exp_dense_fp8_category(prefix)
+        if category is None:
+            return super()._get_excluded_linear_method(layer, prefix)
+        return self._qwen4_exp_dense_fp8_linear_method(category)
+
+    def _record_qwen4_exp_dense_fp8_module(
+        self, category: str, before_bytes: int, after_bytes: int
+    ) -> None:
+        stats = self._qwen4_exp_dense_fp8_stats.setdefault(category, [0, 0, 0])
+        stats[0] += 1
+        stats[1] += before_bytes
+        stats[2] += after_bytes
+
+    def _log_qwen4_exp_dense_fp8_summary_once(self) -> None:
+        if self._qwen4_exp_dense_fp8_summary_logged:
+            return
+        self._qwen4_exp_dense_fp8_summary_logged = True
+        for category in QWEN4_EXP_DENSE_FP8_CATEGORIES:
+            if category not in self._qwen4_exp_dense_fp8_categories:
+                continue
+            modules, before_bytes, after_bytes = self._qwen4_exp_dense_fp8_stats.get(
+                category, [0, 0, 0]
+            )
+            logger.info(
+                "Qwen4-Exp dense FP8 category=%s modules=%d "
+                "weight_bytes_before=%d weight_bytes_after=%d",
+                category,
+                modules,
+                before_bytes,
+                after_bytes,
+            )
 
     @classmethod
     def override_quantization_method(cls, hf_quant_config, user_quant):
@@ -1866,7 +2044,17 @@ class ModelOptFp4Config(ModelOptQuantConfig):
 
         if not self.is_checkpoint_nvfp4_serialized:
             if isinstance(layer, (LinearBase, ParallelLMHead)):
-                # Load-time quantization applies only to MoE weights.
+                # Load-time quantization applies only to MoE weights -- except
+                # the opt-in Qwen4-Exp `mtp_dense` category: the in-model MTP
+                # draft is built with a non-serialized modelopt_fp4 config
+                # (--speculative-draft-model-quantization modelopt_fp4), so
+                # its dense projections would otherwise stay BF16 cuBLAS.
+                if isinstance(layer, LinearBase) and getattr(
+                    self, "_qwen4_exp_mtp_draft", False
+                ):
+                    category = self._qwen4_exp_mtp_dense_category(prefix)
+                    if category is not None:
+                        return self._qwen4_exp_dense_fp8_linear_method(category)
                 return UnquantizedLinearMethod()
             if isinstance(layer, FusedMoE):
                 if self.is_layer_excluded(prefix):
@@ -1884,6 +2072,17 @@ class ModelOptFp4Config(ModelOptQuantConfig):
             ),
             Moe=ModelOptNvFp4FusedMoEMethod,
         )
+
+
+def qwen4_exp_dense_fp8_quant_config(
+    quant_config: Optional[QuantizationConfig], prefix: str, category: str
+) -> Optional[QuantizationConfig]:
+    if not isinstance(quant_config, ModelOptFp4Config):
+        return None
+    if get_model().qwen4_exp_dense_fp8 is None:
+        return None
+    selected_category = quant_config.qwen4_exp_dense_fp8_category(prefix)
+    return quant_config if selected_category == category else None
 
 
 class HybridFp8NvFp4Config(Fp8Config):
@@ -3645,3 +3844,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             f"Unsupported moe_runner_backend for NVFP4 MoE: {moe_runner_backend}. "
             "Use --moe-runner-backend flashinfer_cutlass instead."
         )
+
+
+# Mixed checkpoints reuse the Qwen4-Exp dense-FP8 helpers of ModelOptFp4Config.
+for _name in (
+    "_qwen4_exp_dense_fp8_linear_method",
+    "_record_qwen4_exp_dense_fp8_module",
+    "_log_qwen4_exp_dense_fp8_summary_once",
+):
+    setattr(ModelOptMixedPrecisionConfig, _name, getattr(ModelOptFp4Config, _name))

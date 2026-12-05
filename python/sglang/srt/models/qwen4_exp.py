@@ -76,7 +76,10 @@ from sglang.srt.layers.ple_host_table import (
     make_ple_file_rss_trimmer,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.layers.quantization.modelopt_quant import (
+    ModelOptMixedPrecisionConfig,
+    qwen4_exp_dense_fp8_quant_config,
+)
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedEmbeddingMethod,
     register_gfx950_unquantized_gemm_shapes,
@@ -2047,6 +2050,15 @@ def _has_ple(layer_id, config) -> bool:
     return (layer_id + 1) in config.ple_layer_ids
 
 
+def _can_defer_hc_to_next_layer(config, layer_id, *, pp_size, start_layer, end_layer) -> bool:
+    next_layer_id = layer_id + 1
+    return (
+        next_layer_id < int(config.num_hidden_layers)
+        and next_layer_id not in config.ple_layer_ids
+        and (pp_size == 1 or start_layer <= next_layer_id < end_layer)
+    )
+
+
 def _shards_rows_over_cp(forward_batch: ForwardBatch) -> bool:
     """A CP extend under CP-TP group sharing: every layer runs on this rank's
     zigzag token rows, and the GDN and the PLE gather the sequence in global
@@ -2175,15 +2187,52 @@ class Qwen4ExpLayerExtensionMixin:
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
         )
+        layer_prefix = prefix.replace(".linear_attn", "").replace(
+            ".self_attn", ""
+        )
+        attn_hc_prefix = (
+            f"{layer_prefix}.attn_hyper_connection"
+            if layer_prefix
+            else "attn_hyper_connection"
+        )
+        mlp_hc_prefix = (
+            f"{layer_prefix}.mlp_hyper_connection"
+            if layer_prefix
+            else "mlp_hyper_connection"
+        )
+        # H2: may this layer's MoE combine be deferred into the next layer's
+        # attention mix? The next layer has to exist, remain in this pipeline
+        # stage, and must not run a PLE -- the PLE query reads the combined
+        # residual, so the apply cannot move past it.
+        self._hc_defer_to_next_layer = _can_defer_hc_to_next_layer(
+            config,
+            layer_id,
+            pp_size=get_parallel().pp_size,
+            start_layer=getattr(self, "start_layer", 0),
+            end_layer=getattr(self, "end_layer", int(config.num_hidden_layers)),
+        )
+
         self.attn_hyper_connection = GatedResidual(
             hc_config,
             use_mix=True,
             use_combine=True,
+            quant_config=qwen4_exp_dense_fp8_quant_config(
+                quant_config,
+                f"{attn_hc_prefix}.input_mix_weight_down",
+                "hyper_connection",
+            ),
+            prefix=attn_hc_prefix,
         )
         self.mlp_hyper_connection = GatedResidual(
             hc_config,
             use_mix=True,
             use_combine=True,
+            quant_config=qwen4_exp_dense_fp8_quant_config(
+                quant_config,
+                f"{mlp_hc_prefix}.input_mix_weight_down",
+                "hyper_connection",
+            ),
+            prefix=mlp_hc_prefix,
         )
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
@@ -2675,8 +2724,22 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
         )
+        mixer_prefix = (
+            f"{prefix}.hyper_connection_mixer"
+            if prefix
+            else "hyper_connection_mixer"
+        )
         self.hyper_connection_mixer = (
-            GatedResidual(hc_config, use_combine=False)
+            GatedResidual(
+                hc_config,
+                use_combine=False,
+                quant_config=qwen4_exp_dense_fp8_quant_config(
+                    quant_config,
+                    f"{mixer_prefix}.input_mix_weight_down",
+                    "hyper_connection",
+                ),
+                prefix=mixer_prefix,
+            )
             if self.pp_group.is_last_rank
             else PPMissingLayer()
         )
