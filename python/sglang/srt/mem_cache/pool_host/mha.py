@@ -69,9 +69,21 @@ if _is_npu:
 logger = logging.getLogger(__name__)
 
 
+def is_qsa_nvfp4_kv_pool(pool) -> bool:
+    """Whether ``pool`` (or its full-attention child) stores QSA NVFP4 KV."""
+    from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+        QSANVFP4KVCacheMethod,
+    )
+
+    pool = getattr(pool, "full_kv_pool", pool)
+    return isinstance(getattr(pool, "quant_method", None), QSANVFP4KVCacheMethod)
+
+
 class MHATokenToKVPoolHost(HostKVCache):
     device_pool: MHATokenToKVPool | None = None
     mtp_draft_device_pools: tuple[MHATokenToKVPool, ...] = ()
+    # Plain host rows hold logical head_dim elements and no block scales.
+    carries_qsa_nvfp4_rows: bool = False
 
     def __init__(
         self,
@@ -87,6 +99,15 @@ class MHATokenToKVPoolHost(HostKVCache):
         mtp_draft_device_pools: Sequence[MHATokenToKVPool] = (),
         pool_label: str = "kv",
     ):
+        if not self.carries_qsa_nvfp4_rows and any(
+            is_qsa_nvfp4_kv_pool(pool) for pool in (device_pool, *mtp_draft_device_pools)
+        ):
+            # A plain host copy would truncate the packed FP4 rows and drop
+            # their token-linear block scales.
+            raise ValueError(
+                f"{pool_label}: {type(self).__name__} cannot mirror QSA NVFP4 KV; "
+                "its packed rows and block scales need the NVFP4 host pools."
+            )
         self.mtp_draft_device_pools = tuple(mtp_draft_device_pools)
         self.target_layer_num = device_pool.layer_num
         super().__init__(

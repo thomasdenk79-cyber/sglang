@@ -288,5 +288,56 @@ class TestHostPoolGroup(CustomTestCase):
         self.assertEqual(group.available_size(PoolName.SWA), 2)
 
 
+class TestQSANVFP4HostFailClosed(CustomTestCase):
+    """A plain MHA host copy would drop QSA NVFP4 block scales."""
+
+    def _nvfp4_pool(self):
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            QSANVFP4KVCacheMethod,
+        )
+
+        return MHATokenToKVPool(
+            size=32,
+            page_size=16,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=32,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+            quant_method=QSANVFP4KVCacheMethod(num_layers=1, device="cpu"),
+        )
+
+    def _host(self, device_pool, **kwargs):
+        return MHATokenToKVPoolHost(
+            device_pool=device_pool,
+            host_to_device_ratio=2.0,
+            host_size=0,
+            page_size=16,
+            layout="layer_first",
+            pin_memory=False,
+            device="cpu",
+            **kwargs,
+        )
+
+    def test_rejects_nvfp4_target_pool(self):
+        with self.assertRaisesRegex(ValueError, "QSA NVFP4"):
+            self._host(self._nvfp4_pool())
+
+    def test_rejects_nvfp4_mtp_draft_pool(self):
+        plain = MHATokenToKVPool(
+            size=32,
+            page_size=16,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=32,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        with self.assertRaisesRegex(ValueError, "QSA NVFP4"):
+            self._host(plain, mtp_draft_device_pools=(self._nvfp4_pool(),))
+
+
 if __name__ == "__main__":
     unittest.main()
