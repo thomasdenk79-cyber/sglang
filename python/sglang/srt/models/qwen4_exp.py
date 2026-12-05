@@ -122,6 +122,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     linear_attn_parallel_group,
 )
+from sglang.srt.speculative.vt_policy import validate_environment
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
@@ -136,6 +137,9 @@ _use_aiter = use_aiter()
 
 if _is_npu:
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
+
+_VT_TAU = validate_environment()
+
 
 def _copy_ple_rows_threaded(dst, src, pool, num_threads):
     num_rows = dst.shape[0]
