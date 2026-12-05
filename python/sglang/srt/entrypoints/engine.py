@@ -1271,6 +1271,10 @@ class Engine(EngineScoreMixin, EngineBase):
         scheduler_init_result, scheduler_procs = cls._launch_scheduler_processes(
             server_args, port_args, run_scheduler_process_func, **launch_kwargs
         )
+        if os.environ.get("SGLANG_IMPORT_GC_OFF", "0") == "1":
+            # The launcher's imports ran with GC off; the first pass after this
+            # collects their garbage while the scheduler boots.
+            gc.enable()
         scheduler_init_result.engine_info_bootstrap_server = (
             engine_info_bootstrap_server
         )
