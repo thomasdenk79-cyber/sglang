@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import torch
@@ -8,6 +10,8 @@ from sglang.kernels.ops.attention.linear.fused_gdn_gating import _gdn_gating_val
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.kernels.triton_pdl import PDL, pdl_trigger, pdl_wait
+
 
 _is_hip = is_hip()
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
@@ -181,8 +185,12 @@ def fused_qkvzba_split_reshape_cat_contiguous_kernel(
     HEAD_QK: tl.constexpr,
     HEAD_V: tl.constexpr,
     V_POW2: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     i_bs, i_qk = tl.program_id(0), tl.program_id(1)
+    # Pure split/copy of the fused qkvz/ba GEMV output: every load is dependent,
+    # so the wait goes first and PDL only buys the scheduling ramp.
+    pdl_wait(USE_PDL)
 
     V_PER_GROUP: tl.constexpr = NUM_HEADS_V // NUM_HEADS_QK
 
@@ -270,6 +278,8 @@ def fused_qkvzba_split_reshape_cat_contiguous_kernel(
         blk_a_st_ptr = a + i_bs * NUM_HEADS_V + i_qk * V_PER_GROUP + i
         tl.store(blk_a_st_ptr, tl.load(blk_a_ptr))
 
+    pdl_trigger(USE_PDL)
+
 
 def fused_qkvzba_split_reshape_cat_contiguous(
     mixed_qkvz,
@@ -278,6 +288,8 @@ def fused_qkvzba_split_reshape_cat_contiguous(
     num_heads_v,
     head_qk,
     head_v,
+    out_a=None,
+    out_b=None,
 ):
     """Fused split/reshape/cat for CONTIGUOUS input format (Qwen3.5).
 
@@ -290,6 +302,10 @@ def fused_qkvzba_split_reshape_cat_contiguous(
         z: [num_v_heads, head_v]
         b: [num_v_heads]
         a: [num_v_heads]
+
+    ``out_a`` / ``out_b`` let the caller own the a/b destination (the RecoverSSM
+    stash slice, SGLANG_GDN_AB_STASH_DIRECT=1) so the kernel writes it in place
+    of a fresh allocation; the stored values are unchanged.
     """
     batch, seq_len = mixed_qkvz.shape[0], 1
     qkv_dim_t = num_heads_qk * head_qk * 2 + num_heads_v * head_v
@@ -303,12 +319,23 @@ def fused_qkvzba_split_reshape_cat_contiguous(
         dtype=mixed_qkvz.dtype,
         device=mixed_qkvz.device,
     )
-    b = torch.empty(
-        [batch * seq_len, num_heads_v],
-        dtype=mixed_ba.dtype,
-        device=mixed_ba.device,
-    )
-    a = torch.empty_like(b)
+    ba_shape = [batch * seq_len, num_heads_v]
+
+    def _ba_out(out):
+        if out is None:
+            return torch.empty(
+                ba_shape, dtype=mixed_ba.dtype, device=mixed_ba.device
+            )
+        assert (
+            list(out.shape) == ba_shape
+            and out.dtype == mixed_ba.dtype
+            and out.device == mixed_ba.device
+            and out.is_contiguous()
+        ), f"gdn split out= must be a contiguous {ba_shape} {mixed_ba.dtype} tensor"
+        return out
+
+    b = _ba_out(out_b)
+    a = _ba_out(out_a)
     if _is_hip and batch * seq_len == 0:
         return mixed_qkv, z, b, a
     v_per_group = num_heads_v // num_heads_qk
@@ -337,6 +364,8 @@ def fused_qkvzba_split_reshape_cat_contiguous(
         head_qk,
         head_v,
         V_POW2=(v_per_group & (v_per_group - 1)) == 0,
+        USE_PDL=PDL,
+        launch_pdl=PDL,
         num_warps=num_warps,
         num_stages=3,
     )
