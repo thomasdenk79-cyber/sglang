@@ -2204,5 +2204,64 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             self.assertEqual(planner._get_c2_state_fixed_bytes(2), 64 * 2 * 512 * 4)
 
 
+class TestQsaNVFP4SizingSelection(unittest.TestCase):
+    def test_qsa_pool_uses_qsa_quant_method_without_dequant_workspace(self):
+        from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"]),
+            head_dim=256,
+            v_head_dim=256,
+            get_num_kv_heads=lambda *args: 2,
+        )
+        kvc = SimpleNamespace(
+            model_config=model_config,
+            kv_cache_dtype=object(),
+            kv_cache_dtype_str="nvfp4",
+            modelslim_cache_layout=None,
+            use_mla_backend=False,
+            server_args=SimpleNamespace(enable_hisparse=True),
+            device="cpu",
+            page_size=1,
+            kv_shard_size=1,
+        )
+        quant = MagicMock()
+        quant.compute_cell_size.return_value = 123
+        cfg = object.__new__(DefaultPoolConfigurator)
+        with (
+            get_parallel().override(attn_tp_size=1, attn_dcp_size=1),
+            patch("torch._utils._element_size", return_value=1),
+            patch(
+                "sglang.srt.model_executor.pool_configurator.is_float4_e2m1fn_x2",
+                return_value=True,
+            ),
+            patch.object(cfg, "_compute_qsa_cell_size", return_value=0),
+            patch(
+                "sglang.srt.layers.attention.qsa.config.is_qwen_qsa",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.fp4_kv_cache_quant_method.resolve_kv_cache_quant",
+                return_value="nvfp4",
+            ),
+            patch(
+                "sglang.srt.layers.quantization.fp4_kv_cache_quant_method.get_qsa_kv_cache_quant_method",
+                return_value=quant,
+            ) as qsa_factory,
+            patch(
+                "sglang.srt.layers.quantization.fp4_kv_cache_quant_method.get_kv_cache_quant_method"
+            ) as generic_factory,
+        ):
+            self.assertEqual(cfg._compute_cell_size(kvc, num_layers=12), 123)
+        qsa_factory.assert_called_once_with(
+            "nvfp4", num_layers=12, device="cpu", page_size=1
+        )
+        generic_factory.assert_not_called()
+        quant.configure_attention_backends_from_server_args.assert_called_once_with(
+            kvc.server_args
+        )
+        quant.compute_cell_size.assert_called_once_with(2, 256, 12, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
