@@ -1,3 +1,5 @@
+# Modified by aiueo52 for flash-next-fast (2026); see MODIFICATIONS.md.
+
 from __future__ import annotations
 
 import logging
@@ -54,6 +56,7 @@ class L2Transfer(NamedTuple):
     # Controller ids -> the rows the device pool indexes (a unified sub-pool's
     # id space); None when they index it as they are.
     device_translate: Optional[Callable[[torch.Tensor], torch.Tensor]] = None
+    is_mamba: bool = False
 
 
 class TransferCompletion(NamedTuple):
@@ -222,6 +225,7 @@ class L2TransferEngine:
         transfer_layer_id_max: int,
         start_event=None,
         on_layer_done=None,
+        mamba_done=None,
     ) -> TransferCompletion:
         stream = (
             device_module.current_stream()
@@ -234,31 +238,52 @@ class L2TransferEngine:
         ):
             primary = transfers[0] if transfers else None
             delay_cycles = envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get()
-            for layer_id in range(transfer_layer_id_max):
-                if delay_cycles:
-                    torch.cuda._sleep(delay_cycles)
-                for transfer in transfers:
-                    local_layer_id = (
-                        transfer.layer_mapper(layer_id)
-                        if transfer.layer_mapper is not None
-                        else layer_id
+            phases = ((transfers, None),)
+            if mamba_done is not None:
+                # Mamba copies first, so a batch can wait for them alone.
+                mamba = [t for t in transfers if t.is_mamba]
+                remaining = [t for t in transfers if not t.is_mamba]
+                phases = ((mamba, mamba_done), (remaining, None))
+            for phase_transfers, phase_done in phases:
+                # Slot siblings are consumed outside the layer-local getters.
+                for transfer in phase_transfers:
+                    load_slot_siblings = getattr(
+                        transfer.host_pool, "load_slot_siblings_to_device", None
                     )
-                    if local_layer_id is None or (
-                        transfer is not primary
-                        and transfer.layer_mapper is None
-                        and layer_id >= transfer.host_pool.layer_num
-                    ):
-                        continue
-                    transfer.host_pool.load_to_device_per_layer_physical(
-                        transfer.device_pool,
-                        transfer.host_indices,
-                        transfer.device_indices,
-                        local_layer_id,
-                        self.io_backend,
-                        is_draft=transfer.is_draft,
-                    )
-                if on_layer_done is not None:
-                    on_layer_done(layer_id)
+                    if load_slot_siblings is not None:
+                        load_slot_siblings(
+                            transfer.device_pool,
+                            transfer.host_indices,
+                            transfer.device_indices,
+                            self.io_backend,
+                        )
+                for layer_id in range(transfer_layer_id_max):
+                    if delay_cycles:
+                        torch.cuda._sleep(delay_cycles)
+                    for transfer in phase_transfers:
+                        local_layer_id = (
+                            transfer.layer_mapper(layer_id)
+                            if transfer.layer_mapper is not None
+                            else layer_id
+                        )
+                        if local_layer_id is None or (
+                            transfer is not primary
+                            and transfer.layer_mapper is None
+                            and layer_id >= transfer.host_pool.layer_num
+                        ):
+                            continue
+                        transfer.host_pool.load_to_device_per_layer_physical(
+                            transfer.device_pool,
+                            transfer.host_indices,
+                            transfer.device_indices,
+                            local_layer_id,
+                            self.io_backend,
+                            is_draft=transfer.is_draft,
+                        )
+                    if phase_done is None and on_layer_done is not None:
+                        on_layer_done(layer_id)
+                if phase_done is not None:
+                    phase_done.record()
         return completion
 
     @staticmethod
