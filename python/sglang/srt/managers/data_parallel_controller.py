@@ -35,6 +35,7 @@ from sglang.srt.elastic_ep.topology import (
     physical_ep_size_to_dp_size,
     validate_matching_attention_topology,
 )
+from sglang._front_timing import front_phase
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
 from sglang.srt.managers.io_struct import (
@@ -859,6 +860,7 @@ class DataParallelController:
                             numa_utils.configure_subprocess(server_args, gpu_id),
                         ):
                             proc.start()
+                            front_phase("spawn_scheduler", child_pid=proc.pid)
                         self.scheduler_procs.append(proc)
                 scheduler_pipe_readers.append(reader)
 

@@ -6,6 +6,7 @@ from typing import List, Optional
 import torch
 import torch.distributed as dist
 
+from sglang._front_timing import front_phase
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
     maybe_init_shared_mooncake_transfer_engine,
@@ -117,6 +118,7 @@ def init_parallel_runtime(
     get_foundry_adapter().before_parallel_init(device)
 
     tic = time.perf_counter()
+    front_phase("init_torch_distributed_begin")
     logger.info("Init parallel begin.")
 
     # NPU: install transfer_to_npu to route torch.cuda.* to torch.npu.*
