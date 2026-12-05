@@ -1337,26 +1337,29 @@ def fused_topk(
         # ===== END TO BE REFACTORED ====
         elif _is_cuda or use_rocm_triton:
             # Unified Triton router (subsumes the AOT topk_softmax CUDA kernel).
-            from sglang.kernels.ops.moe import moe_router_softmax_fast as _rfast
+            if _router_fast_topk:
+                from sglang.kernels.ops.moe import moe_router_softmax_fast as _rfast
+
+                zero_bias = _get_zero_bias(
+                    gating_output.shape[1], gating_output.device
+                )
+                if _rfast.covered(gating_output, zero_bias, topk):
+                    topk_weights, topk_ids = _rfast.route_softmax_fast(
+                        gating_output, zero_bias, topk, renormalize=renormalize
+                    )
+                    return topk_weights, topk_ids
+
             from sglang.kernels.ops.moe.moe_fused_gate import (
                 moe_fused_gate as _jit_moe_fused_gate,
             )
 
-            zero_bias = _get_zero_bias(
-                gating_output.shape[1], gating_output.device
+            topk_weights, topk_ids = _jit_moe_fused_gate(
+                gating_output,
+                None,
+                topk,
+                scoring_func="softmax",
+                renormalize=renormalize,
             )
-            if _router_fast_topk and _rfast.covered(gating_output, zero_bias, topk):
-                topk_weights, topk_ids = _rfast.route_softmax_fast(
-                    gating_output, zero_bias, topk, renormalize=renormalize
-                )
-            else:
-                topk_weights, topk_ids = _jit_moe_fused_gate(
-                    gating_output,
-                    None,
-                    topk,
-                    scoring_func="softmax",
-                    renormalize=renormalize,
-                )
         else:
             topk_softmax(
                 topk_weights,
