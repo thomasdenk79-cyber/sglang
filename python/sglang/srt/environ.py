@@ -418,6 +418,11 @@ class Envs:
     SGLANG_MOE_STAGED_H2D_SLOT_MB = EnvInt(64)
     SGLANG_MOE_STAGED_H2D_SLOTS = EnvInt(8)
     SGLANG_PLE_COPY_THREADS = EnvInt(0)
+    # Freeze the objects alive at target load begin and keep the cyclic GC off
+    # while the bulk plan is built (each full pass walked the whole import heap, ~0.5 s).
+    SGLANG_LOAD_GC_FREEZE = EnvBool(False)
+    # Log each GC pass >= 50 ms in the scheduler from target load begin (measuring only).
+    SGLANG_BOOT_GC_TRACE = EnvBool(False)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)
     # Copy rank-local MoE slices into independent CPU storage before H2D when
@@ -468,6 +473,7 @@ class Envs:
     # Logging
     # ===================================================================
     SGLANG_LOG_GC = EnvBool(False)
+    SGLANG_GRAPH_GC_COLLECT = EnvStr("")
     SGLANG_LOG_FORWARD_ITERS = EnvBool(False)
     SGLANG_LOG_DECODE_GRAPH_KEY = EnvBool(False)
     SGLANG_LOG_MS = EnvBool(False)
@@ -1646,6 +1652,10 @@ class Envs:
     SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE = EnvInt(4096)
     SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE = EnvInt(2048)
     SGLANG_FLASHINFER_AUTOTUNE_CACHE = EnvBool(True)
+    # Startup: when the tactic cache above loads cleanly, run the autotune
+    # dummy forwards in replay mode (no profiling). Shapes the cache does not
+    # cover fall back to the default tactic until the next tuning run.
+    SGLANG_STARTUP_AUTOTUNE_REPLAY = EnvBool(False)
     # Startup: read only the safetensors shards that hold weights the model's
     # checkpoint_weight_name_filter accepts (e.g. an MTP draft needs 3 of 206
     # shards). Requires model.safetensors.index.json; off reads every shard.
@@ -1739,9 +1749,14 @@ class Envs:
     # Let the channel-wise masked DeepGEMM path use the JIT kernel that fuses
     # SiLU+Mul with per-token fp8 quantization; set to 0 to fall back to Triton.
     SGLANG_SAIL_SILU_MUL_MASKED_QUANT_FP8_CHANNEL_CUDA = EnvBool(True)
+    # Enable the allowlisted low-M BF16 Split-K GEMM path on Blackwell. Shapes
+    # outside the measured allowlist continue to use CuTe DSL/cuBLAS.
+    SGLANG_ENABLE_BF16_SPLITK_GEMM = EnvBool(True)
     # Route decode-size HC mix through the fused CuTe split-K GEMM pair
     # instead of the persistent Triton mix.
     SGLANG_HC_MIX_CUDA = EnvBool(True)
+    # Log each distinct (m, n, k) the BF16 GEMM dispatch sees (allowlist tuning).
+    SGLANG_BF16_GEMM_LOG_SHAPES = EnvBool(False)
     # Split the HC combine gate dot across CTAs instead of one CTA per row.
     SGLANG_HC_COMBINE_SPLIT = EnvBool(True)
     # Compute the HC combine gate at mix time instead of after the block, so
@@ -1812,6 +1827,7 @@ class Envs:
     # Everything here is a developer knob for working ON kernels -- building
     # them, inspecting what the compiler produced, and benchmarking them. Flags
     # that select a kernel in production live with their own feature instead.
+    SGLANG_CUTE_DSL_PERSIST = EnvBool(False)
     # JIT kernel build cache. None = unset, resolving to ~/.cache/sglang/jit;
     # point it at a persistent mount to share builds across CI jobs.
     SGLANG_JIT_CACHE_DIR = EnvStr(None)
