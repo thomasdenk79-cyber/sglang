@@ -353,6 +353,11 @@ class Envs:
     # Shard the Qwen4-Exp PLE n-gram embedding within each attention-TP group
     # instead of gathering DP tokens for a global-TP lookup.
     SGLANG_USE_ATTN_TP_NGRAM = EnvBool(False)
+    # NVFP4 QSA KV: dtype of the scratch the dequantizing gathers write. bf16
+    # (default) keeps the true values. fp8 stores value / (6 * global_scale),
+    # which always fits E4M3 (E2M1_MAX * block_scale / 6 <= 448) and halves the
+    # scratch; consumers fold the descale back like an FP8 pool's k/v scale.
+    SGLANG_QSA_NVFP4_SCRATCH = EnvStr("bf16")
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)

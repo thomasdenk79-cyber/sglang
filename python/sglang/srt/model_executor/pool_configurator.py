@@ -718,6 +718,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             if is_float4_e2m1fn_x2(kv_cache_dtype):
                 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
                     get_kv_cache_quant_method,
+                    get_qsa_kv_cache_quant_method,
                     resolve_kv_cache_quant,
                 )
 
@@ -726,7 +727,16 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     raise ValueError(
                         "FP4 storage dtype requires an explicit KV recipe name."
                     )
-                quant_method = get_kv_cache_quant_method(
+                from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+                # QSA NVFP4 pools have no dequant workspace: the QSA gathers
+                # dequantize rows (QSANVFP4KVCacheMethod).
+                factory = (
+                    get_qsa_kv_cache_quant_method
+                    if is_qwen_qsa(model_config.hf_config)
+                    else get_kv_cache_quant_method
+                )
+                quant_method = factory(
                     quant_name,
                     num_layers=effective_num_layers,
                     device=kvc.device,

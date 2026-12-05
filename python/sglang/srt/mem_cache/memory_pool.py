@@ -3459,7 +3459,11 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         )
 
     def _quantized_scales(self, global_layer_id: int, k_scale, v_scale):
-        if k_scale is None and hasattr(self.quant_method, "k_scales_gpu"):
+        # Hybrid pools forward a default float 1.0; a host scalar would force a
+        # pageable H2D copy per write, which CUDA graph capture rejects.
+        if not isinstance(k_scale, torch.Tensor) and hasattr(
+            self.quant_method, "k_scales_gpu"
+        ):
             k_scale = self.quant_method.k_scales_gpu[
                 global_layer_id : global_layer_id + 1
             ]
