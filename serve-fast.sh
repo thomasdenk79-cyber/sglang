@@ -422,6 +422,22 @@ case "${HB_BUNDLE2:-1}" in
 esac
 export TARGET_MODEL
 
+# U2-A10 single fraction source. serve-local.sh is the only emitter of
+# --mem-fraction-static; wa passes its resolved value in through MEM_FRACTION
+# (see the wa branch of the final case) and refuses caller overrides here, so
+# a launch cannot end up with the REF-era double flag (the live control at
+# 071fe46 carried 0.96 plus 0.916066945607 with argparse last-wins). The
+# pattern covers the option name, every unambiguous argparse abbreviation and
+# both spaced and =-joined forms; no other server option starts with --mem.
+if [ "$PROFILE" = wa ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      --mem*)
+        echo "[serve-fast] wa: $arg conflicts with the single fraction source; set WA_MEM_FRACTION (base) instead, serve-fast subtracts DISPLAY_RESERVE_GB/GPU_MEMORY_GB once and hands the resolved value to serve-local.sh via MEM_FRACTION" >&2
+        exit 2 ;;
+    esac
+  done
+fi
 
 [ "$PROFILE" = wa ] && [ "${CONTEXT_LENGTH:-0}" -gt 262144 ] && WA_MEM_FRACTION="${WA_LONG_MEM_FRACTION:-0.96}"
 # Reserve is GiB; use the last effective fraction, just as the measured launcher did.
@@ -480,7 +496,7 @@ case "$PROFILE" in
   w4)    MEM_FRACTION="${MEM_FRACTION:-${W4_MEM_FRACTION:-0.935}}" exec "$REPO/serve-local.sh" "${COMMON[@]}" "$@" ;;
   w8)    MAMBA_SLOTS="${MAMBA_SLOTS:-10}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-num-steps 7 --speculative-num-draft-tokens 8 "$@" ;;
   w16)   MAMBA_SLOTS="${MAMBA_SLOTS:-10}" SGLANG_SHARED_GATEUP_FUSED="${W16_GATEUP:-0}" SGLANG_ROUTER_GEMV="${W16_ROUTER:-1}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-num-steps 15 --speculative-num-draft-tokens 16 --mem-fraction-static "${W16_MEM_FRACTION:-0.93}" "$@" ;;
-  wa)    SGLANG_ADAPTIVE_STEP_A="${SGLANG_ADAPTIVE_STEP_A:-7.943}" SGLANG_ADAPTIVE_STEP_B="${SGLANG_ADAPTIVE_STEP_B:-0.5554}" SGLANG_ADAPTIVE_TARGET_AUTOTUNE="${SGLANG_ADAPTIVE_TARGET_AUTOTUNE:-1}" SGLANG_ADAPTIVE_POLICY="${SGLANG_ADAPTIVE_POLICY:-confidence}" MAMBA_SLOTS="${MAMBA_SLOTS:-$WA_SLOTS}" SGLANG_SHARED_GATEUP_FUSED="${W16_GATEUP:-0}" SGLANG_ROUTER_GEMV="${W16_ROUTER:-1}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-num-steps 15 --speculative-num-draft-tokens 16 --mem-fraction-static "$WA_EFFECTIVE_MEM_FRACTION" --speculative-adaptive --speculative-adaptive-config "${ADAPTIVE_CONFIG:-$WA_DEFAULT_CONFIG}" "$@" ;;
+  wa)    SGLANG_ADAPTIVE_STEP_A="${SGLANG_ADAPTIVE_STEP_A:-7.943}" SGLANG_ADAPTIVE_STEP_B="${SGLANG_ADAPTIVE_STEP_B:-0.5554}" SGLANG_ADAPTIVE_TARGET_AUTOTUNE="${SGLANG_ADAPTIVE_TARGET_AUTOTUNE:-1}" SGLANG_ADAPTIVE_POLICY="${SGLANG_ADAPTIVE_POLICY:-confidence}" MAMBA_SLOTS="${MAMBA_SLOTS:-$WA_SLOTS}" SGLANG_SHARED_GATEUP_FUSED="${W16_GATEUP:-0}" SGLANG_ROUTER_GEMV="${W16_ROUTER:-1}" MEM_FRACTION="$WA_EFFECTIVE_MEM_FRACTION" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-num-steps 15 --speculative-num-draft-tokens 16 --speculative-adaptive --speculative-adaptive-config "${ADAPTIVE_CONFIG:-$WA_DEFAULT_CONFIG}" "$@" ;;
   ngram) MAMBA_SLOTS="${MAMBA_SLOTS:-10}" exec "$REPO/serve-local.sh" "${COMMON[@]}" --speculative-algorithm NGRAM_CHAIN --speculative-num-steps 15 --speculative-num-draft-tokens 16 "$@" ;;
   *) echo "usage: $0 {w4|w8|w16|wa|ngram} [extra sglang args]" >&2; exit 2 ;;
 esac
