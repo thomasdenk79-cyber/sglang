@@ -10,6 +10,10 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
+class _WeakrefableBackend:
+    pass
+
+
 class _FakeEvent:
     """Minimal torch.cuda.Event stand-in: no CUDA, explicit state control."""
 
@@ -31,13 +35,13 @@ class _FakeEvent:
 class TestPbRecoveryFence(CustomTestCase):
     def test_register_keeps_pending_and_drops_finished_dead_owner(self):
         pool = SimpleNamespace()
-        backend_a = SimpleNamespace()
+        backend_a = _WeakrefableBackend()
         done_dead = _FakeEvent(ready=True)
         pb_recovery_fence.register_recovery_event(pool, backend_a, done_dead)
         # Dead owner + finished event: the next registration must prune it.
         del backend_a
         pending = _FakeEvent(ready=False)
-        backend_b = object()
+        backend_b = _WeakrefableBackend()
         pb_recovery_fence.register_recovery_event(pool, backend_b, pending)
 
         entries = pool._pb_recovery_events
@@ -48,7 +52,7 @@ class TestPbRecoveryFence(CustomTestCase):
 
     def test_wait_fences_pending_event_once_and_skips_ready(self):
         pool = SimpleNamespace()
-        backend = object()
+        backend = _WeakrefableBackend()
         pending = _FakeEvent(ready=False)
         ready = _FakeEvent(ready=True)
         pb_recovery_fence.register_recovery_event(pool, backend, pending)
@@ -65,7 +69,7 @@ class TestPbRecoveryFence(CustomTestCase):
 
     def test_host_fence_synchronizes_instead_of_stream_wait(self):
         pool = SimpleNamespace()
-        backend = object()
+        backend = _WeakrefableBackend()
         pending = _FakeEvent(ready=False)
         pb_recovery_fence.register_recovery_event(pool, backend, pending)
 
