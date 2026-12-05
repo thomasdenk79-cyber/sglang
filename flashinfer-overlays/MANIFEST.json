@@ -1,0 +1,65 @@
+{
+  "image_id": "13a05020f335",
+  "sm": "120f",
+  "trees": {
+    "vt": {
+      "files": {
+        "data/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh": {
+          "sha256": "5d6c396256f372ae8cb6e6070ac4bf7571101b27ec932005ee19574e54ab197b",
+          "wheel_sha256": "12d66a1edf632683351edf497fe6c9010ef5d454d9f17687a885770f00e585df"
+        },
+        "data/csrc/fused_moe/cutlass_backend/flashinfer_cutlass_fused_moe_binding.cu": {
+          "sha256": "2056941de7639e01ee60d8c509c34dc4988c458c7ce85e0d341926b67116e3a5",
+          "wheel_sha256": "607267599d58f21807ecffa54c0a7dde111e9ea0dd40ce15f5abe318d2fa9ddc"
+        },
+        "data/csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h": {
+          "sha256": "8706152892f8dd3177f677daa82bed17a4e83a10dbe9f38e2e60046ef8d4e954",
+          "wheel_sha256": "1a993e3b5b15fb56b4436c7709aac346d0c236cd86eaf18ffa2a99b1b15c37ca"
+        },
+        "fused_moe/core.py": {
+          "sha256": "72e6bf6faa5b98a98f69c13775b77dcf212cdb08b8a11d22c9d79167041554b4",
+          "wheel_sha256": "c1170d4734cd1474ce2e50de8af35aa393164b00c3ae1ac1265b9644835465e8"
+        },
+        "fused_moe/tactic_rows_policy.py": {
+          "sha256": "7267dc02cdaacd949644853b51346a50ba9057e3285eaf8799776c15219469fc",
+          "wheel_sha256": "added"
+        },
+        "jit/fused_moe.py": {
+          "sha256": "e1646a5d61181bf85192236f7cbad2c9f07f9b69d84e00d7ac3f7a3056919430",
+          "wheel_sha256": "6923f4f85250b408efb6d4dd975222b0fb8e1908c444b918466595db684562d3"
+        }
+      },
+      "tree_sha256": "be9e97d98bbe7c05077d029f6ccb9e616e2a3e4934ee5d1326325fd84f9fd31b"
+    },
+    "vtoea": {
+      "files": {
+        "data/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh": {
+          "sha256": "b1d27202733cccb4b32c4246727cc8df04cc392989ac7af6e1156b89c0e2f6f3",
+          "wheel_sha256": "12d66a1edf632683351edf497fe6c9010ef5d454d9f17687a885770f00e585df"
+        },
+        "data/csrc/fused_moe/cutlass_backend/flashinfer_cutlass_fused_moe_binding.cu": {
+          "sha256": "f100e8235db2a916c52262d5390f50fa793b938d1eed2b3a7562f520172a6000",
+          "wheel_sha256": "607267599d58f21807ecffa54c0a7dde111e9ea0dd40ce15f5abe318d2fa9ddc"
+        },
+        "data/csrc/nv_internal/tensorrt_llm/kernels/cutlass_kernels/include/moe_kernels.h": {
+          "sha256": "fca41daa7f98fb1ae38260b0dbdb604d47e217da1533a56f6a478fa9efadbd50",
+          "wheel_sha256": "1a993e3b5b15fb56b4436c7709aac346d0c236cd86eaf18ffa2a99b1b15c37ca"
+        },
+        "fused_moe/core.py": {
+          "sha256": "b78ea6515856e9498352e34c26b3996b515287a822ef93f4ed22dfabe74d14f5",
+          "wheel_sha256": "c1170d4734cd1474ce2e50de8af35aa393164b00c3ae1ac1265b9644835465e8"
+        },
+        "fused_moe/tactic_rows_policy.py": {
+          "sha256": "7267dc02cdaacd949644853b51346a50ba9057e3285eaf8799776c15219469fc",
+          "wheel_sha256": "added"
+        },
+        "jit/fused_moe.py": {
+          "sha256": "dbacf42bedf197fd494caea38663ecf5193908e699e405ff2d378760fcc08e5e",
+          "wheel_sha256": "6923f4f85250b408efb6d4dd975222b0fb8e1908c444b918466595db684562d3"
+        }
+      },
+      "tree_sha256": "20164adc67c5400ea470f0069c2b4b388b47c0225bcd70f6ff84293bf69ac058"
+    }
+  },
+  "version": "0.7.5.post1"
+}
