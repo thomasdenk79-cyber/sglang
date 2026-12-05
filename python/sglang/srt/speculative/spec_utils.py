@@ -36,7 +36,10 @@ from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import built_megakernel
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.cp.base import disable_cp_strategy
-from sglang.srt.managers.schedule_batch import set_mamba_track_indices_from_reqs
+from sglang.srt.managers.schedule_batch import (
+    mamba_lazy_spec_in_window,
+    set_mamba_track_indices_from_reqs,
+)
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.runtime_context import (
@@ -319,6 +322,61 @@ def scatter_draft_probs_to_target_vocab(
     # index_copy_ accepts the 1-D vocabulary map directly.
     out.index_copy_(-1, hot_token_id, draft_probs.to(torch.float32))
     return out
+
+
+RS_DRAFT_TOPK = envs.SGLANG_RS_DRAFT_TOPK.get()
+RS_DRAFT_TEMP_SCALE = envs.SGLANG_RS_DRAFT_TEMP_SCALE.get()
+RS_DRAFT_ONEHOT_ABOVE = envs.SGLANG_RS_DRAFT_ONEHOT_ABOVE.get()
+RS_GREEDY_FAST = envs.SGLANG_RS_GREEDY_FAST.get()
+RS_BLOCK_VERIFY = envs.SGLANG_RS_BLOCK_VERIFY.get()
+SPEC_MIN_P = envs.SGLANG_SPEC_MIN_P.get()
+SPEC_SPARSE_VERIFY = envs.SGLANG_OPT_SPEC_SPARSE_VERIFY.get()
+SPEC_SPARSE_RS = envs.SGLANG_OPT_SPEC_SPARSE_RS.get()
+SPEC_SPARSE_TOPK = envs.SGLANG_OPT_SPEC_SPARSE_TOPK.get()
+
+
+def sample_draft_proposal_truncated(
+    next_token_logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    k_cap: int,
+    min_ps: Optional[torch.Tensor] = None,
+):
+    """Leviathan draft proposal on a truncated support.
+
+    q is softmax(logits / T) restricted to the k_cap largest draft logits, then
+    to the request's own top-k and top-p (the filters the verify applies to p),
+    renormalised. Any q keeps the verify lossless as long as X ~ q and that same
+    q reaches the verify; truncating like p only moves q's mass off tokens p can
+    never emit, which raises sum(min(p, q)). A greedy request (top_k == 1) gets
+    q one-hot on the draft argmax, i.e. the ordinary greedy chain.
+
+    Returns (q on the support (bs, K), support ids (bs, K) in the draft vocab,
+    q(X) (bs, 1), X (bs, 1) in the draft vocab); K = min(k_cap, draft vocab).
+    """
+    k = min(k_cap, next_token_logits.shape[-1])
+    top_logits, top_ids = torch.topk(next_token_logits.float(), k, dim=-1)
+    weights = torch.exp((top_logits - top_logits[:, :1]) / temperatures)
+    ranks = torch.arange(k, device=weights.device)
+    top_ks = top_ks.unsqueeze(1)
+    # top_k <= 0 (the draft graph's capture-time filler) means no top-k.
+    weights = weights * ((ranks < top_ks) | (top_ks <= 0))
+    probs = weights / weights.sum(dim=-1, keepdim=True)
+    # Keep the shortest prefix reaching top_p (exclusive cumsum < top_p), the
+    # same rule top_p_renorm_prob applies to p; rank 0 always survives.
+    exclusive = torch.cumsum(probs, dim=-1) - probs
+    probs = probs * (exclusive < top_ps.unsqueeze(1))
+    if min_ps is not None:
+        # Column 0 is the row max (sorted, and never masked above).
+        probs = probs * (probs >= probs[:, :1] * min_ps.unsqueeze(1))
+    probs = probs / probs.sum(dim=-1, keepdim=True)
+    # X ~ probs by the exponential race (Gumbel-max); zero-mass slots score 0
+    # and rank 0 always has mass, so they are never drawn.
+    race = torch.empty_like(probs).exponential_(1.0)
+    race.clamp_min_(torch.finfo(torch.float32).tiny)
+    pick = (probs / race).argmax(dim=-1, keepdim=True)
+    return probs, top_ids, probs.gather(1, pick), top_ids.gather(1, pick)
 
 
 # Simulate acceptance length for benchmarking purposes
@@ -907,6 +965,37 @@ _VERIFY_TRACK_INDICES: Optional[VerifyTrackIndices] = (
 )
 
 
+def _recover_ssm_track_unreachable(batch: ScheduleBatch) -> bool:
+    """Whether RecoverSSM may drop this verify's mamba-track plan entirely.
+
+    RecoverSSM (``--gdn-mtp-cache-mode none``) caches no intermediate h, so its
+    interval checkpoint is a second full per-GDN-layer recovery sweep rather
+    than a scatter out of a cache (see
+    ``HybridLinearAttnBackend._no_cache_mtp_recompute``). When no request can
+    reach a track boundary this step that sweep only refolds h_0 into the
+    reserved discard slot, so dropping the plan lets the commit path skip both
+    it and its conv counterpart. Only RecoverSSM opts in: the other modes
+    checkpoint with a scatter whose cost does not scale with the layer count.
+
+    Reuses ``mamba_lazy_spec_in_window``, whose 2x draft-token window absorbs
+    ``kv_committed_len`` lagging the device ``seq_lens`` under overlap. True
+    therefore means a crossing is *impossible* this step, never merely absent,
+    so a real checkpoint can never be skipped -- which is what keeps this
+    consistent with the independently computed ping-pong advance in
+    ``BatchResultProcessor._mamba_check_track_boundary``.
+    """
+    if get_exec().mamba.gdn_mtp_cache_mode != "none":
+        return False
+    max_draft_tokens = max_speculative_num_draft_tokens()
+    if max_draft_tokens is None:
+        return False
+    mamba_track_interval = get_exec().mamba.mamba_track_interval
+    return not any(
+        mamba_lazy_spec_in_window(req, mamba_track_interval, max_draft_tokens)
+        for req in batch.reqs
+    )
+
+
 def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
     """Rebuild mamba track indices from reqs before a TARGET_VERIFY forward.
 
@@ -918,11 +1007,21 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
 
     Lazy: gather the positions planned by mamba_lazy_spec_prepare. Runs
     inside forward isolation, so it must not mutate req/pool state.
+
+    RecoverSSM: leave the plan unset on steps where no crossing is reachable,
+    which elides a whole per-GDN-layer boundary recovery sweep.
     """
     if not get_exec().mamba.enable_mamba_extra_buffer:
         return
     if not batch.token_to_kv_pool_allocator.state.tracks_decode_state:
         batch.mamba_track_indices = batch.mamba_track_mask = None
+        return
+    if _recover_ssm_track_unreachable(batch):
+        # Cleared explicitly: a plan built for an earlier step would otherwise
+        # survive here and re-arm the boundary sweep against stale slots.
+        batch.mamba_track_indices = None
+        batch.mamba_track_mask = None
+        batch.mamba_track_seqlens = None
         return
     track_positions = None
     if get_exec().mamba.enable_mamba_extra_buffer_lazy:
@@ -966,7 +1065,7 @@ def _verify_commit_step_indices(
             else 0
         )
         return fused_commit_track_indices(
-            accept_index,
+            accept_index.contiguous(),
             accept_lens,
             batch.seq_lens if track_grid > 0 else None,
             draft_token_num,
