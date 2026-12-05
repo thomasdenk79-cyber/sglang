@@ -40,6 +40,7 @@ from typing import (
     Union,
 )
 
+from sglang._front_timing import front_phase
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -649,6 +650,7 @@ class Scheduler(
 
         # Init tokenizer
         self.init_tokenizer()
+        front_phase("tokenizer_processor_done")
 
         # Init moe config and GEMM config (FP8 GEMM, etc.)
         self.init_moe_gemm_config()
@@ -7888,6 +7890,7 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
+    front_phase("child_imports_done")
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.
