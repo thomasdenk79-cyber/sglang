@@ -548,11 +548,10 @@ class TestQSANVFP4Recipe(CustomTestCase):
         from sglang.srt.layers.attention.qsa.nvfp4_kv import E2M1_MAX, FP8_E4M3_MAX
         from sglang.srt.layers.quantization.kvfp4_tensor import (
             E2M1_MAX as QUANT_E2M1_MAX,
-            MAX_BLOCK_SCALE_FP8,
         )
 
         self.assertEqual(E2M1_MAX, QUANT_E2M1_MAX)
-        self.assertEqual(FP8_E4M3_MAX, MAX_BLOCK_SCALE_FP8)
+        self.assertEqual(FP8_E4M3_MAX, torch.finfo(torch.float8_e4m3fn).max)
 
 
 if __name__ == "__main__":

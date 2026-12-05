@@ -1702,6 +1702,25 @@ class TestKV4Compatibility(unittest.TestCase):
         return ServerArgs(model_path="dummy", kv_cache_dtype="nvfp4", **overrides)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    def test_qwen_qsa_nvfp4_uses_protected_compatibility_branch(self):
+        args = self._make_nvfp4_args()
+        with (
+            patch(
+                "sglang.srt.arg_groups.kv_cache_hook._is_qwen_qsa_model",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.arg_groups.kv_cache_hook._check_qsa_kv4_compatibility"
+            ) as check_qsa,
+            patch(
+                "sglang.srt.arg_groups.kv_cache_hook.get_platform"
+            ) as platform,
+        ):
+            handle_kv4_compatibility(args)
+        check_qsa.assert_called_once()
+        platform.assert_not_called()
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_prefill_kv_dequant_dtype_selects_native_backends_on_sm100(self):
         args = self._make_unrouted_nvfp4_args(prefill_kv_cache_dequant_dtype="nvfp4")
         handle_nvfp4_prefill_kv_dequant_dtype(args)
