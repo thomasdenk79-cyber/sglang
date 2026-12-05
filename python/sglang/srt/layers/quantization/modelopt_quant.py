@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -2988,12 +2989,19 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             )
 
             weight_loader = make_nvfp4_megamoe_weight_loader(layer, weight_loader)
+        tier_experts = layer.num_local_experts
+        if os.environ.get("SGLANG_EXPERT_TIER_K", "0") != "0":
+            from sglang.srt.layers.moe.expert_tier import integration
+
+            if integration.is_tier_layer(layer):
+                integration.validate_layer(layer)
+                tier_experts = integration.configured_k()
         # GEMM 1
         num_shards = 2 if layer.moe_runner_config.is_gated else 1
 
         w13_weight = ModelWeightParameter(
             data=torch.empty(
-                layer.num_local_experts,
+                tier_experts,
                 num_shards * intermediate_size_per_partition,
                 # 2 fp4 items are packed in the input dimension
                 hidden_size // 2,
@@ -3008,7 +3016,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         # GEMM 2
         w2_weight = ModelWeightParameter(
             data=torch.empty(
-                layer.num_local_experts,
+                tier_experts,
                 hidden_size,
                 # 2 fp4 items are packed in the input dimension
                 intermediate_size_per_partition // 2,
@@ -3022,7 +3030,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
         w13_weight_scale = ModelWeightParameter(
             data=torch.empty(
-                layer.num_local_experts,
+                tier_experts,
                 num_shards * intermediate_size_per_partition,
                 hidden_size // self.quant_config.group_size,
                 dtype=weight_scale_dtype,
@@ -3052,7 +3060,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
         w2_weight_scale = ModelWeightParameter(
             data=torch.empty(
-                layer.num_local_experts,
+                tier_experts,
                 hidden_size,
                 intermediate_size_per_partition // self.quant_config.group_size,
                 dtype=weight_scale_dtype,
@@ -3588,6 +3596,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 if layer._cutedsl_wrapper is not None:
                     refresh_cutedsl_standard_scales_for_weight_update(layer)
 
+        if os.environ.get("SGLANG_EXPERT_TIER_K", "0") != "0":
+            from sglang.srt.layers.moe.expert_tier import integration
+
+            if integration.is_tier_layer(layer):
+                integration.finalize_layer(layer)
+
     @property
     def load_up_proj_weight_first(self) -> bool:
         # Only weights and block scales follow the kernel's physical row order;
@@ -3838,6 +3852,11 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 swiglu_limit=swiglu_limit,
                 apply_routed_scaling_factor=False,
             )
+            if os.environ.get("SGLANG_EXPERT_TIER_K", "0") != "0":
+                from sglang.srt.layers.moe.expert_tier import integration
+
+                if integration.is_tier_layer(layer):
+                    integration.apply_quant_info(layer, quant_info)
             return self.runner.run(dispatch_output, quant_info)
 
         raise NotImplementedError(

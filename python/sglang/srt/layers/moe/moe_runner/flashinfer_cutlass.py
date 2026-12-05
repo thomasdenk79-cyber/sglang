@@ -99,6 +99,7 @@ class FlashInferCutlassMoeQuantInfo(MoeQuantInfo):
     swiglu_limit: Optional[torch.Tensor] = None
     apply_routed_scaling_factor: bool = True
     pair_w2_weight: Optional[torch.Tensor] = None
+    expert_tier: object = None
 
 
 def materialize_swiglu_params_for_cutlass(
@@ -387,6 +388,18 @@ def _run_flashinfer_cutlass(
     w13_weight = quant_info.w13_weight
     w2_weight = quant_info.w2_weight
     quant_scales = quant_info.quant_scales
+    if quant_info.expert_tier is not None:
+        from sglang.srt.layers.moe.expert_tier import integration
+
+        topk_ids, w13_weight, w2_weight, quant_scales = integration.route(
+            quant_info.expert_tier,
+            topk_ids,
+            w13_weight,
+            w2_weight,
+            quant_scales,
+            hidden=x if x_sf is None else None,
+            topk_weights=topk_weights,
+        )
     if quant_info.quant_type == "fp4":
         w13_weight = w13_weight.view(torch.long)
         w2_weight = w2_weight.view(torch.long)
@@ -404,6 +417,7 @@ def _run_flashinfer_cutlass(
         gates = {
             "gated_silu": runner_config.is_gated and runner_config.activation == "silu",
             "tp_ep_1": runner_config.moe_ep_size == runner_config.moe_tp_size == 1,
+            "no_tier": quant_info.expert_tier is None,
             "no_swiglu_params": quant_info.swiglu_alpha is None
             and quant_info.swiglu_beta is None
             and quant_info.swiglu_limit is None,
