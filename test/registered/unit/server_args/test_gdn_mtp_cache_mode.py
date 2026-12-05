@@ -86,6 +86,21 @@ class TestValidateGdnMtpCacheMode(CustomTestCase):
         self.assertIn("--gdn-mtp-cache-mode=none requires a linear draft chain", msg)
         self.assertIn("--speculative-eagle-topk=2", msg)
 
+    def test_none_mode_rejects_nonpositive_topk(self):
+        # The chain guard accepts only unset or 1: a truthiness shortcut would
+        # let 0 through, and negatives are no draft chain at all. Both reuse the
+        # pinned chain-error contract with the offending value echoed.
+        for topk in (0, -1):
+            with self.subTest(topk=topk):
+                sa = make_server_args(speculative_eagle_topk=topk)
+                with self.assertRaises(ValueError) as cm:
+                    sa._validate_gdn_mtp_cache_mode()
+                msg = str(cm.exception)
+                self.assertIn(
+                    "--gdn-mtp-cache-mode=none requires a linear draft chain", msg
+                )
+                self.assertIn(f"--speculative-eagle-topk={topk}", msg)
+
     def test_none_mode_allows_linear_draft_chain(self):
         for topk in (None, 1):
             with self.subTest(topk=topk):
