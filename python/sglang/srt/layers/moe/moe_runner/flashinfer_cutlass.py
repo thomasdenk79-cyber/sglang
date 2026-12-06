@@ -196,6 +196,22 @@ def _flashinfer_cutlass_fused_moe():
     return cutlass_fused_moe, ActivationType
 
 
+def _call_cutlass_moe_with_oom_retry(call, /, **kwargs):
+    """Return cached-allocator slack to a first-time CUTLASS workspace allocation."""
+    try:
+        return call(**kwargs)
+    except torch.cuda.OutOfMemoryError:
+        # Retrying inside graph capture would record a different operation sequence.
+        if torch.cuda.is_current_stream_capturing():
+            raise
+        logger.warning(
+            "FlashInfer CUTLASS MoE workspace allocation failed; emptying the "
+            "CUDA caching allocator and retrying once"
+        )
+        torch.cuda.empty_cache()
+        return call(**kwargs)
+
+
 # Matches the default tune_max_num_tokens of FlashInfer's cutlass_fused_moe.
 _FLASHINFER_DEFAULT_TUNE_MAX_NUM_TOKENS = 8192
 
@@ -452,7 +468,8 @@ def _run_flashinfer_cutlass(
                 reason = "cutlass:shape"
         _trace_donor_sm120(x.shape[0], reason)
 
-    output = flashinfer_cutlass_fused_moe(
+    output = _call_cutlass_moe_with_oom_retry(
+        flashinfer_cutlass_fused_moe,
         output=output,
         input=x,
         token_selected_experts=topk_ids.to(torch.int),
@@ -666,7 +683,8 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
     ):
         out = torch.empty(x.shape[0], out_hidden, dtype=output_dtype, device=x.device)
 
-    flashinfer_cutlass_fused_moe(
+    _call_cutlass_moe_with_oom_retry(
+        flashinfer_cutlass_fused_moe,
         input=x,
         token_selected_experts=topk_ids.to(torch.int32),
         token_final_scales=topk_weights,
