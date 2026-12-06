@@ -6,11 +6,67 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
+from sglang.srt.models.qwen4_exp_mtp import (
+    Qwen4ExpForCausalLMMTP,
+    _is_draft_vocab_weight,
+    mtp_draft_prefetch_filter,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestQwen4ExpMTPVocabFilter(CustomTestCase):
+    def test_target_vocab_names_target_the_shared_placeholder(self):
+        for name in (
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+            "lm_head.weight",
+            "model.language_model.lm_head.weight",
+            "mtp.embed_tokens.weight",
+            "mtp.shared_head.head.weight",
+        ):
+            self.assertTrue(_is_draft_vocab_weight(name), name)
+
+    def test_non_vocab_model_weights_remain_eligible(self):
+        for name in (
+            "model.layers.0.self_attn.q_proj.weight",
+            "mtp.layers.0.self_attn.q_proj.weight",
+            "mtp.fc.weight",
+        ):
+            self.assertFalse(_is_draft_vocab_weight(name), name)
+
+    def test_prefetch_filter_rejects_target_embedding_when_shared(self):
+        with patch("sglang.srt.models.qwen4_exp_mtp._draft_vocab_weights_are_shared", return_value=True):
+            accepts = mtp_draft_prefetch_filter()
+        self.assertFalse(accepts("model.embed_tokens.weight"))
+        self.assertFalse(accepts("mtp.shared_head.head.weight"))
+        self.assertTrue(accepts("mtp.fc.weight"))
+
+    def test_load_weights_never_copies_vocab_into_shared_placeholder(self):
+        head = Qwen4ExpForCausalLMMTP.__new__(Qwen4ExpForCausalLMMTP)
+        torch.nn.Module.__init__(head)
+        head.skip_vocab_weights = True
+        forwarded = []
+
+        def capture(_self, weights, _is_mtp):
+            forwarded.extend(name for name, _ in weights)
+            return None
+
+        batch = iter(
+            (
+                ("model.embed_tokens.weight", torch.empty(16, 8)),
+                ("mtp.fc.weight", torch.empty(8, 8)),
+            )
+        )
+        with patch(
+            "sglang.srt.models.qwen3_5_mtp.Qwen3_5ForCausalLMMTP.load_weights",
+            autospec=True,
+            side_effect=capture,
+        ):
+            head.load_weights(batch)
+        self.assertEqual(forwarded, ["mtp.fc.weight"])
 
 
 class TestQwen4ExpMTPRuntimeContext(CustomTestCase):
