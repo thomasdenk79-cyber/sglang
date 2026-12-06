@@ -137,44 +137,57 @@ def _captured_tune_max_num_tokens(run_site, num_tokens):
 
 
 class TestCutlassMoeOomRetry(CustomTestCase):
-    def test_releases_cached_memory_and_retries_once(self):
-        call = mock.Mock(side_effect=[MemoryError("CUDA out of memory"), 7])
+    def test_splits_token_rows_after_workspace_oom(self):
+        output = torch.zeros(4, 2)
+
+        def call(**kwargs):
+            rows = kwargs["input"].shape[0]
+            if rows == 4:
+                raise MemoryError("CUDA out of memory")
+            kwargs["output"].copy_(kwargs["token_final_scales"][:, :2])
+            return [kwargs["output"]]
+
+        scales = torch.arange(8, dtype=torch.float32).reshape(4, 2)
         with (
             mock.patch("torch.cuda.is_current_stream_capturing", return_value=False),
             mock.patch("torch.cuda.empty_cache") as empty_cache,
         ):
-            self.assertEqual(_call_cutlass_moe_with_oom_retry(call, rows=4), 7)
+            result = _call_cutlass_moe_with_oom_retry(
+                call,
+                input=torch.zeros(4, 3),
+                output=output,
+                token_final_scales=scales,
+            )
 
-        self.assertEqual(call.call_count, 2)
-        call.assert_called_with(rows=4)
+        self.assertIs(result[0], output)
+        torch.testing.assert_close(output, scales)
         empty_cache.assert_called_once_with()
 
-    def test_second_oom_and_host_memory_error_are_not_swallowed(self):
-        cuda_call = mock.Mock(
-            side_effect=[
-                torch.cuda.OutOfMemoryError("workspace"),
-                torch.cuda.OutOfMemoryError("workspace"),
-            ]
-        )
+    def test_unsplittable_oom_and_host_memory_error_propagate(self):
+        cuda_call = mock.Mock(side_effect=torch.cuda.OutOfMemoryError("workspace"))
         with (
             mock.patch("torch.cuda.is_current_stream_capturing", return_value=False),
-            mock.patch("torch.cuda.empty_cache"),
+            mock.patch("torch.cuda.empty_cache") as empty_cache,
         ):
             with self.assertRaises(torch.cuda.OutOfMemoryError):
-                _call_cutlass_moe_with_oom_retry(cuda_call)
-        self.assertEqual(cuda_call.call_count, 2)
+                _call_cutlass_moe_with_oom_retry(
+                    cuda_call,
+                    input=torch.zeros(1, 2),
+                    output=torch.zeros(1, 2),
+                )
+        empty_cache.assert_not_called()
 
         host_call = mock.Mock(side_effect=MemoryError("host allocation"))
         with self.assertRaisesRegex(MemoryError, "host allocation"):
             _call_cutlass_moe_with_oom_retry(host_call)
         host_call.assert_called_once_with()
 
-    def test_never_retries_during_cuda_graph_capture(self):
+    def test_never_splits_during_cuda_graph_capture(self):
         call = mock.Mock(side_effect=torch.cuda.OutOfMemoryError("workspace"))
         with mock.patch("torch.cuda.is_current_stream_capturing", return_value=True):
             with self.assertRaises(torch.cuda.OutOfMemoryError):
-                _call_cutlass_moe_with_oom_retry(call, rows=4)
-        call.assert_called_once_with(rows=4)
+                _call_cutlass_moe_with_oom_retry(call, input=torch.zeros(4, 2))
+        call.assert_called_once()
 
 
 class TestCutlassMoeTuneMaxNumTokens(CustomTestCase):
