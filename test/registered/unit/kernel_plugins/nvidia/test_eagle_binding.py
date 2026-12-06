@@ -950,6 +950,31 @@ class TestSpecRelayBypass(CustomTestCase):
         self.assertEqual(draft_input.bonus_tokens.dtype, torch.int64)
         self.assertEqual(draft_input.bonus_tokens.tolist(), [7, 8])
 
+    def test_sparse_support_buffer_is_initialized_when_it_first_appears(self):
+        future_map = overlap_utils.FutureMap.__new__(overlap_utils.FutureMap)
+        future_map.req_pool_size = 8
+        future_map.device = torch.device("cpu")
+        future_map.need_topk = False
+        future_map.need_hidden_states = False
+        future_map.spec_algo = SimpleNamespace(is_some=lambda: False)
+        future_map.topk_p_buf = None
+        future_map.topk_index_buf = None
+        future_map.hidden_states_buf = None
+        future_map.draft_probs_buf = None
+        future_map.draft_support_probs_buf = None
+        future_map.draft_support_tokens_buf = None
+
+        cold = overlap_utils.RelayPayload(bonus_tokens=torch.tensor([7]))
+        future_map._maybe_init_forward_bufs(cold)
+        self.assertIsNone(future_map.draft_support_probs_buf)
+
+        warm = overlap_utils.RelayPayload.from_draft_input(
+            self._draft_input(torch.tensor([2, 5]))
+        )
+        future_map._maybe_init_forward_bufs(warm)
+        self.assertEqual(future_map.draft_support_probs_buf.shape, (8, 2))
+        self.assertEqual(future_map.draft_support_tokens_buf.shape, (8, 2))
+
     def test_changed_batch_relays_sparse_support_by_request_index(self):
         future_map = self._future_map()
         future_map.req_pool_size = 8
@@ -995,11 +1020,18 @@ class TestSpecRelayBypass(CustomTestCase):
             resolved.draft_support_tokens, published.draft_support_tokens[1:]
         )
 
+        bonus_only = overlap_utils.RelayPayload(bonus_tokens=published.bonus_tokens[1:])
+        future_map._stash(torch.tensor([5]), bonus_only)
+        torch.testing.assert_close(
+            future_map.draft_support_probs_buf[5], published.draft_support_probs[1]
+        )
+
         cold = overlap_utils.RelayPayload(
             bonus_tokens=published.bonus_tokens[1:],
             topk_p=published.topk_p[1:],
             topk_index=published.topk_index[1:],
             hidden_states=published.hidden_states[1:],
+            relay_draft_support=True,
         )
         future_map._stash(torch.tensor([5]), cold)
         self.assertEqual(future_map.draft_support_probs_buf[5].count_nonzero(), 0)
