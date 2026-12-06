@@ -158,6 +158,7 @@ class TestCutlassMoeOomRetry(CustomTestCase):
                 input=torch.zeros(4, 3),
                 output=output,
                 input_sf=torch.arange(20).reshape(5, 4),
+                token_selected_experts=torch.zeros(4, 2, dtype=torch.int32),
                 token_final_scales=scales,
             )
 
@@ -178,6 +179,17 @@ class TestCutlassMoeOomRetry(CustomTestCase):
                     output=torch.zeros(1, 2),
                 )
         empty_cache.assert_not_called()
+
+        vt_call = mock.Mock(side_effect=MemoryError("CUDA out of memory"))
+        with mock.patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            with self.assertRaisesRegex(MemoryError, "CUDA out of memory"):
+                _call_cutlass_moe_with_oom_retry(
+                    vt_call,
+                    input=torch.zeros(4, 2),
+                    output=torch.zeros(4, 2),
+                    vt_lens=torch.tensor([2, 2]),
+                )
+        self.assertEqual(vt_call.call_count, 1)
 
         host_call = mock.Mock(side_effect=MemoryError("host allocation"))
         with self.assertRaisesRegex(MemoryError, "host allocation"):
