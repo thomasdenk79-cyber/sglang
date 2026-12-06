@@ -197,11 +197,19 @@ def _flashinfer_cutlass_fused_moe():
 
 
 def _call_cutlass_moe_with_oom_retry(call, /, **kwargs):
-    """Return cached-allocator slack to a first-time CUTLASS workspace allocation."""
+    """Return allocator slack when CUTLASS fails before a first MoE launch."""
     try:
         return call(**kwargs)
-    except torch.cuda.OutOfMemoryError:
-        # Retrying inside graph capture would record a different operation sequence.
+    except (torch.cuda.OutOfMemoryError, MemoryError) as exc:
+        # TVM/FFI may translate CUDA OOM to plain MemoryError. Do not retry a
+        # host allocation failure or an error from some other source.
+        if not isinstance(
+            exc, torch.cuda.OutOfMemoryError
+        ) and "CUDA out of memory" not in str(exc):
+            raise
+        # The observed failure is FusedMoeRunner::getWorkspaceInfo, before runMoe
+        # can mutate the caller-owned output. Retrying during graph capture would
+        # also record an illegal operation sequence.
         if torch.cuda.is_current_stream_capturing():
             raise
         logger.warning(
