@@ -433,8 +433,8 @@ class TestQSANVFP4FP8Scratch(CustomTestCase):
             .to(DEVICE)
         )
         indices = torch.randint(
-            0, 30, (total_q, topk), generator=gen, device=DEVICE
-        ).to(torch.int32)
+            0, 30, (total_q, topk), generator=gen
+        ).to(device=DEVICE, dtype=torch.int32)
 
         def pack(k_g_, v_g_, dt):
             return pack_qsa_prefill_kv_nvfp4(
