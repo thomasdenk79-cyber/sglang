@@ -140,18 +140,9 @@ def _is_draft_vocab_weight(name: str) -> bool:
     # the one-row allocation. Restrict this to vocab tables; other model.* MTP
     # weights still use the normal loader path.
     return (
-        name in {
-            "model.embed_tokens.weight",
-            "model.language_model.embed_tokens.weight",
-            "lm_head.weight",
-            "model.language_model.lm_head.weight",
-        }
-        or "mtp" in name
-        and (
-            name.endswith("embed_tokens.weight")
-            or name.endswith("lm_head.weight")
-            or "shared_head.head" in name
-        )
+        name.endswith("embed_tokens.weight")
+        or name.endswith("lm_head.weight")
+        or "shared_head.head" in name
     )
 
 
