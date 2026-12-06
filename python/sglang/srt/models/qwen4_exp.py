@@ -2679,7 +2679,26 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         prefix: str = "",
         is_nextn: bool = False,
     ) -> None:
+        if _VT_TAU > 0:
+            from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+            if (
+                get_parallel().tp_size != 1
+                or get_parallel().pp_size != 1
+                or get_parallel().attn_dp_size != 1
+                or not get_moe_a2a_backend().is_none()
+                or not get_moe_runner_backend().is_flashinfer_cutlass()
+                or quant_config is None
+                or quant_config.get_name() not in ("modelopt_fp4", "modelopt_mixed")
+            ):
+                raise ValueError("VT requires single-GPU Qwen4-Exp NVFP4 FlashInfer CUTLASS")
         super().__init__(config, quant_config, prefix, is_nextn)
+        if _VT_TAU > 0:
+            from sglang.srt.speculative.vt_kernels import length_buffer
+
+            # Allocate before capture: an initialization fill inside the target
+            # graph would otherwise reset the runtime cap on every replay.
+            self._vt_lengths = length_buffer(self.embed_tokens.weight.device)
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.has_ple = any(
