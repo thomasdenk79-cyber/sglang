@@ -133,13 +133,25 @@ def _build_with_placeholder_vocab_weight(build: Callable[[], nn.Module]) -> nn.M
 
 
 def _is_draft_vocab_weight(name: str) -> bool:
-    """Checkpoint tensors that would target a placeholder (see above)."""
-    if "mtp" not in name:
-        return False
+    """Checkpoint tensors that would target a shared draft vocab table."""
+    # A draft loader sees the checkpoint's target vocab names as well as names
+    # under the optional ``mtp.`` branch. The target's embedding is shared into
+    # the placeholder by set_embed_and_head later, so it must not be copied into
+    # the one-row allocation. Restrict this to vocab tables; other model.* MTP
+    # weights still use the normal loader path.
     return (
-        name.endswith("embed_tokens.weight")
-        or name.endswith("lm_head.weight")
-        or "shared_head.head" in name
+        name in {
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+            "lm_head.weight",
+            "model.language_model.lm_head.weight",
+        }
+        or "mtp" in name
+        and (
+            name.endswith("embed_tokens.weight")
+            or name.endswith("lm_head.weight")
+            or "shared_head.head" in name
+        )
     )
 
 
