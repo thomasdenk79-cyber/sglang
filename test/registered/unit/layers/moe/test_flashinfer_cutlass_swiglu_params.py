@@ -9,6 +9,7 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
     FlashInferCutlassMoeQuantInfo,
     FlashInferCutlassMxfp4MoeQuantInfo,
+    _call_cutlass_moe_with_oom_retry,
     _fused_experts_flashinfer_mxfp4_cutlass,
     _run_flashinfer_cutlass,
     materialize_swiglu_params_for_cutlass,
@@ -133,6 +134,27 @@ def _captured_tune_max_num_tokens(run_site, num_tokens):
     ):
         run_site(num_tokens)
     return kwargs_seen["tune_max_num_tokens"]
+
+
+class TestCutlassMoeOomRetry(CustomTestCase):
+    def test_releases_cached_memory_and_retries_once(self):
+        call = mock.Mock(side_effect=[torch.cuda.OutOfMemoryError("workspace"), 7])
+        with (
+            mock.patch("torch.cuda.is_current_stream_capturing", return_value=False),
+            mock.patch("torch.cuda.empty_cache") as empty_cache,
+        ):
+            self.assertEqual(_call_cutlass_moe_with_oom_retry(call, rows=4), 7)
+
+        self.assertEqual(call.call_count, 2)
+        call.assert_called_with(rows=4)
+        empty_cache.assert_called_once_with()
+
+    def test_never_retries_during_cuda_graph_capture(self):
+        call = mock.Mock(side_effect=torch.cuda.OutOfMemoryError("workspace"))
+        with mock.patch("torch.cuda.is_current_stream_capturing", return_value=True):
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                _call_cutlass_moe_with_oom_retry(call, rows=4)
+        call.assert_called_once_with(rows=4)
 
 
 class TestCutlassMoeTuneMaxNumTokens(CustomTestCase):
