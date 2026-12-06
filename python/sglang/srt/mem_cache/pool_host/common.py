@@ -8,8 +8,11 @@ import math
 import os
 import resource
 import time
+import traceback
 import weakref
+import mmap
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Callable, Optional, Union
 
@@ -174,6 +177,32 @@ def get_allocator_from_storage(allocator_type):
             )
             return HostTensorAllocator()
     return _get_allocator_class_from_storage(allocator_type)()
+
+
+class HostPinTask:
+    """Run one host allocation and CUDA registration on a single worker."""
+
+    def __init__(self, name: str, allocate: Callable[[], torch.Tensor]):
+        def run() -> tuple[torch.Tensor, float]:
+            started = time.perf_counter()
+            try:
+                buffer = allocate()
+            except BaseException as exc:
+                traceback.clear_frames(exc.__traceback__)
+                raise
+            return buffer, time.perf_counter() - started
+
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
+        try:
+            self._future = self._executor.submit(run)
+        finally:
+            self._executor.shutdown(wait=False)
+
+    def join(self) -> tuple[torch.Tensor, float, float]:
+        started = time.perf_counter()
+        self._executor.shutdown()
+        buffer, duration = self._future.result()
+        return buffer, time.perf_counter() - started, duration
 
 
 def get_allocator_type() -> str:
@@ -542,6 +571,127 @@ def _alloc_hip_host_tensor(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     # Not host-registered, so HostKVCache.destroy() must not cudaHostUnregister it.
     setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, [])
     return buffer
+
+
+def _release_registered_mmap(buffer: torch.Tensor, cuda_device: torch.device) -> None:
+    with torch.cuda.device(cuda_device):
+        _cuda_host_unregister(buffer)
+
+
+def _registered_tensor_from_mapping(
+    mapping,
+    dims: tuple,
+    dtype: torch.dtype,
+    *,
+    cuda_device: torch.device,
+) -> torch.Tensor:
+    """Wrap, register, and tie cleanup to one mapped host allocation."""
+    count = math.prod(dims)
+    n_bytes = count * torch.empty([], dtype=dtype).element_size()
+    buffer = torch.frombuffer(mapping, dtype=dtype, count=count).reshape(dims)
+    owner = (ctypes.c_uint8 * n_bytes).from_address(buffer.data_ptr())
+    tensor = torch.frombuffer(owner, dtype=dtype).reshape(dims)
+    with torch.cuda.device(cuda_device):
+        _cuda_host_register(buffer)
+    cleanup = weakref.finalize(
+        owner, _release_registered_mmap, buffer, cuda_device
+    )
+    cleanup.atexit = False
+    return tensor
+
+
+def alloc_registered_mmap(
+    dims: tuple,
+    dtype: torch.dtype,
+    *,
+    thp: bool,
+    cuda_device: torch.device,
+    private: bool = False,
+    release_gil: bool = False,
+) -> torch.Tensor:
+    """Allocate and register the standalone anonymous host table used by PLE."""
+    del release_gil  # U2's chunk-aware registration does not expose a C release-GIL path.
+    started = time.perf_counter()
+    if not private and not thp:
+        buffer = alloc_mmap(dims, dtype)
+        with torch.cuda.device(cuda_device):
+            _cuda_host_register(buffer)
+        return _register_existing_mapping(buffer, dims, dtype, cuda_device, started)
+
+    element_size = torch.empty([], dtype=dtype).element_size()
+    n_bytes = math.prod(dims) * element_size
+    alloc_bytes = -(-n_bytes // mmap.PAGESIZE) * mmap.PAGESIZE
+    flags = mmap.MAP_ANONYMOUS | (mmap.MAP_PRIVATE if private else mmap.MAP_SHARED)
+    mapping = mmap.mmap(-1, alloc_bytes, flags=flags, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    if thp and hasattr(mapping, "madvise"):
+        try:
+            mapping.madvise(getattr(mmap, "MADV_HUGEPAGE", 14))
+        except OSError:
+            pass
+    tensor = _registered_tensor_from_mapping(mapping, dims, dtype, cuda_device=cuda_device)
+    logger.info(
+        "Registered host mmap: bytes=%d thp=%s private=%s seconds=%.3f",
+        n_bytes,
+        thp,
+        private,
+        time.perf_counter() - started,
+    )
+    return tensor
+
+
+def _register_existing_mapping(
+    buffer: torch.Tensor,
+    dims: tuple,
+    dtype: torch.dtype,
+    cuda_device: torch.device,
+    started: float,
+) -> torch.Tensor:
+    owner = (ctypes.c_uint8 * buffer.numel() * buffer.element_size()).from_address(
+        buffer.data_ptr()
+    )
+    tensor = torch.frombuffer(owner, dtype=dtype).reshape(dims)
+    cleanup = weakref.finalize(
+        owner, _release_registered_mmap, buffer, cuda_device
+    )
+    cleanup.atexit = False
+    logger.info(
+        "Registered host mmap: bytes=%d seconds=%.3f",
+        buffer.numel() * buffer.element_size(),
+        time.perf_counter() - started,
+    )
+    return tensor
+
+
+def alloc_registered_memfd(
+    fd: int,
+    dims: tuple,
+    dtype: torch.dtype,
+    *,
+    cuda_device: torch.device,
+    release_gil: bool = False,
+) -> torch.Tensor:
+    """Map, register, and take ownership of a PLE early-reader memfd."""
+    del release_gil
+    started = time.perf_counter()
+    count = math.prod(dims)
+    n_bytes = count * torch.empty([], dtype=dtype).element_size()
+    alloc_bytes = -(-n_bytes // mmap.PAGESIZE) * mmap.PAGESIZE
+    try:
+        mapping = mmap.mmap(
+            fd,
+            alloc_bytes,
+            flags=mmap.MAP_SHARED,
+            prot=mmap.PROT_READ | mmap.PROT_WRITE,
+        )
+    finally:
+        os.close(fd)
+    tensor = _registered_tensor_from_mapping(mapping, dims, dtype, cuda_device=cuda_device)
+    logger.info(
+        "Registered host memfd: bytes=%d seconds=%.3f",
+        n_bytes,
+        time.perf_counter() - started,
+    )
+    return tensor
 
 
 def alloc_with_host_register(
