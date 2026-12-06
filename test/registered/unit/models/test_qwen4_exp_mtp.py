@@ -24,6 +24,8 @@ class TestQwen4ExpMTPVocabFilter(CustomTestCase):
             "model.language_model.embed_tokens.weight",
             "lm_head.weight",
             "model.language_model.lm_head.weight",
+            "model.model.embed_tokens.weight",
+            "model.model.lm_head.weight",
             "mtp.embed_tokens.weight",
             "mtp.shared_head.head.weight",
         ):
@@ -67,6 +69,29 @@ class TestQwen4ExpMTPVocabFilter(CustomTestCase):
         ):
             head.load_weights(batch)
         self.assertEqual(forwarded, ["mtp.fc.weight"])
+
+    def test_load_weights_keeps_vocab_on_non_shared_path(self):
+        head = Qwen4ExpForCausalLMMTP.__new__(Qwen4ExpForCausalLMMTP)
+        torch.nn.Module.__init__(head)
+        head.skip_vocab_weights = False
+        forwarded = []
+
+        def capture(_self, weights, _is_mtp):
+            forwarded.extend(name for name, _ in weights)
+            return None
+
+        with (
+            patch.object(head, "_build_fc_embed_table"),
+            patch(
+                "sglang.srt.models.qwen3_5_mtp.Qwen3_5ForCausalLMMTP.load_weights",
+                autospec=True,
+                side_effect=capture,
+            ),
+        ):
+            head.load_weights(
+                iter((("model.embed_tokens.weight", torch.empty(16, 8)),))
+            )
+        self.assertEqual(forwarded, ["model.embed_tokens.weight"])
 
 
 class TestQwen4ExpMTPRuntimeContext(CustomTestCase):
