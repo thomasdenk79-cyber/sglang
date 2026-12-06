@@ -200,6 +200,8 @@ class RelayPayload:
     topk_index: Optional[torch.Tensor] = None
     hidden_states: Optional[torch.Tensor] = None
     draft_probs: Optional[torch.Tensor] = None
+    draft_support_probs: Optional[torch.Tensor] = None
+    draft_support_tokens: Optional[torch.Tensor] = None
     dsa_topk_indices: Optional[torch.Tensor] = None
     # ngram delays the draft extend (ngram update)
     accept_tokens: Optional[torch.Tensor] = None
@@ -223,6 +225,8 @@ class RelayPayload:
             topk_index=draft_input.topk_index,
             hidden_states=draft_input.hidden_states,
             draft_probs=getattr(draft_input, "draft_probs", None),
+            draft_support_probs=getattr(draft_input, "draft_support_probs", None),
+            draft_support_tokens=getattr(draft_input, "draft_support_tokens", None),
             dsa_topk_indices=draft_input.dsa_topk_indices,
         )
 
@@ -370,6 +374,8 @@ class FutureMap:
         self.topk_index_buf = None
         self.hidden_states_buf = None
         self.draft_probs_buf = None
+        self.draft_support_probs_buf = None
+        self.draft_support_tokens_buf = None
         self.dsa_topk_indices_buf = None
 
         # ngram-only relay bufs
@@ -504,6 +510,26 @@ class FutureMap:
                 device=self.device,
             )
 
+        support_probs_present = payload.draft_support_probs is not None
+        support_tokens_present = payload.draft_support_tokens is not None
+        if support_probs_present != support_tokens_present:
+            raise RuntimeError(
+                "sparse-RS relay requires support probs and tokens together"
+            )
+        if self.draft_support_probs_buf is None and support_probs_present:
+            support_probs0 = payload.draft_support_probs[0]
+            support_tokens0 = payload.draft_support_tokens[0]
+            self.draft_support_probs_buf = torch.zeros(
+                (self.req_pool_size, *support_probs0.shape),
+                dtype=support_probs0.dtype,
+                device=self.device,
+            )
+            self.draft_support_tokens_buf = torch.zeros(
+                (self.req_pool_size, *support_tokens0.shape),
+                dtype=support_tokens0.dtype,
+                device=self.device,
+            )
+
     def _maybe_init_dsa_topk_indices_buf(self, payload: RelayPayload) -> None:
         if self.dsa_topk_indices_buf is not None or payload.dsa_topk_indices is None:
             return
@@ -630,6 +656,9 @@ class FutureMap:
                 draft_input.draft_probs = self.draft_probs_buf[indices]
         else:
             draft_input.bonus_tokens = self.output_tokens_buf[indices]
+        if self.draft_support_probs_buf is not None:
+            draft_input.draft_support_probs = self.draft_support_probs_buf[indices]
+            draft_input.draft_support_tokens = self.draft_support_tokens_buf[indices]
         if self.need_hidden_states and not self.need_topk:
             draft_input.hidden_states = self.hidden_states_buf[indices]
         if draft_input.future_dsa_topk_indices_available:
@@ -826,6 +855,34 @@ class FutureMap:
             )
         if self.draft_probs_buf is not None and payload.draft_probs is not None:
             self.draft_probs_buf[indices] = payload.draft_probs
+        if self.draft_support_probs_buf is not None:
+            if payload.draft_support_probs is None:
+                # A step can skip draft-extend. Preserve shape-valid cold state
+                # rather than exposing support rows from the slot's prior request.
+                self.draft_support_probs_buf[indices] = 0
+                self.draft_support_tokens_buf[indices] = 0
+            else:
+                support_probs = payload.draft_support_probs
+                support_tokens = payload.draft_support_tokens
+                if support_tokens is None:
+                    raise RuntimeError(
+                        "sparse-RS relay requires support probs and tokens together"
+                    )
+                expected_probs = self.draft_support_probs_buf.shape[1:]
+                expected_tokens = self.draft_support_tokens_buf.shape[1:]
+                if (
+                    support_probs.shape[1:] != expected_probs
+                    or support_tokens.shape[1:] != expected_tokens
+                    or support_probs.dtype != self.draft_support_probs_buf.dtype
+                    or support_tokens.dtype != self.draft_support_tokens_buf.dtype
+                ):
+                    raise RuntimeError(
+                        "sparse-RS relay support shape/dtype changed: "
+                        f"probs={tuple(support_probs.shape)}/{support_probs.dtype}, "
+                        f"tokens={tuple(support_tokens.shape)}/{support_tokens.dtype}"
+                    )
+                self.draft_support_probs_buf[indices] = support_probs
+                self.draft_support_tokens_buf[indices] = support_tokens
         if (
             self.dsa_topk_indices_buf is not None
             and payload.dsa_topk_indices is not None
