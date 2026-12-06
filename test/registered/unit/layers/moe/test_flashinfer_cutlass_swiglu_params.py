@@ -144,6 +144,7 @@ class TestCutlassMoeOomRetry(CustomTestCase):
             rows = kwargs["input"].shape[0]
             if rows == 4:
                 raise MemoryError("CUDA out of memory")
+            self.assertEqual(kwargs["input_sf"].shape, (5, rows))
             kwargs["output"].copy_(kwargs["token_final_scales"][:, :2])
             return [kwargs["output"]]
 
@@ -156,6 +157,7 @@ class TestCutlassMoeOomRetry(CustomTestCase):
                 call,
                 input=torch.zeros(4, 3),
                 output=output,
+                input_sf=torch.arange(20).reshape(5, 4),
                 token_final_scales=scales,
             )
 

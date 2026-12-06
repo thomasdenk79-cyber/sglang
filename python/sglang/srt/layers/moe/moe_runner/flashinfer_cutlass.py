@@ -239,7 +239,11 @@ def _call_cutlass_moe_with_oom_retry(call, /, **kwargs):
             chunk = dict(kwargs)
             for key in row_keys:
                 value = chunk.get(key)
-                if value is not None and value.ndim > 0 and value.shape[0] == rows:
+                if value is None or value.ndim == 0:
+                    continue
+                if key in ("input_sf", "swizzled_input_sf") and value.shape[-1] == rows:
+                    chunk[key] = value[..., start:stop]
+                elif value.shape[0] == rows:
                     chunk[key] = value[start:stop]
             _call_cutlass_moe_with_oom_retry(call, **chunk)
         return [output]
