@@ -197,27 +197,52 @@ def _flashinfer_cutlass_fused_moe():
 
 
 def _call_cutlass_moe_with_oom_retry(call, /, **kwargs):
-    """Return allocator slack when CUTLASS fails before a first MoE launch."""
+    """Split token-independent CUTLASS MoE rows after a workspace OOM."""
     try:
         return call(**kwargs)
     except (torch.cuda.OutOfMemoryError, MemoryError) as exc:
-        # TVM/FFI may translate CUDA OOM to plain MemoryError. Do not retry a
-        # host allocation failure or an error from some other source.
+        # TVM/FFI translates the allocator's CUDA OOM to plain MemoryError.
         if not isinstance(
             exc, torch.cuda.OutOfMemoryError
         ) and "CUDA out of memory" not in str(exc):
             raise
-        # The observed failure is FusedMoeRunner::getWorkspaceInfo, before runMoe
-        # can mutate the caller-owned output. Retrying during graph capture would
-        # also record an illegal operation sequence.
+        # getWorkspaceInfo raises before runMoe and does not mutate output. Never
+        # introduce allocator operations into a captured operation sequence.
         if torch.cuda.is_current_stream_capturing():
             raise
+
+        x = kwargs.get("input")
+        output = kwargs.get("output")
+        if x is None or output is None or x.shape[0] <= 1:
+            raise
+        rows = x.shape[0]
+        midpoint = rows // 2
         logger.warning(
-            "FlashInfer CUTLASS MoE workspace allocation failed; emptying the "
-            "CUDA caching allocator and retrying once"
+            "FlashInfer CUTLASS MoE workspace allocation failed at rows=%d; "
+            "splitting into rows=%d+%d",
+            rows,
+            midpoint,
+            rows - midpoint,
         )
         torch.cuda.empty_cache()
-        return call(**kwargs)
+
+        row_keys = (
+            "input",
+            "input_sf",
+            "swizzled_input_sf",
+            "output",
+            "token_selected_experts",
+            "token_final_scales",
+            "vt_lens",
+        )
+        for start, stop in ((0, midpoint), (midpoint, rows)):
+            chunk = dict(kwargs)
+            for key in row_keys:
+                value = chunk.get(key)
+                if value is not None and value.ndim > 0 and value.shape[0] == rows:
+                    chunk[key] = value[start:stop]
+            _call_cutlass_moe_with_oom_retry(call, **chunk)
+        return [output]
 
 
 # Matches the default tune_max_num_tokens of FlashInfer's cutlass_fused_moe.
