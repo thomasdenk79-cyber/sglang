@@ -912,6 +912,8 @@ class TestSpecRelayBypass(CustomTestCase):
             topk_index=torch.tensor([[3], [4]]),
             hidden_states=torch.arange(8, dtype=torch.float32).view(2, 4),
             draft_probs=None,
+            draft_support_probs=torch.tensor([[0.25, 0.75], [0.6, 0.4]]),
+            draft_support_tokens=torch.tensor([[10, 11], [12, 13]]),
             dsa_topk_indices=None,
             future_dsa_topk_indices_available=False,
         )
@@ -943,8 +945,65 @@ class TestSpecRelayBypass(CustomTestCase):
         self.assertIs(draft_input.topk_p, topk_p)
         self.assertIs(draft_input.topk_index, topk_index)
         self.assertIs(draft_input.hidden_states, hidden)
+        self.assertIs(payload.draft_support_probs, draft_input.draft_support_probs)
+        self.assertIs(payload.draft_support_tokens, draft_input.draft_support_tokens)
         self.assertEqual(draft_input.bonus_tokens.dtype, torch.int64)
         self.assertEqual(draft_input.bonus_tokens.tolist(), [7, 8])
+
+    def test_changed_batch_relays_sparse_support_by_request_index(self):
+        future_map = self._future_map()
+        future_map.req_pool_size = 8
+        future_map.device = torch.device("cpu")
+        future_map.need_topk = True
+        future_map.need_hidden_states = True
+        future_map.topk_p_buf = torch.empty(8, 1)
+        future_map.topk_index_buf = torch.empty(8, 1, dtype=torch.int64)
+        future_map.hidden_states_buf = torch.empty(8, 4)
+        future_map.draft_probs_buf = None
+        future_map.draft_support_probs_buf = torch.empty(8, 2)
+        future_map.draft_support_tokens_buf = torch.empty(8, 2, dtype=torch.int64)
+        future_map.dsa_topk_indices_buf = None
+        future_map._relay = None
+
+        indices = torch.tensor([2, 5])
+        published = self._draft_input(indices)
+        future_map._stash(
+            indices, overlap_utils.RelayPayload.from_draft_input(published)
+        )
+
+        active_indices = torch.tensor([5])
+        resolved = self._draft_input(active_indices)
+        # Simulate the scheduler-filter bug: tensor rows remain at the previous
+        # two-row shape while future_indices has already shrunk to one request.
+        resolved.future_indices = active_indices
+        with patch.object(
+            overlap_utils,
+            "gather_spec_extras",
+            return_value=(
+                published.topk_p[1:],
+                published.topk_index[1:],
+                published.bonus_tokens[1:],
+                published.hidden_states[1:],
+            ),
+        ):
+            future_map._resolve_spec_extras(SimpleNamespace(spec_info=resolved))
+
+        torch.testing.assert_close(
+            resolved.draft_support_probs, published.draft_support_probs[1:]
+        )
+        torch.testing.assert_close(
+            resolved.draft_support_tokens, published.draft_support_tokens[1:]
+        )
+
+        cold = overlap_utils.RelayPayload(
+            bonus_tokens=published.bonus_tokens[1:],
+            topk_p=published.topk_p[1:],
+            topk_index=published.topk_index[1:],
+            hidden_states=published.hidden_states[1:],
+        )
+        future_map._stash(torch.tensor([5]), cold)
+        self.assertEqual(future_map.draft_support_probs_buf[5].count_nonzero(), 0)
+        self.assertEqual(future_map.draft_support_tokens_buf[5].count_nonzero(), 0)
 
     def test_changed_batch_flushes_before_it_can_overwrite_the_outputs(self):
         future_map = self._future_map()
