@@ -1,6 +1,7 @@
 import ctypes
 import gc
 import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -61,6 +62,65 @@ class _FakeCudart:
 
 
 class TestHiCacheHostRegister(unittest.TestCase):
+    def test_ple_registered_mmap_and_background_pin_contract(self):
+        registered = []
+        unregistered = []
+        with (
+            mock.patch.object(torch.cuda, "device"),
+            mock.patch.object(
+                host_common, "_cuda_host_register", side_effect=registered.append
+            ),
+            mock.patch.object(
+                host_common, "_cuda_host_unregister", side_effect=unregistered.append
+            ),
+        ):
+            tensor = host_common.alloc_registered_mmap(
+                (4,),
+                torch.uint8,
+                thp=False,
+                private=True,
+                cuda_device=torch.device("cuda", 0),
+                release_gil=True,
+            )
+            self.assertEqual(tensor.shape, (4,))
+            tensor[:] = torch.tensor([1, 2, 3, 4], dtype=torch.uint8)
+            self.assertEqual(tensor.tolist(), [1, 2, 3, 4])
+            self.assertEqual(len(registered), 1)
+            view = tensor[:2]
+            del tensor
+            gc.collect()
+            self.assertEqual(len(unregistered), 0)
+            self.assertEqual(view.tolist(), [1, 2])
+            del view
+            gc.collect()
+            self.assertEqual(len(unregistered), 1)
+
+        task = host_common.HostPinTask("ple-test", lambda: torch.ones(2))
+        result, waited, duration = task.join()
+        self.assertTrue(torch.equal(result, torch.ones(2)))
+        self.assertGreaterEqual(waited, 0)
+        self.assertGreaterEqual(duration, 0)
+
+    def test_ple_registered_memfd_takes_ownership(self):
+        source = tempfile.TemporaryFile()
+        source.truncate(4096)
+        fd = os.dup(source.fileno())
+        source.close()
+        with (
+            mock.patch.object(torch.cuda, "device"),
+            mock.patch.object(host_common, "_cuda_host_register"),
+            mock.patch.object(host_common, "_cuda_host_unregister"),
+        ):
+            tensor = host_common.alloc_registered_memfd(
+                fd, (8,), torch.uint8, cuda_device=torch.device("cuda", 0)
+            )
+            tensor.fill_(7)
+            self.assertEqual(tensor.tolist(), [7] * 8)
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+            del tensor
+            gc.collect()
+
     def _hip_non_userptr(self):
         return (
             mock.patch.object(host_common, "_is_hip", True),
