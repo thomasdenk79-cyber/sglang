@@ -202,6 +202,7 @@ class RelayPayload:
     draft_probs: Optional[torch.Tensor] = None
     draft_support_probs: Optional[torch.Tensor] = None
     draft_support_tokens: Optional[torch.Tensor] = None
+    relay_draft_support: bool = False
     dsa_topk_indices: Optional[torch.Tensor] = None
     # ngram delays the draft extend (ngram update)
     accept_tokens: Optional[torch.Tensor] = None
@@ -227,6 +228,9 @@ class RelayPayload:
             draft_probs=getattr(draft_input, "draft_probs", None),
             draft_support_probs=getattr(draft_input, "draft_support_probs", None),
             draft_support_tokens=getattr(draft_input, "draft_support_tokens", None),
+            # Draft inputs explicitly own the support relay decision. Manual
+            # bonus-only/staging payloads must not clear another caller's rows.
+            relay_draft_support=True,
             dsa_topk_indices=draft_input.dsa_topk_indices,
         )
 
@@ -849,12 +853,12 @@ class FutureMap:
         if self.draft_probs_buf is not None and payload.draft_probs is not None:
             self.draft_probs_buf[indices] = payload.draft_probs
         if self.draft_support_probs_buf is not None:
-            if payload.draft_support_probs is None:
-                # A step can skip draft-extend. Preserve shape-valid cold state
-                # rather than exposing support rows from the slot's prior request.
+            if payload.draft_support_probs is None and payload.relay_draft_support:
+                # A draft-input step can skip draft-extend. Preserve a shape-valid
+                # cold state instead of exposing the slot's previous request.
                 self.draft_support_probs_buf[indices] = 0
                 self.draft_support_tokens_buf[indices] = 0
-            else:
+            elif payload.draft_support_probs is not None:
                 support_probs = payload.draft_support_probs
                 support_tokens = payload.draft_support_tokens
                 if support_tokens is None:
@@ -864,7 +868,9 @@ class FutureMap:
                 expected_probs = self.draft_support_probs_buf.shape[1:]
                 expected_tokens = self.draft_support_tokens_buf.shape[1:]
                 if (
-                    support_probs.shape[1:] != expected_probs
+                    support_probs.shape[0] != indices.shape[0]
+                    or support_tokens.shape[0] != indices.shape[0]
+                    or support_probs.shape[1:] != expected_probs
                     or support_tokens.shape[1:] != expected_tokens
                     or support_probs.dtype != self.draft_support_probs_buf.dtype
                     or support_tokens.dtype != self.draft_support_tokens_buf.dtype
