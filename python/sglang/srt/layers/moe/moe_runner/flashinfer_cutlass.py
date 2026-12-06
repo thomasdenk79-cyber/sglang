@@ -213,6 +213,10 @@ def _call_cutlass_moe_with_oom_retry(call, /, **kwargs):
 
         x = kwargs.get("input")
         output = kwargs.get("output")
+        # Variable-token packing has a batch-length metadata tensor, not one
+        # metadata row per token; splitting it needs a separate remapping plan.
+        if kwargs.get("vt_lens") is not None:
+            raise
         if x is None or output is None or x.shape[0] <= 1:
             raise
         rows = x.shape[0]
@@ -226,15 +230,21 @@ def _call_cutlass_moe_with_oom_retry(call, /, **kwargs):
         )
         torch.cuda.empty_cache()
 
-        row_keys = (
+        required_row_keys = (
             "input",
-            "input_sf",
-            "swizzled_input_sf",
             "output",
             "token_selected_experts",
             "token_final_scales",
-            "vt_lens",
         )
+        for key in required_row_keys:
+            value = kwargs[key]
+            if value.ndim == 0 or value.shape[0] != rows:
+                raise RuntimeError(
+                    f"cannot split CUTLASS MoE {key}: expected first dim {rows}, "
+                    f"got {tuple(value.shape)}"
+                )
+
+        row_keys = (*required_row_keys, "input_sf", "swizzled_input_sf")
         for start, stop in ((0, midpoint), (midpoint, rows)):
             chunk = dict(kwargs)
             for key in row_keys:
@@ -245,7 +255,13 @@ def _call_cutlass_moe_with_oom_retry(call, /, **kwargs):
                     chunk[key] = value[..., start:stop]
                 elif value.shape[0] == rows:
                     chunk[key] = value[start:stop]
-            _call_cutlass_moe_with_oom_retry(call, **chunk)
+            result = _call_cutlass_moe_with_oom_retry(call, **chunk)
+            # FlashInfer's public CUTLASS contract returns a singleton list that
+            # aliases the supplied output. Preserve that contract for the caller.
+            if not isinstance(result, list) or len(result) != 1:
+                raise RuntimeError(
+                    "CUTLASS MoE chunk returned an unexpected result shape"
+                )
         return [output]
 
 
