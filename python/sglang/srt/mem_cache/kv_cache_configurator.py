@@ -3415,7 +3415,7 @@ class KVCacheConfigurator:
         # allocator blocks until their CUDA events complete. Wait for that work
         # before measuring the tight static-budget margin, then collect Python
         # references and release the allocator cache.
-        if self.device == "cuda":
+        if str(self.device).startswith("cuda"):
             torch.cuda.synchronize(self.gpu_id)
         gc.collect()
         solo_join = get_exec().moe.is_ep_offset_joiner  # No WORLD peers to poll.
