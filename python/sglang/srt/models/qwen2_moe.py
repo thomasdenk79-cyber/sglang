@@ -92,6 +92,7 @@ from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     can_run_silu_fp4_quant_fusion,
     silu_and_mul_fp4_quant,
 )
+from sglang.srt.layers.quantization.w8a16_gemv import scratch_slot as _gemv_scratch_slot
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -760,7 +761,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             elif enable_cuda_shared_overlap:
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
-                with torch.cuda.stream(self.alt_stream):
+                with torch.cuda.stream(self.alt_stream), _gemv_scratch_slot(1):
                     shared_output = self._forward_shared_experts(hidden_states)
                     shared_output.record_stream(self.alt_stream)
                     shared_event = self.alt_stream.record_event()
@@ -934,7 +935,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             router_output = self._forward_router_experts(
                 hidden_states, defer_finalize=True
             )
-            with torch.cuda.stream(self.alt_stream):
+            with torch.cuda.stream(self.alt_stream), _gemv_scratch_slot(1):
                 shared_output = self._forward_shared_experts(
                     hidden_states, apply_gate=False
                 )
@@ -976,7 +977,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 staged = True
         # ===== END TO BE REFACTORED ====
 
-        with torch.cuda.stream(self.alt_stream):
+        with torch.cuda.stream(self.alt_stream), _gemv_scratch_slot(1):
             router_output = self._forward_router_experts(hidden_states)
 
         current_stream.wait_stream(self.alt_stream)
