@@ -421,6 +421,11 @@ class Envs:
     SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB = EnvFloat(8.0)
     SGLANG_QWEN4_PLE_FILE_RSS_INTERVAL_S = EnvFloat(30.0)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
+    # Bounded background page-cache readahead for mmap safetensors loads.
+    SGLANG_WEIGHT_READAHEAD = EnvBool(False)
+    SGLANG_WEIGHT_READAHEAD_THREADS = EnvInt(8)
+    SGLANG_WEIGHT_READAHEAD_AHEAD_GB = EnvFloat(32.0)
+    SGLANG_WEIGHT_READAHEAD_TOUCH = EnvBool(False)
     # O_DIRECT span reads for mmap safetensors loads (A05 startup-loader parity).
     SGLANG_WEIGHT_DIRECT_READ = EnvBool(False)
     SGLANG_WEIGHT_DIRECT_READ_THREADS = EnvInt(4)
