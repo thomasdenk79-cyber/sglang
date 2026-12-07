@@ -371,6 +371,11 @@ class Envs:
     # currently available, so this remains opt-in and fails loudly at use.
     # Fuse the W16 Qwen4-Exp MTP entry norms, projections, and residual add.
     SGLANG_MTP_ENTRY_FUSED = EnvBool(False)
+    # Warm (and optionally mlock) the MTP draft tensor ranges named by the
+    # safetensors index while the target loads (A05 startup-loader parity).
+    SGLANG_MTP_PREFETCH = EnvBool(False)
+    SGLANG_MTP_PREFETCH_LOCK = EnvBool(False)
+    SGLANG_MTP_PREFETCH_HOLD_S = EnvFloat(600.0)
     SGLANG_QWEN_DSA_USE_FP8_INDEXER = EnvBool(False)
     # QSA sparse decode/verify attention via the split-K Triton kernel.
     SGLANG_OPT_TRITON_DECODE_ATTN = EnvBool(False)

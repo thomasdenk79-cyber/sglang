@@ -138,10 +138,12 @@ from sglang.srt.model_loader.weight_utils import (
     multi_thread_pt_weights_iterator,
     np_cache_weights_iterator,
     pt_weights_iterator,
+    release_mtp_draft_prefetch,
     safetensors_files_holding,
     safetensors_files_in_index,
     safetensors_weights_iterator,
     set_runai_streamer_env,
+    start_mtp_draft_prefetch,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils.common import temp_set_env
@@ -347,6 +349,34 @@ def resolve_model_shared_experts(
     return resolve_shared_experts_config(
         model_class, model_config.hf_config, quant_config
     )
+
+
+def _maybe_start_mtp_draft_prefetch(model_config, load_format) -> None:
+    try:
+        if (
+            not envs.SGLANG_MTP_PREFETCH.get()
+            or load_format == LoadFormat.FASTSAFETENSORS
+        ):
+            return
+        spec = get_spec()
+        if spec.speculative_algorithm is None:
+            return
+        model_path = model_config.model_path
+        if not os.path.isdir(model_path):
+            return
+        draft_path = getattr(spec, "speculative_draft_model_path", None)
+        if draft_path is not None and os.path.realpath(draft_path) != os.path.realpath(
+            model_path
+        ):
+            return
+        model_class, _ = get_model_architecture(model_config)
+        if hasattr(model_class, "accepts_mtp_checkpoint_weight"):
+            return
+        make_filter = getattr(model_class, "mtp_draft_prefetch_filter", None)
+        if callable(make_filter):
+            start_mtp_draft_prefetch(model_path, SAFE_WEIGHTS_INDEX_NAME, make_filter())
+    except Exception as exc:
+        logger.warning("MTP draft prefetch hook failed (%s)", type(exc).__name__)
 
 
 def _initialize_model(
@@ -1168,6 +1198,7 @@ class DefaultModelLoader(BaseModelLoader):
 
         target_device = torch.device(device_config.device)
         quant_config = self.model_quant_config(model_config)
+        _maybe_start_mtp_draft_prefetch(model_config, self.load_config.load_format)
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(
@@ -1180,6 +1211,13 @@ class DefaultModelLoader(BaseModelLoader):
                 model, self._get_all_weights(model_config, model), target_device
             )
 
+        if hasattr(model, "accepts_mtp_checkpoint_weight"):
+            try:
+                release_mtp_draft_prefetch("draft loaded")
+            except Exception as exc:
+                logger.warning(
+                    "MTP draft prefetch release failed (%s)", type(exc).__name__
+                )
         return model.eval()
 
     @staticmethod
