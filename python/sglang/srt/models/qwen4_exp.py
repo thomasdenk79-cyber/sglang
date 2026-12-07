@@ -180,6 +180,26 @@ def _copy_ple_rows_threaded(dst, src, pool, num_threads):
 # bound and serializing them on one stream is faster than contending.
 _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
 
+# PLE side stream (A05 port).  Inert unless SGLANG_RND_PLE_SIDE=1: then the
+# token-only PLE work (batch prep, n-gram hash, UVA gather, key/value
+# projections, norm_key) of the single PLE layer at start_layer + 1 runs on its
+# prefetch stream beside layer 0 for decode/verify, joined right before the
+# first consumer.  Same kernels in the same order, so numerics are unchanged.
+# SGLANG_RND_PLE_SIDE_PARTS: "a" enables the side stream; A05's "b" (full-row
+# verify shortcuts) is not ported and is ignored.
+_RND_PLE_SWITCH = os.environ.get("SGLANG_RND_PLE_SIDE") == "1"
+_RND_PLE_PARTS = (
+    os.environ.get("SGLANG_RND_PLE_SIDE_PARTS", "ab") if _RND_PLE_SWITCH else ""
+)
+_RND_PLE_A = "a" in _RND_PLE_PARTS
+
+
+def _rnd_record_stream(tensors, stream) -> None:
+    """Made on one stream and used on another: tell the caching allocator."""
+    for tensor in tensors:
+        if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+            tensor.record_stream(stream)
+
 
 
 def _ple_table_is_fp8(
@@ -1636,6 +1656,8 @@ class Qwen4ExpPLELayer(nn.Module):
         self._graph_prefetch_buffers = {}
         self._eager_prefetch_buffer = None
         self._prefetch_state = None
+        # PLE side stream: (key_normed, value) made on _prefetch_stream, not joined.
+        self._rnd_side_state = None
 
     def _apply_ple_norm(self, norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
         y = norm(x.flatten(-2, -1))
@@ -1911,6 +1933,89 @@ class Qwen4ExpPLELayer(nn.Module):
         self._prefetch_state = None
         return embeddings
 
+    def rnd_start_side(
+        self,
+        input_ids: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        ngram_size: Optional[int],
+        ngram_eos_token_id: Optional[int],
+    ) -> _PLEBatch:
+        """Fork the token-only PLE work onto _prefetch_stream.
+
+        The calls are the serial path's own (_prepare_ple_batch, n-gram hash,
+        UVA gather, reduce, scale, key/value projections, norm_key) in the same
+        order.  The fork waits on the current stream like start_prefetch; under
+        CUDA graph capture the wait/join pair is a captured fork/join.
+        forward() joins right before the first consumer."""
+        if self._prefetch_state is not None or self._rnd_side_state is not None:
+            raise RuntimeError("PLE prefetch state was not consumed before reuse")
+        device = torch.get_device_module()
+        main = device.current_stream()
+        side = self._prefetch_stream
+        side.wait_stream(main)
+        _rnd_record_stream(
+            (
+                input_ids,
+                forward_batch.req_pool_indices,
+                forward_batch.out_cache_loc,
+                forward_batch.extend_seq_lens,
+            ),
+            side,
+        )
+        with device.stream(side):
+            batch = _prepare_ple_batch(
+                input_ids=input_ids,
+                forward_batch=forward_batch,
+                ngram_size=ngram_size,
+                ngram_eos_token_id=ngram_eos_token_id,
+            )
+            if batch is None or not batch.processed_tokens:
+                raise RuntimeError("PLE side path needs a non-empty PLE batch")
+            ngram_ids = self.ple_embedding.compute_ngram_ids(batch)
+            lookup_ids, semantic_tokens = self.ple_embedding._prepare_embedding_lookup(
+                ngram_ids, forward_batch, batch.physical_tokens
+            )
+            lookup_tokens = lookup_ids.shape[0]
+            prefetched = self._get_prefetch_buffer(lookup_tokens, lookup_ids)
+            output_view = prefetched.view(
+                lookup_tokens, self.ple_embedding.ngram_heads, -1
+            )
+            offloaded_embedding = self.ple_embedding.ngram_embedding
+            offloaded_embedding.gather(lookup_ids, out=output_view)
+            embeddings = offloaded_embedding.reduce(prefetched)
+            if not getattr(offloaded_embedding, "_ple_nvfp4", False):
+                embeddings = embeddings * offloaded_embedding.weight_scale
+            embeddings = self.ple_embedding._finish_embedding_lookup(
+                embeddings,
+                semantic_tokens,
+                forward_batch,
+                batch.physical_tokens,
+            )
+            key, _ = self.key_proj(embeddings)
+            value, _ = self.value_proj(embeddings)
+            key = key.reshape(batch.processed_tokens, self.hc_count, self.hidden_size)
+            key_normed = self._apply_ple_norm(self.norm_key, key)
+        self._rnd_side_state = (key_normed, value)
+        return batch
+
+    def _rnd_join_side(self, batch: _PLEBatch, token_count: int):
+        key_normed, value = self._rnd_side_state
+        self._rnd_side_state = None
+        if key_normed.shape[0] != token_count:
+            raise RuntimeError(
+                "PLE side rows do not match the PLE query: "
+                f"{key_normed.shape[0]=} {token_count=}"
+            )
+        main = torch.get_device_module().current_stream()
+        main.wait_stream(self._prefetch_stream)
+        _rnd_record_stream(
+            (key_normed, value)
+            + tuple(getattr(batch, field) for field in batch.__struct_fields__),
+            main,
+        )
+        return key_normed, value
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1920,17 +2025,20 @@ class Qwen4ExpPLELayer(nn.Module):
         sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
         hidden_rows = hidden_states.shape[0] if sp_active else batch.processed_tokens
         hidden_states = hidden_states[:hidden_rows]
-        if self._prefetch_state is not None:
-            embeddings = self._consume_prefetched_embeddings(forward_batch)
-        else:
-            embeddings = self.ple_embedding(batch, forward_batch)
-        if sp_active:
-            embeddings = _pad_token_rows(embeddings, batch.physical_tokens)
-            embeddings = layernorm_sp.shard_token_rows(
-                embeddings, group=get_parallel().tp_group
-            )
-        key, _ = self.key_proj(embeddings)
-        value, _ = self.value_proj(embeddings)
+        # PLE side stream: key_normed/value are being made on _prefetch_stream.
+        rnd_side = self._rnd_side_state is not None
+        if not rnd_side:
+            if self._prefetch_state is not None:
+                embeddings = self._consume_prefetched_embeddings(forward_batch)
+            else:
+                embeddings = self.ple_embedding(batch, forward_batch)
+            if sp_active:
+                embeddings = _pad_token_rows(embeddings, batch.physical_tokens)
+                embeddings = layernorm_sp.shard_token_rows(
+                    embeddings, group=get_parallel().tp_group
+                )
+            key, _ = self.key_proj(embeddings)
+            value, _ = self.value_proj(embeddings)
         token_count = hidden_states.shape[0]
         hidden_size = self.hidden_size
         hc_count = self.hc_count
@@ -1939,10 +2047,15 @@ class Qwen4ExpPLELayer(nn.Module):
                 "PLE hidden size does not match its hyper-connection layout: "
                 f"expected {hc_count * hidden_size}, got {hidden_states.shape[-1]}"
             )
-        key = key.reshape(token_count, hc_count, hidden_size)
+        if not rnd_side:
+            key = key.reshape(token_count, hc_count, hidden_size)
         query = hidden_states.reshape(token_count, hc_count, hidden_size)
-        key_normed = self._apply_ple_norm(self.norm_key, key)
+        if not rnd_side:
+            key_normed = self._apply_ple_norm(self.norm_key, key)
         query_normed = self._apply_ple_norm(self.norm_query, query)
+        if rnd_side:
+            # Join right before the first use of the side results.
+            key_normed, value = self._rnd_join_side(batch, token_count)
         from sglang.kernels.ops.elementwise.qwen4_gate import (
             can_fuse_qwen4_gate_reduce,
             fused_qwen4_gate_reduce,
@@ -2772,6 +2885,71 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             if self.pp_group.is_last_rank
             else PPMissingLayer()
         )
+        # PLE side stream: a 1-tuple so nn.Module does not register it twice.
+        self._rnd_ple_side = (self._rnd_ple_side_status()[0],)
+        if not is_nextn and _RND_PLE_SWITCH:
+            self._rnd_ple_side_log()
+
+    def _rnd_ple_side_status(self):
+        """(layer, index, reason): the single PLE layer at start_layer + 1 on a
+        plain layout, or (None, index, why not).  Its prefetch is started right
+        before start_layer, so forking at the top of the forward leaves every
+        other layer unchanged."""
+        if not _RND_PLE_A:
+            return None, None, "side part 'a' not requested"
+        if not self.has_ple:
+            return None, None, "the model has no PLE layer"
+        found = [
+            (index, self.layers[index].ple)
+            for index in range(self.start_layer, self.end_layer)
+            if getattr(self.layers[index], "ple", None) is not None
+        ]
+        if len(found) != 1:
+            return None, None, f"{len(found)} PLE layers on this rank, needs 1"
+        index, ple = found[0]
+        embedding = ple.ple_embedding
+        if index != self.start_layer + 1:
+            return None, index, f"PLE layer {index} is not start_layer + 1"
+        if ple._prefetch_stream is None:
+            return None, index, "no PLE prefetch stream (ple_offload_embedding off)"
+        if not isinstance(embedding.ngram_embedding, Qwen4ExpPinnedHostEmbedding):
+            return None, index, "the PLE table is not a pinned host table"
+        if embedding.gather_dp_tokens:
+            return None, index, "the PLE table gathers DP tokens"
+        tp_size = getattr(embedding.ngram_embedding, "tp_size", 1)
+        if tp_size != 1:
+            return None, index, f"the PLE table is split over tp_size={tp_size}"
+        return ple, index, ""
+
+    def _rnd_ple_side_log(self) -> None:
+        ple, index, reason = self._rnd_ple_side_status()
+        if ple is not None:
+            logger.info(
+                "PLE side stream: on (parts=%s, layer=%d)", _RND_PLE_PARTS, index
+            )
+        else:
+            logger.info("PLE side stream: off (%s)", reason)
+        if "b" in _RND_PLE_PARTS:
+            logger.info("PLE side stream: part 'b' (full-row verify) not ported; ignored")
+
+    def _rnd_ple_side_for(
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional["Qwen4ExpPLELayer"]:
+        """Side stream for this forward: decode/verify-sized, non-empty batches."""
+        ple = self._rnd_ple_side[0]
+        if ple is None or is_in_breakable_cuda_graph():
+            return None
+        if _shards_rows_over_cp(forward_batch):
+            return None
+        mode = _get_ple_forward_mode(forward_batch)
+        if not (mode.is_decode() or mode.is_target_verify()):
+            return None
+        physical_tokens = input_ids.numel()
+        if not 0 < physical_tokens < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD:
+            return None
+        if _get_processed_token_count(forward_batch, physical_tokens) == 0:
+            return None
+        return ple
 
     def prewarm_fused_hc(self) -> None:
         # Every layer's HC sites share one kernel specialization; the mixer has no inject.
@@ -2816,6 +2994,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             and forward_batch.forward_mode.is_extend()
         )
         ple_batch = None
+        ple_side = (
+            None if breakable_ple else self._rnd_ple_side_for(input_ids, forward_batch)
+        )
         if breakable_ple:
             ple_batch = _BreakablePLEBatch()
             _breakable_prepare_ple_batch(
@@ -2823,6 +3004,13 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 ngram_size=self.ple_ngram_size,
                 ngram_eos_token_id=self.ple_ngram_eos_token_id,
                 holder=ple_batch,
+            )
+        elif ple_side is not None:
+            ple_batch = ple_side.rnd_start_side(
+                input_ids,
+                forward_batch,
+                ngram_size=self.ple_ngram_size,
+                ngram_eos_token_id=self.ple_ngram_eos_token_id,
             )
         elif self.has_ple:
             ple_batch = _prepare_ple_batch(
@@ -2837,7 +3025,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             layer = self.layers[i]
             if i + 1 < self.end_layer:
                 next_ple = self.layers[i + 1].ple
-                if next_ple is not None:
+                if next_ple is not None and next_ple is not ple_side:
                     if breakable_ple:
                         _breakable_ple_prefetch(ple=next_ple, batch=ple_batch)
                     else:
@@ -2869,6 +3057,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
 
             prepared_norm = norms.output
 
+        if ple_side is not None and ple_side._rnd_side_state is not None:
+            raise RuntimeError("PLE side stream was forked but never joined")
         if breakable_ple:
             _breakable_commit_ple_batch(batch=ple_batch)
         else:
