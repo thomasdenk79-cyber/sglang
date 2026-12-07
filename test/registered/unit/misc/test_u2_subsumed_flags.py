@@ -9,6 +9,10 @@
   (moePackGroupsEnabled), not by SGLang Python. It packs the expert group list
   for the prologue search; routes are not dropped, so it is exact. Parity
   depends on the FlashInfer overlay, not on this tree.
+* SGLANG_SWIZZLE_ON_DEVICE: A05 opt-in that built the NVFP4 block-scale
+  swizzle on the scale's GPU instead of on the CPU followed by .cuda(). U2's
+  upstream swizzle_blockscale always pads and permutes on scale.device, which
+  is the A05 on-device path (a pure pad + permute, so bytes are identical).
 """
 
 import re
@@ -34,6 +38,17 @@ class TestU2SubsumedFlags(unittest.TestCase):
         pattern = re.compile(r"environ[^\n]*FLASHINFER_MOE_PACK_GROUPS")
         for path in SRT.rglob("*.py"):
             self.assertIsNone(pattern.search(path.read_text()), str(path))
+
+    def test_swizzle_blockscale_always_on_device(self):
+        text = (SRT / "layers" / "quantization" / "utils.py").read_text()
+        body = text.split("def swizzle_blockscale(", 1)[1].split("\ndef ", 1)[0]
+        self.assertRegex(
+            body,
+            r"padded_scale = torch\.zeros\(\s*\(B, M_padded, K_padded\), "
+            r"dtype=scale\.dtype, device=scale\.device\s*\)",
+        )
+        self.assertNotIn(".cuda()", body)
+        self.assertNotIn("SGLANG_SWIZZLE_ON_DEVICE", text)
 
 
 if __name__ == "__main__":
