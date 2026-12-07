@@ -3195,6 +3195,12 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
 
+    @classmethod
+    def mtp_draft_prefetch_filter(cls):
+        from sglang.srt.models.qwen4_exp_mtp import mtp_draft_prefetch_filter
+
+        return mtp_draft_prefetch_filter()
+
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")
 

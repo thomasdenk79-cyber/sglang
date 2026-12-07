@@ -4,20 +4,24 @@
 
 """Utilities for downloading and initializing model weights."""
 
+import atexit
 import collections
 import concurrent.futures
 import contextlib
+import ctypes
 import fnmatch
 import glob
 import hashlib
 import itertools
 import json
 import logging
+import mmap
 import os
 import re
 import struct
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -1093,6 +1097,234 @@ def filter_duplicate_safetensors_files(
     # Filter out any fields that are not found in the index file.
     hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
     return hf_weights_files
+
+
+class _MtpDraftPrefetchHold:
+    def __init__(self):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.mmap.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_long,
+        )
+        self.libc.mmap.restype = ctypes.c_void_p
+        for fn in (self.libc.mlock, self.libc.munlock, self.libc.munmap):
+            fn.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+            fn.restype = ctypes.c_int
+        self.released = threading.Event()
+        self.mappings = []
+        self.bytes_locked = 0
+        self.started_at = None
+
+    def unmap(self, address, length):
+        try:
+            self.libc.munlock(address, length)
+        finally:
+            self.libc.munmap(address, length)
+
+    def lock_range(self, fd, start, end):
+        if self.released.is_set():
+            return False
+        page_size = mmap.PAGESIZE
+        offset = start // page_size * page_size
+        # Count the full pages charged against the process's memlock limit.
+        length = (end + page_size - 1) // page_size * page_size - offset
+        address = self.libc.mmap(
+            None, length, mmap.PROT_READ, mmap.MAP_SHARED, fd, offset
+        )
+        if address == ctypes.c_void_p(-1).value:
+            logger.warning(
+                "MTP draft prefetch mmap failed (errno %d)", ctypes.get_errno()
+            )
+            return False
+
+        kept = False
+        try:
+            if self.released.is_set():
+                return False
+            if self.libc.mlock(address, length) != 0:
+                logger.warning(
+                    "MTP draft prefetch mlock failed (errno %d)", ctypes.get_errno()
+                )
+                return False
+            # Release can run during mlock. Publish the mapping only if this
+            # hold is still active, and otherwise clean it up locally.
+            with _mtp_draft_prefetch_hold_lock:
+                if not self.released.is_set():
+                    if self.started_at is None:
+                        self.started_at = time.perf_counter()
+                    self.mappings.append((address, length))
+                    self.bytes_locked += length
+                    kept = True
+            return kept
+        finally:
+            if not kept:
+                self.unmap(address, length)
+
+
+_mtp_draft_prefetch_holds = set()
+_mtp_draft_prefetch_hold_lock = threading.Lock()
+
+
+def _release_mtp_draft_prefetch(reason, hold=None):
+    bytes_held = 0
+    started_at = None
+    with _mtp_draft_prefetch_hold_lock:
+        holds = (
+            list(_mtp_draft_prefetch_holds)
+            if hold is None
+            else _mtp_draft_prefetch_holds.intersection((hold,))
+        )
+        for current in holds:
+            current.released.set()
+            _mtp_draft_prefetch_holds.remove(current)
+            for address, length in current.mappings:
+                try:
+                    current.unmap(address, length)
+                except Exception as exc:
+                    logger.warning(
+                        "MTP draft prefetch unmap failed (%s)", type(exc).__name__
+                    )
+                bytes_held += length
+            current.mappings.clear()
+            if current.started_at is not None:
+                if started_at is None or current.started_at < started_at:
+                    started_at = current.started_at
+    if bytes_held:
+        logger.info(
+            "MTP draft prefetch hold released (%s): %.2f GB held for %.1f s",
+            reason,
+            bytes_held / 1e9,
+            time.perf_counter() - started_at,
+        )
+
+
+def release_mtp_draft_prefetch(reason: str) -> None:
+    """Release all held draft mappings and cancel any in-flight holds."""
+    with contextlib.suppress(Exception):
+        _release_mtp_draft_prefetch(reason)
+
+
+atexit.register(release_mtp_draft_prefetch, "atexit")
+
+
+def start_mtp_draft_prefetch(
+    hf_folder: str, index_file: str, name_filter: Callable[[str], bool]
+) -> Optional[threading.Thread]:
+    """Warm the indexed draft tensor ranges in the OS page cache."""
+    hold = None
+    try:
+        with open(os.path.join(hf_folder, index_file)) as f:
+            weight_map = json.load(f)["weight_map"]
+        keys_by_shard = collections.defaultdict(list)
+        for name, shard in weight_map.items():
+            if name_filter(name):
+                keys_by_shard[shard].append(name)
+        if not keys_by_shard:
+            return None
+        if envs.SGLANG_MTP_PREFETCH_LOCK.get():
+            hold_seconds = envs.SGLANG_MTP_PREFETCH_HOLD_S.get()
+            hold = _MtpDraftPrefetchHold()
+
+        def prefetch():
+            started_at = time.perf_counter()
+            bytes_read = 0
+            shard_name = "<unopened>"
+            try:
+                block_size = _get_prefetch_block_size()
+                if block_size <= 0:
+                    raise ValueError("Prefetch block size must be positive")
+                buffer = memoryview(bytearray(block_size))
+                for shard, names in keys_by_shard.items():
+                    shard_name = os.path.basename(shard)
+                    with open(os.path.join(hf_folder, shard), "rb", buffering=0) as f:
+                        (header_len,) = struct.unpack("<Q", f.read(8))
+                        data_start = 8 + header_len
+                        file_size = os.fstat(f.fileno()).st_size
+                        # Safetensors limits its JSON header to 100 MB.
+                        if header_len > 100_000_000 or data_start > file_size:
+                            raise ValueError("Invalid safetensors header length")
+                        header = json.loads(f.read(header_len))
+                        ranges = []
+                        for name in names:
+                            start, end = header[name]["data_offsets"]
+                            if not 0 <= start <= end <= file_size - data_start:
+                                raise ValueError("Invalid safetensors data offsets")
+                            ranges.append((data_start + start, data_start + end))
+
+                        merged = []
+                        for start, end in sorted(ranges):
+                            if merged and start <= merged[-1][1]:
+                                merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+                            else:
+                                merged.append((start, end))
+
+                        for start, end in merged:
+                            if (
+                                hold is not None
+                                and start < end
+                                and hold.lock_range(f.fileno(), start, end)
+                            ):
+                                bytes_read += end - start
+                                continue
+                            f.seek(start)
+                            remaining = end - start
+                            while remaining:
+                                count = f.readinto(buffer[: min(remaining, block_size)])
+                                if not count:
+                                    raise EOFError("Unexpected end of safetensors shard")
+                                bytes_read += count
+                                remaining -= count
+            except Exception as exc:
+                logger.warning(
+                    "MTP draft prefetch stopped at %s (%s)",
+                    shard_name,
+                    type(exc).__name__,
+                )
+                return
+            message = "MTP draft prefetch: %d keys in %d shards, %.2f GB read in %.2f s"
+            args = (
+                sum(map(len, keys_by_shard.values())),
+                len(keys_by_shard),
+                bytes_read / 1e9,
+                time.perf_counter() - started_at,
+            )
+            if hold is not None:
+                message += ", locked %.2f GB"
+                args += (hold.bytes_locked / 1e9,)
+            logger.info(message, *args)
+
+        def prefetch_and_hold():
+            try:
+                try:
+                    prefetch()
+                    if hold.bytes_locked:
+                        hold.released.wait(timeout=hold_seconds)
+                finally:
+                    _release_mtp_draft_prefetch("timeout", hold)
+            except Exception as exc:
+                logger.warning(
+                    "MTP draft prefetch hold failed (%s)", type(exc).__name__
+                )
+
+        thread = threading.Thread(
+            target=prefetch if hold is None else prefetch_and_hold,
+            name="mtp-draft-prefetch",
+            daemon=True,
+        )
+        if hold is not None:
+            with _mtp_draft_prefetch_hold_lock:
+                _mtp_draft_prefetch_holds.add(hold)
+        thread.start()
+        return thread
+    except Exception as exc:
+        if hold is not None:
+            _release_mtp_draft_prefetch("start failed", hold)
+        logger.warning("MTP draft prefetch could not start (%s)", type(exc).__name__)
+        return None
 
 
 def maybe_add_mtp_safetensors(
