@@ -1628,6 +1628,251 @@ def _prefetch_all_checkpoints(
     return handle
 
 
+class _WeightReadaheadMincore:
+    def __init__(self):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.mmap.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_long,
+        )
+        self.libc.mmap.restype = ctypes.c_void_p
+        self.libc.mincore.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_ubyte),
+        )
+        self.libc.mincore.restype = ctypes.c_int
+        self.libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+        self.libc.madvise.restype = ctypes.c_int
+        self.libc.munmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+        self.libc.munmap.restype = ctypes.c_int
+
+    def map(self, fd, size):
+        address = self.libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+        if address == ctypes.c_void_p(-1).value:
+            raise OSError(ctypes.get_errno())
+        return address
+
+    def resident(self, address, length, pages):
+        if self.libc.mincore(address, length, pages) != 0:
+            raise OSError(ctypes.get_errno())
+        count = (length + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+        return b"\x00" not in ctypes.string_at(pages, count)
+
+    def populate(self, address, length):
+        if self.libc.madvise(address, length, 22) != 0:  # MADV_POPULATE_READ
+            raise OSError(ctypes.get_errno())
+
+    def unmap(self, address, size):
+        if self.libc.munmap(address, size) != 0:
+            raise OSError(ctypes.get_errno())
+
+
+class _WeightReadaheadHandle:
+    def __init__(self, files):
+        self._files = files
+        self._condition = threading.Condition()
+        self._cancel = threading.Event()
+        self._threads = []
+        self._consumed = self._next = 0
+        self._offsets = [0]
+        self._started_at = time.perf_counter()
+        self._ahead_gb = 0.0
+        self._mincore = None
+        self._touch = False
+        self._touch_lock = threading.Lock()
+        self.bytes_read = 0
+        self.bytes_cached = 0
+        self.bytes_touched = 0
+        self.files_started = 0
+        self.max_bytes_ahead = 0
+        self.window_wait = 0.0
+        self.errors = 0
+        self.stopped_early = False
+
+    def start(self):
+        thread_count = envs.SGLANG_WEIGHT_READAHEAD_THREADS.get()
+        ahead_gb = envs.SGLANG_WEIGHT_READAHEAD_AHEAD_GB.get()
+        self._touch = envs.SGLANG_WEIGHT_READAHEAD_TOUCH.get()
+        block_size = envs.SGLANG_PREFETCH_BLOCK_SIZE_MB.get() * (1 << 20)
+        if (
+            thread_count < 1
+            or block_size < 1
+            or not math.isfinite(ahead_gb)
+            or ahead_gb < 0
+        ):
+            raise ValueError("Invalid weight readahead settings")
+        self._ahead_gb = ahead_gb
+        self._ahead_bytes = int(ahead_gb * (1 << 30))
+        self._block_size = block_size
+        self._offsets.extend(
+            itertools.accumulate(os.path.getsize(path) for path in self._files)
+        )
+        try:
+            self._mincore = _WeightReadaheadMincore()
+        except Exception:
+            self._record_error()
+        for index in range(thread_count):
+            thread = threading.Thread(
+                target=self._worker, name=f"weight-readahead-{index}", daemon=True
+            )
+            thread.start()
+            self._threads.append(thread)
+
+    def _record_error(self):
+        with self._condition:
+            self.errors += 1
+
+    def _touch_resident(self, address, length):
+        # Touch outside the lock so the readahead threads stay parallel;
+        # the lock only makes a failure disable touching and count once.
+        if not self._touch:
+            return False
+        try:
+            self._mincore.populate(address, length)
+        except Exception:
+            with self._touch_lock:
+                if self._touch:
+                    self._touch = False
+                    self._record_error()
+            return False
+        return True
+
+    def _claim_file(self):
+        with self._condition:
+            while not self._cancel.is_set() and self._next < len(self._files):
+                index = self._next
+                ahead = self._offsets[index + 1] - self._offsets[self._consumed]
+                if index == self._consumed or ahead <= self._ahead_bytes:
+                    self._next += 1
+                    self.files_started += 1
+                    self.max_bytes_ahead = max(self.max_bytes_ahead, ahead)
+                    return index
+                wait_start = time.perf_counter()
+                self._condition.wait()
+                self.window_wait += time.perf_counter() - wait_start
+        return None
+
+    def _worker(self):
+        try:
+            buffer = memoryview(bytearray(self._block_size))
+            page_count = (self._block_size + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+            pages = (ctypes.c_ubyte * page_count)()
+            while (index := self._claim_file()) is not None:
+                try:
+                    self._read_file(index, buffer, pages)
+                except Exception:
+                    self._record_error()
+        except Exception:
+            self._record_error()
+
+    def _read_file(self, index, buffer, pages):
+        size = self._offsets[index + 1] - self._offsets[index]
+        with open(self._files[index], "rb", buffering=0) as file:
+            fd = file.fileno()
+            address = None
+            if self._mincore is not None and size:
+                try:
+                    address = self._mincore.map(fd, size)
+                except Exception:
+                    self._record_error()
+            try:
+                for offset in range(0, size, self._block_size):
+                    if self._cancel.is_set():
+                        break
+                    length = min(self._block_size, size - offset)
+                    if address is not None:
+                        try:
+                            resident = self._mincore.resident(
+                                address + offset, length, pages
+                            )
+                        except Exception:
+                            self._record_error()
+                        else:
+                            if resident:
+                                touched = self._touch and self._touch_resident(
+                                    address + offset, length
+                                )
+                                with self._condition:
+                                    self.bytes_cached += length
+                                    if touched:
+                                        self.bytes_touched += length
+                                continue
+                    remaining = length
+                    while remaining and not self._cancel.is_set():
+                        read = os.preadv(
+                            fd, [buffer[:remaining]], offset + length - remaining
+                        )
+                        if not read:
+                            raise EOFError
+                        remaining -= read
+                        with self._condition:
+                            self.bytes_read += read
+            finally:
+                if address is not None:
+                    self._mincore.unmap(address, size)
+
+    def advance(self, consumed):
+        with self._condition:
+            self._consumed = consumed
+            # The loader may have overtaken the readahead workers.
+            self._next = max(self._next, consumed)
+            self._condition.notify_all()
+
+    def stop(self):
+        with self._condition:
+            if self._cancel.is_set():
+                return
+            self.stopped_early = self._consumed < len(self._files)
+            self._cancel.set()
+            self._condition.notify_all()
+        deadline = time.perf_counter() + 10
+        for thread in self._threads:
+            try:
+                thread.join(timeout=max(0.0, deadline - time.perf_counter()))
+            except Exception:
+                self._record_error()
+        gib = 1 << 30
+        with self._condition:
+            stats = (
+                self.bytes_read / gib,
+                self._offsets[-1] / gib,
+                self.files_started,
+                len(self._files),
+                self.bytes_cached / gib,
+                time.perf_counter() - self._started_at,
+                len(self._threads),
+                self._ahead_gb,
+                self.window_wait,
+                self.errors,
+                self.stopped_early,
+                self.bytes_touched / gib,
+            )
+        logger.info(
+            "Weight readahead: read %.1f GiB of %.1f GiB "
+            "(%d/%d shards started, %.1f GiB already cached) in %.1f s; "
+            "%d threads, ahead %.0f GiB, window wait %.1f s, errors %d, stopped early %s"
+            ", touched %.1f GiB",
+            *stats,
+        )
+
+
+def start_weight_readahead(files: List[str]) -> Optional[_WeightReadaheadHandle]:
+    """Start bounded background reads for an mmap safetensors iterator."""
+    if not envs.SGLANG_WEIGHT_READAHEAD.get():
+        return None
+    handle = _WeightReadaheadHandle(files)
+    try:
+        handle.start()
+    except Exception:
+        handle._record_error()
+    return handle
+
+
 def _drop_file_cache_after_load(path: str) -> None:
     """Release of checkpoint pages after weights have been copied out. Used to avoid CPU OOM in RL."""
     posix_fadvise = getattr(os, "posix_fadvise", None)
@@ -2072,24 +2317,38 @@ def safetensors_weights_iterator(
             sorted(hf_weights_files), num_threads=prefetch_num_threads
         )
 
-    for st_file in tqdm(
-        hf_weights_files,
-        desc="Loading safetensors checkpoint shards",
-        disable=not enable_tqdm,
-        bar_format=BAR_FORMAT,
-        position=tqdm._get_free_pos(),
-    ):
-        if disable_mmap:
-            with open(st_file, "rb") as f:
-                result = safetensors.torch.load(f.read())
-                for name in sorted(result.keys()):
-                    yield name, result[name]
-        else:
-            with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                for name in f.keys():
-                    yield name, f.get_tensor(name)
-        if drop_cache_after_load:
-            _drop_file_cache_after_load(st_file)
+    readahead = (
+        start_weight_readahead(hf_weights_files)
+        if not prefetch and not disable_mmap
+        else None
+    )
+    try:
+        for consumed, st_file in enumerate(
+            tqdm(
+                hf_weights_files,
+                desc="Loading safetensors checkpoint shards",
+                disable=not enable_tqdm,
+                bar_format=BAR_FORMAT,
+                position=tqdm._get_free_pos(),
+            ),
+            1,
+        ):
+            if disable_mmap:
+                with open(st_file, "rb") as f:
+                    result = safetensors.torch.load(f.read())
+                    for name in sorted(result.keys()):
+                        yield name, result[name]
+            else:
+                with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
+                    for name in f.keys():
+                        yield name, f.get_tensor(name)
+            if drop_cache_after_load:
+                _drop_file_cache_after_load(st_file)
+            if readahead is not None:
+                readahead.advance(consumed)
+    finally:
+        if readahead is not None:
+            readahead.stop()
     if prefetch_handle is not None:
         prefetch_handle.stop()
 
@@ -2335,54 +2594,67 @@ def buffered_multi_thread_safetensors_weights_iterator(
     buffer_size = max_workers + 1
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        file_iter = iter(hf_weights_files)
-        pending: collections.deque = collections.deque()
+        readahead = (
+            start_weight_readahead(hf_weights_files)
+            if not prefetch and not disable_mmap
+            else None
+        )
+        try:
+            file_iter = iter(hf_weights_files)
+            pending: collections.deque = collections.deque()
 
-        next_file = next(file_iter, None)
-        inflight_bytes = 0
+            next_file = next(file_iter, None)
+            inflight_bytes = 0
 
-        def fill_window():
-            nonlocal next_file, inflight_bytes
-            while next_file is not None and len(pending) < buffer_size:
-                size = os.path.getsize(next_file)
-                if (
-                    max_inflight_bytes is not None
-                    and pending
-                    and inflight_bytes + size > max_inflight_bytes
-                ):
-                    break
-                pending.append(
-                    (next_file, size, executor.submit(_load_file, next_file))
-                )
-                inflight_bytes += size
-                next_file = next(file_iter, None)
+            def fill_window():
+                nonlocal next_file, inflight_bytes
+                while next_file is not None and len(pending) < buffer_size:
+                    size = os.path.getsize(next_file)
+                    if (
+                        max_inflight_bytes is not None
+                        and pending
+                        and inflight_bytes + size > max_inflight_bytes
+                    ):
+                        break
+                    pending.append(
+                        (next_file, size, executor.submit(_load_file, next_file))
+                    )
+                    inflight_bytes += size
+                    next_file = next(file_iter, None)
 
-        fill_window()
+            fill_window()
 
-        with tqdm(
-            total=len(hf_weights_files),
-            desc="Multi-thread loading shards",
-            disable=not enable_tqdm,
-            bar_format=BAR_FORMAT,
-            position=tqdm._get_free_pos(),
-        ) as pbar:
-            while pending:
-                st_file, size, future = pending.popleft()
-                state_dict = future.result()
-                del future  # let GC reclaim the Future's internal result
+            consumed = 0
+            with tqdm(
+                total=len(hf_weights_files),
+                desc="Multi-thread loading shards",
+                disable=not enable_tqdm,
+                bar_format=BAR_FORMAT,
+                position=tqdm._get_free_pos(),
+            ) as pbar:
+                while pending:
+                    st_file, size, future = pending.popleft()
+                    state_dict = future.result()
+                    del future  # let GC reclaim the Future's internal result
 
-                # Replenish the window.
-                inflight_bytes -= size
-                fill_window()
+                    # Replenish the window.
+                    inflight_bytes -= size
+                    fill_window()
 
-                for name in sorted(state_dict.keys()):
-                    yield name, state_dict[name]
-                del state_dict
-                if drop_cache_after_load:
-                    # DONTNEED reduces page-cache pressure after copying weights,
-                    # but later mmap-backed tensor access may fault pages again.
-                    _drop_file_cache_after_load(st_file)
-                pbar.update(1)
+                    for name in sorted(state_dict.keys()):
+                        yield name, state_dict[name]
+                    del state_dict
+                    if drop_cache_after_load:
+                        # DONTNEED reduces page-cache pressure after copying weights,
+                        # but later mmap-backed tensor access may fault pages again.
+                        _drop_file_cache_after_load(st_file)
+                    if readahead is not None:
+                        consumed += 1
+                        readahead.advance(consumed)
+                    pbar.update(1)
+        finally:
+            if readahead is not None:
+                readahead.stop()
     if prefetch_handle is not None:
         prefetch_handle.stop()
 
