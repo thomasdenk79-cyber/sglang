@@ -685,13 +685,98 @@ def alloc_registered_memfd(
         )
     finally:
         os.close(fd)
-    tensor = _registered_tensor_from_mapping(mapping, dims, dtype, cuda_device=cuda_device)
-    logger.info(
-        "Registered host memfd: bytes=%d seconds=%.3f",
-        n_bytes,
-        time.perf_counter() - started,
-    )
+    # Populate and cudaHostRegister both hold the mmap_lock while they walk the
+    # table, stalling the target load's main thread; pieces let it in between.
+    # Both default to 0: no populate and one register, the stock U2 path.
+    populate_chunk = _ple_chunk_bytes("SGLANG_PLE_EARLY_POPULATE_CHUNK_MB", 0, mmap.PAGESIZE)
+    register_chunk = _ple_chunk_bytes("SGLANG_PLE_EARLY_REGISTER_CHUNK_MB", 0, mmap.PAGESIZE)
+    if populate_chunk > 0 and hasattr(mapping, "madvise"):
+        from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
+            _MADV_POPULATE_WRITE,
+        )
+
+        try:
+            for offset in range(0, alloc_bytes, populate_chunk):
+                mapping.madvise(
+                    _MADV_POPULATE_WRITE,
+                    offset,
+                    min(populate_chunk, alloc_bytes - offset),
+                )
+        except OSError:
+            pass  # Registration faults in any pages that are still missing.
+    populated = time.perf_counter()
+    if register_chunk <= 0 or register_chunk >= n_bytes:
+        tensor = _registered_tensor_from_mapping(
+            mapping, dims, dtype, cuda_device=cuda_device
+        )
+        pieces = 1
+    else:
+        buffer = torch.frombuffer(mapping, dtype=dtype, count=count).reshape(dims)
+        owner = (ctypes.c_uint8 * n_bytes).from_address(buffer.data_ptr())
+        tensor = torch.frombuffer(owner, dtype=dtype).reshape(dims)
+        regions = _register_in_pieces(buffer, n_bytes, register_chunk, cuda_device)
+        cleanup = weakref.finalize(
+            owner, _release_registered_pieces, regions, cuda_device
+        )
+        cleanup.atexit = False
+        pieces = len(regions)
+    if populate_chunk <= 0 and pieces == 1:
+        logger.info(
+            "Registered host memfd: bytes=%d seconds=%.3f",
+            n_bytes,
+            time.perf_counter() - started,
+        )
+    else:
+        logger.info(
+            "Registered host memfd: bytes=%d populate=%.3fs register=%.3fs "
+            "(populate chunk %d MiB, register pieces %d)",
+            n_bytes,
+            populated - started,
+            time.perf_counter() - populated,
+            populate_chunk >> 20,
+            pieces,
+        )
     return tensor
+
+
+def _ple_chunk_bytes(name: str, default_mb: int, page: int) -> int:
+    """Page-multiple bytes from a MiB setting; a bad or negative value means the default."""
+    try:
+        mb = int(os.environ.get(name, default_mb))
+    except ValueError:
+        mb = default_mb
+    if mb < 0:
+        mb = default_mb
+    return (mb << 20) // page * page
+
+
+def _register_in_pieces(buffer, n_bytes, piece, cuda_device):
+    """cudaHostRegister one mapping in page-aligned pieces; on failure undo and raise.
+
+    The GPU reads the table through the host pointer (UVA), and each piece is
+    mapped at its own host address, so the pieces cover the same range as one
+    registration would.
+    """
+    flat = buffer.view(-1).view(torch.uint8)
+    assert flat.numel() == n_bytes
+    regions = []
+    with torch.cuda.device(cuda_device):
+        try:
+            for offset in range(0, n_bytes, piece):
+                region = flat[offset : min(offset + piece, n_bytes)]
+                _cuda_host_register(region)
+                regions.append(region)
+        except BaseException:
+            for region in regions:
+                _cuda_host_unregister(region)
+            raise
+    return regions
+
+
+def _release_registered_pieces(regions, cuda_device: torch.device) -> None:
+    with torch.cuda.device(cuda_device):
+        for region in regions:
+            _cuda_host_unregister(region)
 
 
 def alloc_with_host_register(
