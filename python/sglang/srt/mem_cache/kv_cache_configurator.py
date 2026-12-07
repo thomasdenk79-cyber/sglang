@@ -3411,9 +3411,12 @@ class KVCacheConfigurator:
         # already resident (model weights, etc.) is thus charged against it.
         # Weight-loading temporaries can still be referenced at this point, and
         # empty_cache() (which get_available_gpu_memory already calls) cannot
-        # reclaim referenced blocks. Without collecting first, the KV budget is
-        # measured against an understated free-memory figure and the pool can be
-        # sized orders of magnitude too small while GPU memory sits idle.
+        # reclaim referenced blocks. Pending operations can also hold caching-
+        # allocator blocks until their CUDA events complete. Wait for that work
+        # before measuring the tight static-budget margin, then collect Python
+        # references and release the allocator cache.
+        if self.device == "cuda":
+            torch.cuda.synchronize(self.gpu_id)
         gc.collect()
         solo_join = get_exec().moe.is_ep_offset_joiner  # No WORLD peers to poll.
         available_gpu_memory = get_available_gpu_memory(
