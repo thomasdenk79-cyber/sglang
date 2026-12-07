@@ -166,6 +166,30 @@ class TestCutlassMoeOomRetry(CustomTestCase):
         torch.testing.assert_close(output, scales)
         empty_cache.assert_called_once_with()
 
+    def test_split_accepts_tensor_result_and_copies_non_aliased_output(self):
+        output = torch.zeros(4, 2)
+
+        def call(**kwargs):
+            if kwargs["input"].shape[0] == 4:
+                raise MemoryError("CUDA out of memory")
+            return kwargs["token_final_scales"][:, :2].clone()
+
+        scales = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+        with (
+            mock.patch("torch.cuda.is_current_stream_capturing", return_value=False),
+            mock.patch("torch.cuda.empty_cache"),
+        ):
+            result = _call_cutlass_moe_with_oom_retry(
+                call,
+                input=torch.zeros(4, 3),
+                output=output,
+                token_selected_experts=torch.zeros(4, 2, dtype=torch.int32),
+                token_final_scales=scales,
+            )
+
+        self.assertIs(result[0], output)
+        torch.testing.assert_close(output, scales)
+
     def test_unsplittable_oom_and_host_memory_error_propagate(self):
         cuda_call = mock.Mock(side_effect=torch.cuda.OutOfMemoryError("workspace"))
         with (
