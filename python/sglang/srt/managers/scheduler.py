@@ -458,6 +458,7 @@ from sglang.srt.utils import (
     set_random_seed,
     suppress_other_loggers,
     triton_load_watch,
+    triton_preload,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.device import is_confidential_compute, is_npu
@@ -2305,6 +2306,8 @@ class Scheduler(
         """
         # Engine init (graph capture, warmups) is done; from here on any
         # Triton kernel device-load is a lazy first-use at serving time.
+        triton_preload.preload()
+        triton_preload.install_recorder()
         triton_load_watch.install()
         triton_load_watch.mark_serving_started()
 
