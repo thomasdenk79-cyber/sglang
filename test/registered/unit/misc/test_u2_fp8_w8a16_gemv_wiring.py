@@ -38,5 +38,18 @@ class TestU2Fp8W8A16GemvWiring(unittest.TestCase):
         self.assertIn("out: Optional[torch.Tensor] = None", text)
 
 
+class TestU2Fp8W8a16GemvPrealloc(unittest.TestCase):
+    def test_scratch_preallocated_before_capture(self):
+        from pathlib import Path
+
+        text = (
+            Path(__file__).resolve().parents[4]
+            / "python/sglang/srt/layers/quantization/fp8.py"
+        ).read_text()
+        body = text.split("    def process_weights_after_loading(self, layer: Module)", 1)[1]
+        body = body.split("    def _w8a16_gemv_ok(", 1)[0]
+        self.assertIn("prealloc(layer.weight.device)", body)
+
+
 if __name__ == "__main__":
     unittest.main()
