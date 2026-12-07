@@ -3461,6 +3461,14 @@ class KVCacheConfigurator:
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
         rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
+        logger.info(
+            "KV memory profile: pre=%.3fGB free=%.3fGB slack=%.3fGB mm=%.3fGB rest=%.3fGB",
+            pre_model_load_memory,
+            available_gpu_memory,
+            slack_gb,
+            mm_reservation_gb,
+            rest_memory,
+        )
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
