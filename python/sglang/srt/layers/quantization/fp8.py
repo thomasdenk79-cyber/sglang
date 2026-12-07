@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os as _os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
@@ -151,6 +152,12 @@ if TYPE_CHECKING:
     from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 _is_hip = is_hip()
+
+# U2-P02: one-token W8A16 Triton GEMV for per-channel FP8 dense layers (A05 port).
+_W8A16_GEMV_ENABLED = _os.environ.get("SGLANG_FP8_W8A16_GEMV", "0") == "1"
+_W8A16_GEMV_MAX_M = int(_os.environ.get("SGLANG_FP8_W8A16_GEMV_MAX_M", "16"))
+if _W8A16_GEMV_MAX_M > 32:
+    raise ValueError("SGLANG_FP8_W8A16_GEMV_MAX_M must be <= 32")
 _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_npu = is_npu()
@@ -1535,6 +1542,50 @@ class Fp8LinearMethod(LinearMethodBase):
             # Activations not quantized for marlin.
             del layer.input_scale
 
+    def _w8a16_gemv_ok(self, layer: torch.nn.Module, x: torch.Tensor) -> bool:
+        """Whether `apply` would route this call through the W8A16 Triton GEMV."""
+        if not _W8A16_GEMV_ENABLED or not isinstance(x, torch.Tensor):
+            return False
+        from sglang.srt.model_executor.forward_context import get_gemv_m_limit
+
+        return (
+            not self.use_marlin
+            and not self.block_quant
+            and not self.use_mxfp8
+            and x.dim() == 2
+            and x.shape[0] <= get_gemv_m_limit(_W8A16_GEMV_MAX_M)
+            and x.dtype == torch.bfloat16
+            and layer.weight.dtype == torch.float8_e4m3fn
+            and layer.weight_scale.numel() == layer.weight.shape[1]
+        )
+
+    def apply_into(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        out: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """`apply` writing straight into `out`, or None when that is not possible.
+
+        Only the W8A16 GEMV path can do this; callers fall back to `apply` on None.
+        The GEMV rounds its fp32 accumulator to bf16 first, so an fp32 `out` is
+        bit-identical to `apply` followed by `out.copy_(...)`.
+        """
+        if bias is not None or not self._w8a16_gemv_ok(layer, x):
+            return None
+        from sglang.srt.layers.quantization.w8a16_gemv import w8a16_gemv
+
+        w = layer.weight.t()
+        if (
+            tuple(out.shape) != (x.shape[0], w.shape[0])
+            or out.dtype not in (torch.bfloat16, torch.float32)
+            or out.device != x.device
+            or out.stride(1) != 1
+        ):
+            return None
+        return w8a16_gemv(x, w, layer.weight_scale, out=out)
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -1556,6 +1607,17 @@ class Fp8LinearMethod(LinearMethodBase):
                 size_k=layer.input_size_per_partition,
                 bias=bias,
             )
+
+        # Weight-only FP8 (W8A16) Triton GEMV for skinny decode/verify shapes.
+        # Opt-in via SGLANG_FP8_W8A16_GEMV=1; requires the per-channel cutlass
+        # weight layout (weight stored transposed [K, N], weight_scale [N, 1]).
+        if self._w8a16_gemv_ok(layer, x):
+            from sglang.srt.layers.quantization.w8a16_gemv import w8a16_gemv
+
+            y = w8a16_gemv(x, layer.weight.t(), layer.weight_scale)
+            if bias is not None:
+                y = y + bias
+            return y
 
         if _is_hip and self.block_fp8_as_mxfp8 and self.mxfp8_dense_backend.is_gfx95():
             return fp8_hip.apply_dense(self, layer, x, bias)
