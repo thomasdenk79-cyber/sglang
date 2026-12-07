@@ -85,6 +85,7 @@ from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.device import get_cuda_version, get_device_capability, is_cuda
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.moe.draft_moe_gemv import DraftMoeGemvRunner
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
     from sglang.srt.layers.moe.token_dispatcher import (
         CombineInput,
@@ -2831,6 +2832,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             self.enable_flashinfer_trtllm_moe and not get_moe_a2a_backend().is_megamoe()
         )
         self._cache_permute_indices = {}
+        # Set by enable_draft_moe_gemv for draft-model layers (SGLANG_OPT_DRAFT_MOE_GEMV).
+        self.draft_moe_gemv: Optional[DraftMoeGemvRunner] = None
 
     def _resolve_moe_runner_backend(
         self, moe_runner_backend: MoeRunnerBackend
@@ -3833,6 +3836,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             swiglu_alpha, swiglu_beta, swiglu_limit = layer._cutlass_swiglu_params
             slot = getattr(layer, "_nvfp4_layout_slot", None)
             pair_weight = slot[0].pair[slot[1]] if slot and slot[0].is_pair else None
+            if self.draft_moe_gemv is not None and pair_weight is None:
+                combine_input = self.draft_moe_gemv.maybe_apply(
+                    layer=layer, dispatch_output=dispatch_output
+                )
+                if combine_input is not None:
+                    return combine_input
             quant_info = FlashInferCutlassMoeQuantInfo(
                 pair_w2_weight=pair_weight,
                 quant_type="fp4",
