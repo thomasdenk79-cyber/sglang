@@ -2,11 +2,13 @@
 
 import math
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
+from itertools import islice
 from threading import Lock
 from typing import Any, Dict, Iterable, Optional, Set, Tuple, Union
 
@@ -139,6 +141,38 @@ if _is_npu:
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
 
 _VT_TAU = validate_environment()
+
+
+class _ExpertMapIndex:
+    """SGLANG_EXPERT_MAP_INDEX=1: O(1) per-expert mapping lookup at load time.
+
+    Yields the same first match as the linear scan, then the remaining
+    mappings in scan order so a rejected match falls back identically.
+    """
+
+    _pattern = re.compile(r"experts\.(\d+)\.(gate_proj|down_proj|up_proj)\.")
+
+    def __init__(self, mappings):
+        self.mappings = mappings
+        self.by_weight_name = {}
+        for mapping in mappings:
+            self.by_weight_name.setdefault(mapping[1], mapping)
+
+    def find(self, name):
+        matches = set(self._pattern.findall(name))
+        if len(matches) == 1:
+            expert_id, projection = matches.pop()
+            mapping = self.by_weight_name.get(f"experts.{expert_id}.{projection}.")
+            if mapping is not None:
+                return mapping
+        return next((mapping for mapping in self.mappings if mapping[1] in name), None)
+
+    def candidates(self, name):
+        first = self.find(name)
+        if first is not None:
+            yield first
+            # A rejected match must resume at the next mapping in scan order.
+            yield from islice(self.mappings, self.mappings.index(first) + 1, None)
 
 
 def _copy_ple_rows_threaded(dst, src, pool, num_threads):
@@ -3229,6 +3263,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         expert_params_mapping, fused_expert_params_mapping, ignore_suffixes = (
             self._expert_weight_mappings()
         )
+        expert_map_index = (
+            _ExpertMapIndex(expert_params_mapping)
+            if envs.SGLANG_EXPERT_MAP_INDEX.get()
+            else None
+        )
 
         def load_fused_expert_weights(
             name: str,
@@ -3500,11 +3539,12 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 break
             else:
                 is_expert_weight = False
-                current_expert_params_mapping = (
-                    fused_expert_params_mapping
-                    if is_fused_expert
-                    else expert_params_mapping
-                )
+                if is_fused_expert:
+                    current_expert_params_mapping = fused_expert_params_mapping
+                elif expert_map_index is not None:
+                    current_expert_params_mapping = expert_map_index.candidates(name)
+                else:
+                    current_expert_params_mapping = expert_params_mapping
                 for mapping in current_expert_params_mapping:
                     param_name, weight_name, expert_id, shard_id = mapping
                     if weight_name not in name:

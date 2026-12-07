@@ -433,6 +433,8 @@ class Envs:
     # Fallback for the expert_pack load format when --model-loader-extra-config
     # carries no pack_path.
     SGLANG_EXPERT_PACK_PATH = EnvStr(None)
+    # Index expert checkpoint names during load instead of a linear mapping scan.
+    SGLANG_EXPERT_MAP_INDEX = EnvBool(False)
     SGLANG_LOAD_SNAPSHOT_USE_ZMQ = EnvBool(False)
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN = EnvBool(False)
     HF_HUB_DISABLE_XET = EnvBool(False)
