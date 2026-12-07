@@ -3418,6 +3418,8 @@ class KVCacheConfigurator:
         if str(self.device).startswith("cuda"):
             torch.cuda.synchronize(self.gpu_id)
         gc.collect()
+        if str(self.device).startswith("cuda"):
+            torch.cuda.synchronize(self.gpu_id)
         solo_join = get_exec().moe.is_ep_offset_joiner  # No WORLD peers to poll.
         available_gpu_memory = get_available_gpu_memory(
             self.device,
