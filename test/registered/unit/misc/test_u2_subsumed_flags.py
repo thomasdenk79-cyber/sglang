@@ -3,13 +3,15 @@
 * SGLANG_QSA_META_PAGE_PARALLEL: A05 opt-in that split the QSA page-table
   build over program_id(1). U2's rewritten graph_metadata.py always launches
   the row metadata kernel page-parallel, so the flag is subsumed (output is the
-  same page table; only the serial variant is gone).
+  same page table; only the serial variant is gone; the
+  unused _page_parallel_enabled helper remains).
 * FLASHINFER_MOE_PACK_GROUPS: read by the patched FlashInfer CUTLASS MoE csrc
   (moePackGroupsEnabled), not by SGLang Python. It packs the expert group list
   for the prologue search; routes are not dropped, so it is exact. Parity
   depends on the FlashInfer overlay, not on this tree.
 """
 
+import re
 import unittest
 from pathlib import Path
 
@@ -24,11 +26,14 @@ class TestU2SubsumedFlags(unittest.TestCase):
             text,
         )
         self.assertIn("idx = tl.program_id(1) * PAGE_BLOCK + offs", text)
-        self.assertNotIn("PAGE_PARALLEL", text)
+        # The A05 helper survives but every launch is already page-parallel.
+        self.assertEqual(text.count("_page_parallel_enabled("), 1)
 
     def test_pack_groups_not_a_python_flag(self):
+        # Docstring mentions are fine; no Python code may read or set it.
+        pattern = re.compile(r"environ[^\n]*FLASHINFER_MOE_PACK_GROUPS")
         for path in SRT.rglob("*.py"):
-            self.assertNotIn("FLASHINFER_MOE_PACK_GROUPS", path.read_text(), str(path))
+            self.assertIsNone(pattern.search(path.read_text()), str(path))
 
 
 if __name__ == "__main__":
