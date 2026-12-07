@@ -256,12 +256,21 @@ def _call_cutlass_moe_with_oom_retry(call, /, **kwargs):
                 elif value.shape[0] == rows:
                     chunk[key] = value[start:stop]
             result = _call_cutlass_moe_with_oom_retry(call, **chunk)
-            # FlashInfer's public CUTLASS contract returns a singleton list that
-            # aliases the supplied output. Preserve that contract for the caller.
-            if not isinstance(result, list) or len(result) != 1:
+            # FlashInfer returns either the output tensor or a singleton list
+            # holding it; both alias the supplied chunk output in the normal case.
+            if isinstance(result, (list, tuple)):
+                if len(result) != 1:
+                    raise RuntimeError(
+                        "CUTLASS MoE chunk returned an unexpected result shape"
+                    )
+                result = result[0]
+            chunk_out = chunk["output"]
+            if not isinstance(result, torch.Tensor) or result.shape != chunk_out.shape:
                 raise RuntimeError(
                     "CUTLASS MoE chunk returned an unexpected result shape"
                 )
+            if result.data_ptr() != chunk_out.data_ptr():
+                chunk_out.copy_(result)
         return [output]
 
 
