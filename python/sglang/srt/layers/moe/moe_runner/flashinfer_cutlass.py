@@ -570,6 +570,10 @@ def _run_flashinfer_cutlass(
         activation_type=_activation_type(runner_config),
         enable_alltoall=enable_alltoall,
         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
+        # The patched single-node prologue consumes the device length itself.
+        # Other layouts keep the already masked routes and the stock FI ABI.
+        **({"vt_lens": vt_lens} if vt_lens is not None and not enable_alltoall
+           and runner_config.moe_ep_size == 1 else {}),
     )[0]
 
     if quant_info.quant_type in ("bf16", "fp8"):
