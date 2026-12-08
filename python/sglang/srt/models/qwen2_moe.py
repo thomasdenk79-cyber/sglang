@@ -33,6 +33,7 @@ from transformers import PretrainedConfig
 from sglang.kernels.ops.elementwise.elementwise import (
     fused_gate_sigmoid_mul,
     fused_gate_sigmoid_mul_add,
+    shared_expert_gate_sigmoid,
 )
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.distributed import (
@@ -133,6 +134,12 @@ from sglang.srt.utils import (
 from sglang.srt.utils.aiter import use_aiter
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
+# U2-P14 (A05 R6 port): compute the shared-expert gate before the routed experts
+# and let the HC combine's apply stage do the `routed + gate * shared` join, so
+# the separate post-join gate/mul/add kernel disappears from the boundary.
+_SHARED_GATE_EARLY = envs.SGLANG_SHARED_GATE_EARLY.get()
+# The HC apply that absorbs the join only runs at decode widths (<= 32 rows).
+_SHARED_GATE_EARLY_MAX_ROWS = 32
 
 logger = logging.getLogger(__name__)
 
@@ -396,6 +403,14 @@ def _smallm_router_topk_output(block, hidden_states):
 
 
 class Qwen2MoeSparseMoeBlock(nn.Module):
+    # Set by `forward` when SGLANG_SHARED_GATE_EARLY defers the shared-expert
+    # join to the caller's HC combine: (shared_output, fp32 gate per row).
+    _pending_shared_join = None
+    # Set by `_shared_expert_gate_early`, read once by the same forward.
+    _early_gate_value = None
+    # Set True only by a caller that consumes `_pending_shared_join` in its
+    # residual combine (Qwen4Exp); every other model keeps the in-block join.
+    _shared_join_consumer = False
     def __init__(
         self,
         layer_id: int,
@@ -827,6 +842,35 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         router_logits, _ = self.gate(hidden_states)
         return router_logits
 
+    def _shared_gate_early_ok(
+        self, hidden_states: torch.Tensor, use_fused_gate: bool, defer_finalize: bool
+    ) -> bool:
+        """Whether the shared-expert join can be deferred to the HC combine.
+
+        Decode widths only: the HC apply that absorbs the join is decode-only,
+        and deferring at prefill width would pin a [tokens, hidden] tensor per
+        layer. Never together with a deferred MoE finalize, which already
+        carries the gated shared output.
+        """
+        return bool(
+            _SHARED_GATE_EARLY
+            and self._shared_join_consumer
+            and use_fused_gate
+            and not defer_finalize
+            and self.shared_expert is not None
+            and 0 < hidden_states.shape[0] <= _SHARED_GATE_EARLY_MAX_ROWS
+            and self.tp_size == 1
+            and self.moe_a2a_backend.is_none()
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+        )
+
+    def _shared_expert_gate_early(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        self._early_gate_value = shared_expert_gate_sigmoid(
+            hidden_states, self.shared_expert_gate.weight.squeeze()
+        )
+        return self._early_gate_value
+
     def _forward_mega_moe(
         self, hidden_states: torch.Tensor, forward_batch: Optional[ForwardBatch]
     ) -> torch.Tensor:
@@ -934,6 +978,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         hidden_states: torch.Tensor,
         use_fused_gate: bool = False,
         defer_finalize: bool = False,
+        gate_early: bool = False,
     ) -> torch.Tensor:
         current_stream = torch.cuda.current_stream()
 
@@ -956,6 +1001,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             return router_output, shared_output
 
         self.alt_stream.wait_stream(current_stream)
+        # R6: after the fork, so the routed experts on the alt stream do not
+        # wait for it; the shared expert next to it is the shorter branch.
+        if gate_early:
+            self._shared_expert_gate_early(hidden_states)
         if self.shared_expert is not None:
             shared_input = (
                 hidden_states.clone()
@@ -1007,6 +1056,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_dim)
         if defer_finalize and num_tokens == 0:
             raise RuntimeError("Qwen deferred finalize does not support M=0")
+        # Never let a previous call's deferred join be picked up by mistake.
+        self._pending_shared_join = None
 
         if self._use_mega_moe:
             return self._forward_mega_moe(hidden_states, forward_batch)
@@ -1024,6 +1075,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             self.shared_expert_gate is not None
             and not use_intel_amx_backend(self.shared_expert_gate)
             and not is_npu()
+        )
+        # R6 (SGLANG_SHARED_GATE_EARLY): `_shared_gate_early_ok` only decides
+        # *whether*; the launch itself sits inside the parallel region, or the
+        # alt stream would wait on it.
+        gate_early = self._shared_gate_early_ok(
+            hidden_states, use_fused_gate, defer_finalize
         )
 
         if hidden_states.shape[0] == 0:
@@ -1047,8 +1104,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 hidden_states,
                 use_fused_gate=use_fused_gate,
                 defer_finalize=defer_finalize,
+                gate_early=gate_early,
             )
         else:
+            if gate_early:
+                self._shared_expert_gate_early(hidden_states)
             shared_output = self._forward_shared_experts(
                 hidden_states, apply_gate=not use_fused_gate and not defer_finalize
             )
@@ -1074,7 +1134,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 reduce=sum_post_experts_output,
             )
 
-        if shared_output is not None:
+        early_gate = self._early_gate_value if gate_early else None
+        if shared_output is not None and early_gate is not None:
+            # Deferred: the caller (Qwen4Exp FFN combine) folds
+            # `final + gate * shared` into the HC combine's apply stage.
+            self._pending_shared_join = (shared_output, early_gate)
+        elif shared_output is not None:
             if use_fused_gate:
                 fused_gate_sigmoid_mul_add(
                     hidden_states,

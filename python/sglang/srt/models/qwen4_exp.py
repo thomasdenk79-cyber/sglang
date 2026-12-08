@@ -2402,6 +2402,10 @@ class Qwen4ExpLayerExtensionMixin:
         )
 
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
+        # U2-P14 (A05 R6): `_ffn_combine` folds a deferred shared-expert join
+        # into the HC apply, so the MoE block may hand it over.
+        if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
+            self.mlp._shared_join_consumer = True
 
     @contextmanager
     def hc_norms(self, prepared_norm, next_norm):
@@ -2471,6 +2475,20 @@ class Qwen4ExpLayerExtensionMixin:
         return self.mlp_hyper_connection.mix(residual, prepared_norm=prepared_norm)
 
     def _ffn_combine(self, hidden_states, residuals):
+        # R6: when the MoE deferred its shared-expert join, hand it to the HC
+        # apply so `routed + gate * shared` and the residual update are one
+        # kernel. Consumed once; every MoE forward resets it as well.
+        pending = getattr(self.mlp, "_pending_shared_join", None)
+        if pending is not None:
+            self.mlp._pending_shared_join = None
+            shared_output, shared_gate = pending
+            if self._hc_norms is not None:
+                # combine_and_normalize has no join operand; in the gate-early
+                # mode R6 implies it falls back to `combine` with no norm anyway.
+                self._hc_norms.output = None
+            return self.mlp_hyper_connection.combine(
+                hidden_states, residuals, shared_output, shared_gate
+            )
         if self._hc_norms is None:
             return self.mlp_hyper_connection.combine(hidden_states, residuals)
         hidden_states, self._hc_norms.output = (
@@ -2531,6 +2549,9 @@ class Qwen4ExpLayerExtensionMixin:
             and not torch.compiler.is_compiling()
         ):
             from sglang.srt.layers.moe.qwen4_decode import qwen4_decode_moe
+
+            if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
+                self.mlp._pending_shared_join = None
 
             hidden_states = qwen4_decode_moe(
                 hidden_states, self.mlp, self._decode_moe_comm
