@@ -2205,7 +2205,7 @@ def _can_defer_hc_to_next_layer(config, layer_id, *, pp_size, start_layer, end_l
     next_layer_id = layer_id + 1
     return (
         next_layer_id < int(config.num_hidden_layers)
-        and next_layer_id not in config.ple_layer_ids
+        and not _has_ple(next_layer_id, config)
         and (pp_size == 1 or start_layer <= next_layer_id < end_layer)
     )
 

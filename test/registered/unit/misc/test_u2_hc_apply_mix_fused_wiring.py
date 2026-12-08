@@ -20,6 +20,20 @@ def _func(path, name):
 
 
 class TestHcApplyMixFusedWiring(unittest.TestCase):
+    def test_cross_layer_eligibility_uses_model_ple_numbering(self):
+        from types import SimpleNamespace
+
+        tree = ast.parse(MODEL.read_text())
+        tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"_has_ple", "_can_defer_hc_to_next_layer"}]
+        ns = {}
+        exec(compile(tree, str(MODEL), "exec"), ns)
+        config = SimpleNamespace(num_hidden_layers=5, ple_layer_ids=[3])
+        can_defer = ns["_can_defer_hc_to_next_layer"]
+        self.assertEqual([can_defer(config, i, pp_size=1, start_layer=0, end_layer=5)
+                          for i in range(5)], [True, False, True, True, False])
+        self.assertFalse(can_defer(config, 2, pp_size=2, start_layer=0, end_layer=3))
+
     def test_model_passes_callback(self):
         src = MODEL.read_text()
         self.assertIn("attn_fused=self._attn_combine_then_mix", src)
