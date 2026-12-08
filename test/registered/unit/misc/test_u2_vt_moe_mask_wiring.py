@@ -39,6 +39,23 @@ class TestVtMoeMaskWiring(unittest.TestCase):
         self.assertIn("forward_batch.batch_size == 1", body)
         self.assertIn("_VT_TAU > 0", body)
 
+    def test_length_reaches_cutlass_only_for_supported_layout(self):
+        from types import SimpleNamespace
+
+        func = next(n for n in ast.walk(ast.parse(RUNNER.read_text()))
+                    if isinstance(n, ast.FunctionDef) and n.name == "_run_flashinfer_cutlass")
+        call = next(n for n in ast.walk(func) if isinstance(n, ast.Call)
+                    and ast.unparse(n.func) == "_call_cutlass_moe_with_oom_retry")
+        expansion, = [kw.value for kw in call.keywords if kw.arg is None]
+        code = compile(ast.Expression(expansion), str(RUNNER), "eval")
+        lens = object()
+        for value, alltoall, ep, expected in (
+            (lens, False, 1, {"vt_lens": lens}), (None, False, 1, {}),
+            (lens, True, 1, {}), (lens, False, 2, {}),
+        ):
+            self.assertEqual(eval(code, {"vt_lens": value, "enable_alltoall": alltoall,
+                                         "runner_config": SimpleNamespace(moe_ep_size=ep)}), expected)
+
     def test_vt_helpers_exist(self):
         src = VT.read_text()
         for name in ("verify_moe_context", "active_lengths", "mask_verify_tail_"):
