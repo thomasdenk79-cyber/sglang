@@ -1195,6 +1195,7 @@ class GatedResidual(HyperConnectionBase):
             gate_partials is not None
             and shared_ok
             and getattr(self, fused_attr, False)
+            and next_hc._mix2_supported(hyper_input)
         ):
             from sglang.srt.layers.hc_mix2_triton import (
                 hc_apply_norm_mix2_supported,
@@ -1203,8 +1204,7 @@ class GatedResidual(HyperConnectionBase):
 
             w_down, w_up, s_down, s_up = next_hc._mix2_weights()
             if (
-                next_hc._mix2_supported(hyper_input)
-                and next_hc._gate_early_ok(hyper_input)
+                next_hc._gate_early_ok(hyper_input)
                 and self.hc_count == next_hc.hc_count
                 and self.hidden_size == next_hc.hidden_size
                 and hc_apply_norm_mix2_supported(self.hidden_size, w_down)

@@ -41,6 +41,24 @@ class TestHcApplyMixFusedWiring(unittest.TestCase):
         self.assertIn("envs.SGLANG_HC_APPLY_MIX_FUSED.get()", src)
         self.assertIn("self._apply_mix_fused = bool(self._gate_early)", src)
 
+    def test_mix2_provider_is_complete_and_import_is_guarded(self):
+        tree = ast.parse(HC.read_text())
+        provider = "sglang.srt.layers.hc_mix2_triton"
+        imports = [node for node in ast.walk(tree)
+                   if isinstance(node, ast.ImportFrom) and node.module == provider]
+        required = {alias.name for node in imports for alias in node.names}
+        module = ast.parse(HC.with_name("hc_mix2_triton.py").read_text())
+        defined = {node.name for node in module.body if isinstance(node, ast.FunctionDef)}
+        self.assertFalse(required - defined, required - defined)
+
+        # A non-null gate slot does not imply MIX2: mix() also produces
+        # partials on the plain split-gate route in the exact profile.
+        seam = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                    and node.name == "combine_then_mix")
+        guard = next(node for node in seam.body if isinstance(node, ast.If)
+                     and any(imp in node.body for imp in imports))
+        self.assertIn("next_hc._mix2_supported(hyper_input)", ast.unparse(guard.test))
+
 
 if __name__ == "__main__":
     unittest.main()
