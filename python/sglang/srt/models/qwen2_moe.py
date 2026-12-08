@@ -812,6 +812,15 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 or (bias.dtype == torch.bfloat16 and bias.is_contiguous())
             )
         ):
+            # U2-P14 (A05 parity): the bias-free case uses the tuned skinny BF16
+            # GEMV (split-K, M<=16), which returns bf16 logits like the
+            # ReplicatedLinear path. router_gemv returns fp32 logits, which
+            # SGLANG_ROUTER_FAST_TOPK's packed-key router does not cover, so
+            # routing fell through to moe_fused_gate/route_warp.
+            if bias is None:
+                from sglang.srt.layers.quantization.w8a16_gemv import bf16_gemv
+
+                return bf16_gemv(hidden_states, weight)
             from sglang.srt.layers.moe.router_gemv import router_gemv
 
             return router_gemv(hidden_states, weight, bias)
