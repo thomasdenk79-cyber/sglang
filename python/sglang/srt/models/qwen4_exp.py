@@ -48,6 +48,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.hyperconnection import (
+    _HC_FUSED,
     GatedResidual,
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
@@ -2370,6 +2371,7 @@ class Qwen4ExpLayerExtensionMixin:
                 ffn_mix=self._ffn_mix,
                 attn_combine=self._attn_combine,
                 ffn_combine=self._ffn_combine,
+                attn_fused=self._attn_combine_then_mix,
                 # The PLE embedding is computed for every row.
                 attn_reads_every_row=_has_ple(layer_id, config),
             ).residual_ops(),
@@ -2426,6 +2428,20 @@ class Qwen4ExpLayerExtensionMixin:
             )
         )
         return hidden_states
+
+    def _attn_combine_then_mix(self, hidden_states, residuals):
+        """R7 (SGLANG_HC_APPLY_MIX_FUSED, A05 port): fold the attention
+        combine's apply into the FFN mix K0. None keeps combine + mix."""
+        if not (
+            _HC_FUSED
+            or getattr(self.attn_hyper_connection, "_apply_mix_fused", False)
+        ) or get_parallel().attn_tp_size != 1:
+            return None
+        # `combine_then_mix` falls back to combine + mix when neither fusion
+        # applies to this shape.
+        return self.attn_hyper_connection.combine_then_mix(
+            hidden_states, residuals, self.mlp_hyper_connection
+        )
 
     def _ffn_mix(self, residual):
         prepared_norm = self._hc_norms.ffn_input if self._hc_norms is not None else None
