@@ -1791,7 +1791,21 @@ class LogitsProcessor(nn.Module):
             # This is a LoRA-wrapped module, use its forward method
             logits = lm_head(hidden_states)
         elif should_apply_lm_head_quant_method(lm_head, quant_method):
-            if out is not None:
+            # This direct FP32 write replaces a BF16 result followed by a
+            # cast/copy. Scaling before that cast, gathering or vocab trimming
+            # must keep the ordinary result and its original dtype.
+            if (
+                _DRAFT_LOGITS_OUT
+                and out is not None
+                and embedding_bias is None
+                and self.logit_scale is None
+                and not self.do_tensor_parallel_all_gather
+                and not self.do_tensor_parallel_all_gather_dp_attn
+                and out.dim() == 2
+                and out.dtype == torch.float32
+                and out.stride(1) == 1
+                and out.shape[1] <= self.vocab_size
+            ):
                 apply_into = getattr(quant_method, "apply_into", None)
                 if apply_into is not None:
                     written = apply_into(lm_head, hidden_states, out, embedding_bias)
