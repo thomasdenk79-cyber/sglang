@@ -67,5 +67,13 @@ class TestSharedGateEarlyWiring(unittest.TestCase):
         self.assertIn("shared_gate=shared_gate", body)
 
 
+
+class TestSharedGateEarlySpGuard(unittest.TestCase):
+    def test_sp_path_excluded(self):
+        src = (ROOT / "python/sglang/srt/models/qwen2_moe.py").read_text()
+        body = src[src.index("def _shared_gate_early_ok"):]
+        body = body[: body.index("\n    def ", 10)]
+        self.assertIn("not get_forward().sp_active", body)
+
 if __name__ == "__main__":
     unittest.main()
