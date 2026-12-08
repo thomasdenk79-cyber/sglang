@@ -38,6 +38,9 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import is_flashinfer_available
 from sglang.srt.utils.device import get_device_sm, is_sm120
 from sglang.srt.utils.triton_utils import next_power_of_2
+from sglang.srt.speculative.vt_policy import vt_tau
+
+_VT_ENABLED = vt_tau() > 0
 
 _DONOR_SM120_SWIGLU = os.environ.get("SGLANG_DONOR_SM120_SWIGLU") == "1"
 _DONOR_SM120_TRACE = os.environ.get("SGLANG_DONOR_SM120_TRACE") == "1"
@@ -417,10 +420,25 @@ def _run_flashinfer_cutlass(
     topk_output = dispatch_output.topk_output
     topk_weights = topk_output.topk_weights.to(torch.float32)
     topk_ids = topk_output.topk_ids
+    # VT: inside a verify MoE context, rows past the live draft prefix are masked
+    # to -1/0 so they activate no experts. Both prune paths count only that prefix.
+    vt_lens = None
+    if _VT_ENABLED:
+        from sglang.srt.speculative.vt_kernels import active_lengths
+
+        vt_lens = active_lengths()
     if float(os.environ.get("SGLANG_MOE_PRUNE_SINGLETON_TAU", "0") or "0") > 0.0:
         from sglang.srt.layers.moe.prune_singleton import maybe_prune_singleton_routes
 
-        maybe_prune_singleton_routes(topk_ids, topk_weights)
+        maybe_prune_singleton_routes(
+            topk_ids,
+            topk_weights,
+            **({"vt_lens": vt_lens} if vt_lens is not None else {}),
+        )
+    if vt_lens is not None:
+        from sglang.srt.speculative.vt_kernels import mask_verify_tail_
+
+        mask_verify_tail_(topk_ids, topk_weights)
     x, x_sf, output_dtype, output_col = _prepare_input(
         dispatch_output, quant_info, runner_config
     )

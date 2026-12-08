@@ -2544,6 +2544,23 @@ class Qwen4ExpLayerExtensionMixin:
                                 is_tp_path=True
                             ),
                         )
+                elif (
+                    _VT_TAU > 0
+                    and forward_batch.forward_mode.is_target_verify()
+                    and forward_batch.batch_size == 1
+                ):
+                    # VT: mask the verify rows past the live draft prefix out of
+                    # the routed MoE (see vt_kernels.mask_verify_tail_).
+                    from sglang.srt.speculative.vt_kernels import verify_moe_context
+
+                    with verify_moe_context(
+                        forward_batch, hidden_states.shape[0], hidden_states.device
+                    ):
+                        hidden_states = self.mlp(
+                            hidden_states,
+                            forward_batch,
+                            defer_finalize=ffn_exit.defer_moe_finalize,
+                        )
                 else:
                     hidden_states = self.mlp(
                         hidden_states,
