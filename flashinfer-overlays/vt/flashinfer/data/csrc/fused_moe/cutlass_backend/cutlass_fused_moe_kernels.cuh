@@ -1263,12 +1263,72 @@ float const** prepareProfilerFP8TokenScalePtrArray(float const** alpha_scale_ptr
   return alpha_scale_ptr_array;
 }
 
+// ======================= G1: active-group packing =======================
+//
+// Write the D active experts into CUTLASS groups [0, D) instead of leaving them scattered over
+// all `num_experts_per_node` slots, and shorten the group list to the host-side bound
+// `expanded_num_rows` (an active expert owns at least one permuted row).  Nothing in CUTLASS
+// changes: the sm120 array kernel re-derives every TMA descriptor from the per-group
+// `dA/dB/layout_SFA/layout_SFB` + problem shape, and every per-group array the epilogue reads
+// (alpha scales, and FINALIZE's source-token / router-scale / bias pointers) is indexed by the
+// group index `l`, so a permuted group order is an ordinary input.
+//
+// The win is the persistent tile scheduler's linear group scan
+// (`sm90_tile_scheduler_group.hpp: get_work_idx_m_and_n` reads 32 problem shapes per iteration
+// of dependent global loads); at E=512 with D~28 it walks ~13x more of the list than it needs.
+inline int moePackGroupsEnabled() {
+  static int const v = [] {
+    char const* s = std::getenv("FLASHINFER_MOE_PACK_GROUPS");
+    return (s && s[0] != '0') ? 1 : 0;
+  }();
+  return v;
+}
+
+// How much the group list must shorten (`expanded_num_rows * ratio <= num_experts_per_node`)
+// before packing is allowed.  On the A0+A3 base this had to default to 4: the rank computation
+// added ~0.6 us to a short, latency-bound prologue, which the 3.2x shortening at W16 did not
+// cover.  On top of G2-2 the prologue also carries `num_tokens * k` row blocks, so the rank
+// hides inside it entirely (measured: prologue -0.12 us at W4, -0.08 us at W16) and packing
+// wins at both widths -- hence the default of 1.  Raise it to re-enable the old gate.
+inline int moePackMinRatio() {
+  static int const v = [] {
+    char const* s = std::getenv("FLASHINFER_MOE_PACK_MIN_RATIO");
+    int n = s ? std::atoi(s) : 1;
+    return n < 1 ? 1 : n;
+  }();
+  return v;
+}
+
+// CTA tile M of an sm120 grouped-GEMM tactic.  Every sm120 FP4 tile is 128 or 256 rows
+// (`cutlass_heuristic.cpp: get_candidate_configs_sm120`); anything else disables packing.
+inline int g1CtaTileM(cutlass_extensions::CutlassGemmConfig const& cfg) {
+  if (!cfg.is_tma_warp_specialized) return 0;
+  switch (cfg.tile_config_sm120) {
+    case cutlass_extensions::CutlassTileConfigSM120::CtaShape128x128x128B:
+    case cutlass_extensions::CutlassTileConfigSM120::CtaShape128x128x64B:
+    case cutlass_extensions::CutlassTileConfigSM120::CtaShape128x256x64B:
+    case cutlass_extensions::CutlassTileConfigSM120::CtaShape128x128x256B:
+    case cutlass_extensions::CutlassTileConfigSM120::CtaShape128x32x128B:
+    case cutlass_extensions::CutlassTileConfigSM120::CtaShape128x32x64B:
+    case cutlass_extensions::CutlassTileConfigSM120::CtaShape128x64x128B:
+    case cutlass_extensions::CutlassTileConfigSM120::CtaShape128x64x64B:
+      return 128;
+    case cutlass_extensions::CutlassTileConfigSM120::CtaShape256x128x64B:
+    case cutlass_extensions::CutlassTileConfigSM120::CtaShape256x128x128B:
+      return 256;
+    default:
+      return 0;
+  }
+}
+
 template <class BSConfig>
 __device__ void setupFP4BlockScalingFactors(
     TmaWarpSpecializedGroupedGemmInput& layout_info, int expert, int gemm_m, int gemm_n, int gemm_k,
     TmaWarpSpecializedGroupedGemmInput::ElementSF const* fp4_act_flat,
     TmaWarpSpecializedGroupedGemmInput::ElementSF const* weight_block_scale,
-    int64_t num_tokens_before_expert) {
+    int64_t num_tokens_before_expert, int out_idx = -1) {
+  // G1: `out_idx` is the CUTLASS group index, which packing decouples from the expert id.
+  if (out_idx < 0) out_idx = expert;
   assert(layout_info.fpX_block_scaling_factors_stride_act);
   assert(layout_info.fpX_block_scaling_factors_stride_weight);
 
@@ -1278,14 +1338,14 @@ __device__ void setupFP4BlockScalingFactors(
       layout_info.fpX_block_scaling_factors_stride_weight);
   if (layout_info.swap_ab) {
     // M & N swapped for transpose
-    stride_act_ptr[expert] = BSConfig::tile_atom_to_shape_SFB(
+    stride_act_ptr[out_idx] = BSConfig::tile_atom_to_shape_SFB(
         cute::make_shape((int)gemm_n, (int)gemm_m, (int)gemm_k, (int)1));
-    stride_weight_ptr[expert] = BSConfig::tile_atom_to_shape_SFA(
+    stride_weight_ptr[out_idx] = BSConfig::tile_atom_to_shape_SFA(
         cute::make_shape((int)gemm_n, (int)gemm_m, (int)gemm_k, (int)1));
   } else {
-    stride_act_ptr[expert] = BSConfig::tile_atom_to_shape_SFA(
+    stride_act_ptr[out_idx] = BSConfig::tile_atom_to_shape_SFA(
         cute::make_shape((int)gemm_m, (int)gemm_n, (int)gemm_k, (int)1));
-    stride_weight_ptr[expert] = BSConfig::tile_atom_to_shape_SFB(
+    stride_weight_ptr[out_idx] = BSConfig::tile_atom_to_shape_SFB(
         cute::make_shape((int)gemm_m, (int)gemm_n, (int)gemm_k, (int)1));
   }
 
@@ -1300,10 +1360,10 @@ __device__ void setupFP4BlockScalingFactors(
       std::is_same_v<BSConfig, TmaWarpSpecializedGroupedGemmInput::NVFP4BlockScaledConfig>
           ? TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4
           : TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::MXFPX;
-  layout_info.fpX_block_scaling_factors_act[expert] =
+  layout_info.fpX_block_scaling_factors_act[out_idx] =
       fp4_act_flat + getOffsetActivationSF(expert, num_tokens_before_expert, gemm_k, scaling_type);
 
-  layout_info.fpX_block_scaling_factors_weight[expert] =
+  layout_info.fpX_block_scaling_factors_weight[out_idx] =
       weight_block_scale + getOffsetWeightSF(expert, gemm_n, gemm_k, scaling_type);
 }
 
@@ -1384,12 +1444,15 @@ __device__ void computeTmaWarpSpecializedInputPointers(
         safe_inc_ptr(reinterpret_cast<T*>(output), num_tokens_before_expert * gemm_n);
   }
   if (layout_info.fusion == TmaWarpSpecializedGroupedGemmInput::EpilogueFusion::FINALIZE) {
-    layout_info.fused_finalize_epilogue.ptr_source_token_index[expert] =
+    // G1: `sm90_visitor_scatter.hpp:268` reads `ptr_index[l]` and the launcher gives the alpha /
+    // router-scale arrays an int64_t L-stride of 1, i.e. all of these are indexed by the CUTLASS
+    // group index, not the expert id.
+    layout_info.fused_finalize_epilogue.ptr_source_token_index[out_idx] =
         permuted_row_to_unpermuted_row + num_tokens_before_expert;
-    layout_info.fused_finalize_epilogue.ptr_router_scales[expert] =
+    layout_info.fused_finalize_epilogue.ptr_router_scales[out_idx] =
         router_scales + num_tokens_before_expert;
     if (layout_info.fused_finalize_epilogue.ptr_bias != nullptr) {
-      layout_info.fused_finalize_epilogue.ptr_bias[expert] = bias + gemm_n * expert;
+      layout_info.fused_finalize_epilogue.ptr_bias[out_idx] = bias + gemm_n * expert;
     }
   }
   if (layout_info.int4_groupwise_params.enabled) {
@@ -1497,12 +1560,12 @@ return;
     if (quant_type.fc1.weight_block_scale) {
       setupFP4BlockScalingFactors<decltype(bs_config)>(
           layout_info1, expert, gemm_m, gemm1_n, gemm1_k, fp4_act_flat1,
-          quant_type.fc1.weight_block_scale, num_tokens_before_expert);
+          quant_type.fc1.weight_block_scale, num_tokens_before_expert, out_idx1);
     }
     if (quant_type.fc2.weight_block_scale) {
       setupFP4BlockScalingFactors<decltype(bs_config)>(
           layout_info2, expert, gemm_m, gemm2_n, gemm2_k, fp4_act_flat2,
-          quant_type.fc2.weight_block_scale, num_tokens_before_expert);
+          quant_type.fc2.weight_block_scale, num_tokens_before_expert, out_idx2);
     }
   };
 
@@ -5631,6 +5694,32 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX, 
     }
 
     TLLM_CHECK_WITH_INFO(gemm1_input != gemm1_output, "Input and output buffers are overlapping");
+
+    // ---------------------------------- G1: group packing ----------------------------------
+    // Host side, with the tactic in hand.  The prologue does the actual remapping; here we only
+    // decide whether it may, and how short the group list can safely be: D is at most
+    // `expanded_num_rows` because an active expert owns at least one permuted row.
+    if (fused_prologue) {
+      G1PackParams g1{};
+      int const cta_tile_m = g1CtaTileM(*gemm1_config_);
+      bool const shape_ok = gemm1_tma_ws_input.swap_ab && cta_tile_m > 0 &&
+                            fc1_out_size % cta_tile_m == 0 &&
+                            num_rows <= 32;  // one N tile per expert
+      // The list only shrinks to `expanded_num_rows`; below a 4x shortening the fixed prologue
+      // cost eats the scheduler saving (see moePackMinRatio).
+      bool const ratio_ok =
+          expanded_num_rows * (int64_t)moePackMinRatio() <= (int64_t)num_experts_per_node;
+      g1.pack_groups = (moePackGroupsEnabled() && shape_ok && ratio_ok) ? 1 : 0;
+      if (g1.pack_groups) {
+        int64_t const groups = std::min<int64_t>(num_experts_per_node, expanded_num_rows);
+        g1.num_groups_gemm1 = (int)groups;
+        g1.num_groups_gemm2 = (int)groups;
+        gemm1_tma_ws_input.shape_info.num_groups = (int)groups;
+        gemm2_tma_ws_input.shape_info.num_groups = (int)groups;
+      }
+      fused_prologue->g1 = g1;
+    }
+
     return Self::computeStridesTmaWarpSpecialized(
         expert_first_token_offset_, gemm1_tma_ws_input, gemm2_tma_ws_input, num_rows,
         expanded_num_rows, fc1_out_size, hidden_size, hidden_size, inter_size, num_experts_per_node,

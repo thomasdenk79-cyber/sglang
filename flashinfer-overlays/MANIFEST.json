@@ -5,7 +5,7 @@
     "vt": {
       "files": {
         "data/csrc/fused_moe/cutlass_backend/cutlass_fused_moe_kernels.cuh": {
-          "sha256": "5d6c396256f372ae8cb6e6070ac4bf7571101b27ec932005ee19574e54ab197b",
+          "sha256": "b9ecc74a74baa216fbb7ac56395b5330a7ee2b7344b6e24a06db77e4306ef15d",
           "wheel_sha256": "12d66a1edf632683351edf497fe6c9010ef5d454d9f17687a885770f00e585df"
         },
         "data/csrc/fused_moe/cutlass_backend/flashinfer_cutlass_fused_moe_binding.cu": {
@@ -29,7 +29,7 @@
           "wheel_sha256": "6923f4f85250b408efb6d4dd975222b0fb8e1908c444b918466595db684562d3"
         }
       },
-      "tree_sha256": "be9e97d98bbe7c05077d029f6ccb9e616e2a3e4934ee5d1326325fd84f9fd31b"
+      "tree_sha256": "7626ccef34ba92b5aef00b8b1e015d4f7e2e0443a811d001d2801cb6d9553351"
     },
     "vtoea": {
       "files": {
