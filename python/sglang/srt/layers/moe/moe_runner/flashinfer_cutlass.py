@@ -259,10 +259,10 @@ def _call_cutlass_moe_with_oom_retry(call, /, **kwargs):
                 elif value.shape[0] == rows:
                     chunk[key] = value[start:stop]
             result = _call_cutlass_moe_with_oom_retry(call, **chunk)
-            # FlashInfer returns either the output tensor or a singleton list
-            # holding it; both alias the supplied chunk output in the normal case.
+            # The pinned VT overlay also returns three auxiliary expert tensors
+            # after the output in ordinary mode. Only the token output is joined.
             if isinstance(result, (list, tuple)):
-                if len(result) != 1:
+                if len(result) not in (1, 4):
                     raise RuntimeError(
                         "CUTLASS MoE chunk returned an unexpected result shape"
                     )

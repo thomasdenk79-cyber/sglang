@@ -137,6 +137,25 @@ def _captured_tune_max_num_tokens(run_site, num_tokens):
 
 
 class TestCutlassMoeOomRetry(CustomTestCase):
+    def test_split_pinned_overlay_result(self):
+        x = torch.arange(12).reshape(6, 2)
+        out = torch.zeros_like(x)
+
+        def overlay(**kw):
+            if len(kw["input"]) > 2:
+                raise MemoryError("CUDA out of memory")
+            return [kw["input"].clone(), torch.empty(1), torch.empty(4, 2), torch.empty(4)]
+
+        with (
+            mock.patch("torch.cuda.is_current_stream_capturing", return_value=False),
+            mock.patch("torch.cuda.empty_cache"),
+        ):
+            result = _call_cutlass_moe_with_oom_retry(
+                overlay, input=x, output=out, token_selected_experts=x, token_final_scales=x
+            )
+        self.assertIs(result[0], out)
+        torch.testing.assert_close(out, x)
+
     def test_splits_token_rows_after_workspace_oom(self):
         output = torch.zeros(4, 2)
 
