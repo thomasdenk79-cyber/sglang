@@ -119,6 +119,7 @@ from sglang.srt.models.utils import (
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_stream,
 )
@@ -832,6 +833,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and self.shared_expert is not None
             and 0 < hidden_states.shape[0] <= _SHARED_GATE_EARLY_MAX_ROWS
             and self.tp_size == 1
+            # SP replicated-row MoE: the pending join would be wider than this
+            # rank's combine rows.
+            and not get_forward().sp_active
             and self.moe_a2a_backend.is_none()
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.is_contiguous()
