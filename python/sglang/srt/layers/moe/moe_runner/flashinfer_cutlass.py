@@ -688,6 +688,14 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
         topk_output = topk_output.to_standard()
     topk_ids = topk_output.topk_ids
     topk_weights = topk_output.topk_weights
+    # The MXFP4 route has its own CUTLASS call site, so it must apply the same
+    # verify-tail mask as the ordinary FlashInfer path before any kernel sees it.
+    vt_lens = None
+    if _VT_ENABLED:
+        from sglang.srt.speculative.vt_kernels import active_lengths, mask_verify_tail_
+
+        vt_lens = active_lengths()
+        mask_verify_tail_(topk_ids, topk_weights)
 
     # GPT-OSS: pad input hidden dim up to the loaded weight width. DSv4
     # leaves padded_hidden as None (or equal to origin_hidden), no pad.
@@ -796,6 +804,13 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
         tune_max_num_tokens=_cutlass_moe_tune_max_num_tokens(x.shape[0]),
         output=out,
         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
+        # The patched single-node CUTLASS prologue consumes the live verify
+        # lengths. Stock/distributed ABIs retain the masked routes only.
+        **(
+            {"vt_lens": vt_lens}
+            if vt_lens is not None and runner_config.moe_ep_size == 1
+            else {}
+        ),
         **humming_kwargs,
     )
 
