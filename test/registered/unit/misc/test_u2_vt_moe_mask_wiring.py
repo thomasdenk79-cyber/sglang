@@ -1,0 +1,49 @@
+"""U2-P13: VT verify-tail MoE masking stays wired (torch-free static checks)."""
+
+import ast
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[4]
+RUNNER = ROOT / "python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py"
+MODEL = ROOT / "python/sglang/srt/models/qwen4_exp.py"
+VT = ROOT / "python/sglang/srt/speculative/vt_kernels.py"
+
+
+def _func(path, name):
+    tree = ast.parse(path.read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return ast.get_source_segment(path.read_text(), node)
+    raise AssertionError(f"{name} not found in {path}")
+
+
+class TestVtMoeMaskWiring(unittest.TestCase):
+    def test_runner_masks_tail(self):
+        src = RUNNER.read_text()
+        self.assertIn("_VT_ENABLED = vt_tau() > 0", src)
+        body = _func(RUNNER, "_run_flashinfer_cutlass")
+        self.assertIn("vt_lens = active_lengths()", body)
+        self.assertIn("mask_verify_tail_(topk_ids, topk_weights)", body)
+        self.assertIn('{"vt_lens": vt_lens}', body)
+        # The mask must run before the routes reach the CUTLASS call.
+        self.assertLess(
+            body.index("mask_verify_tail_(topk_ids"),
+            body.index("_prepare_input("),
+        )
+
+    def test_model_enters_verify_context(self):
+        body = _func(MODEL, "_run_ffn_stage")
+        self.assertIn("verify_moe_context", body)
+        self.assertIn("forward_mode.is_target_verify()", body)
+        self.assertIn("forward_batch.batch_size == 1", body)
+        self.assertIn("_VT_TAU > 0", body)
+
+    def test_vt_helpers_exist(self):
+        src = VT.read_text()
+        for name in ("verify_moe_context", "active_lengths", "mask_verify_tail_"):
+            self.assertIn(f"def {name}(", src)
+
+
+if __name__ == "__main__":
+    unittest.main()
