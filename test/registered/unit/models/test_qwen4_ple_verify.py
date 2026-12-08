@@ -101,6 +101,60 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
                 )
                 self.assertEqual(case.batch.ngram_context[-1, -3:].tolist(), [17] * 3)
 
+    def test_full_row_part_b_matches_general_verify_path(self):
+        def run(part_b, padding_slot, with_cache_loc):
+            with (
+                patch.object(qwen4_exp, "_RND_PLE_B", part_b),
+                self._case(
+                    True,
+                    None,
+                    padding_slot=padding_slot,
+                    with_cache_loc=with_cache_loc,
+                ) as case,
+            ):
+                batch = case.batch
+                x = torch.arange(1, 19, dtype=torch.float32).reshape(9, 2)
+                layer = SimpleNamespace(
+                    layer_id=0,
+                    conv_channels=2,
+                    short_conv_state_len=2,
+                    short_conv_dilation=1,
+                    conv1d=SimpleNamespace(weight=torch.ones(2, 1, 3)),
+                )
+                output = qwen4_exp.Qwen4ExpPLELayer._short_conv(
+                    layer, x, case.fb, batch
+                )
+                qwen4_exp._commit_ple_batch(batch, case.fb)
+                return (
+                    batch.rows_full,
+                    batch.ngram_context.clone(),
+                    output,
+                    case.conv.layer_intermediate_cache(0).clone(),
+                    case.ngram.intermediate_context.clone(),
+                )
+
+        for padding_slot, with_cache_loc in ((4, False), (-1, False), (4, True)):
+            with self.subTest(
+                padding_slot=padding_slot, with_cache_loc=with_cache_loc
+            ):
+                reference = run(False, padding_slot, with_cache_loc)
+                accelerated = run(True, padding_slot, with_cache_loc)
+                self.assertTrue(reference[0])
+                self.assertTrue(accelerated[0])
+                for expected, actual in zip(reference[1:], accelerated[1:]):
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_partial_row_part_b_keeps_padding_path(self):
+        with (
+            patch.object(qwen4_exp, "_RND_PLE_B", True),
+            self._case(True, [3, 2, 0]) as case,
+        ):
+            self.assertFalse(case.batch.rows_full)
+            self.assertEqual(
+                case.batch.valid_tokens.tolist(), [True] * 5 + [False] * 4
+            )
+            self.assertEqual(case.batch.ngram_context[-1, -3:].tolist(), [17] * 3)
+
     def test_decode_padding_keeps_dummy_state_in_both_paths(self):
         for fast in (False, True):
             for padding_slot in (-1, 5):

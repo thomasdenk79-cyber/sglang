@@ -186,13 +186,14 @@ _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
 # projections, norm_key) of the single PLE layer at start_layer + 1 runs on its
 # prefetch stream beside layer 0 for decode/verify, joined right before the
 # first consumer.  Same kernels in the same order, so numerics are unchanged.
-# SGLANG_RND_PLE_SIDE_PARTS: "a" enables the side stream; A05's "b" (full-row
-# verify shortcuts) is not ported and is ignored.
+# SGLANG_RND_PLE_SIDE_PARTS selects the independent halves: "a" is the side
+# stream and "b" is the full-row target-verify shortcut.
 _RND_PLE_SWITCH = os.environ.get("SGLANG_RND_PLE_SIDE") == "1"
 _RND_PLE_PARTS = (
     os.environ.get("SGLANG_RND_PLE_SIDE_PARTS", "ab") if _RND_PLE_SWITCH else ""
 )
 _RND_PLE_A = "a" in _RND_PLE_PARTS
+_RND_PLE_B = "b" in _RND_PLE_PARTS
 
 
 def _rnd_record_stream(tensors, stream) -> None:
@@ -297,6 +298,10 @@ class _PLEBatch(msgspec.Struct, frozen=True):
     query_start_loc: torch.Tensor | None
     ngram_context: Optional[torch.Tensor]
     ngram_eos_token_id: Optional[int]
+    # True only when target verify resolved every fixed row to its full draft
+    # width.  This permits reshape-based full-row shortcuts without changing
+    # partial-length eager verify semantics.
+    rows_full: bool = False
     intermediate_state_indices: torch.Tensor | None = None
 
 
@@ -391,6 +396,7 @@ def _prepare_ple_batch(
     tokens = input_ids[:processed_tokens]
     positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
     packed_query_start_loc = None
+    rows_full = False
 
     if mode.is_target_verify():
         assert forward_batch.spec_info is not None
@@ -403,16 +409,19 @@ def _prepare_ple_batch(
         sequence_count = processed_tokens // tokens_per_seq
         # Eager verify rows can be shorter than the row stride;
         # ignore the synthetic one-token lengths from DP attention's verify-as-EXTEND.
-        lengths = (
-            forward_batch.extend_seq_lens[:sequence_count].long()
-            if forward_batch.forward_mode.is_target_verify()
+        rows_full = not (
+            forward_batch.forward_mode.is_target_verify()
             and forward_batch.extend_seq_lens is not None
-            else torch.full(
+        )
+        lengths = (
+            torch.full(
                 (sequence_count,),
                 tokens_per_seq,
                 dtype=torch.long,
                 device=tokens.device,
             )
+            if rows_full
+            else forward_batch.extend_seq_lens[:sequence_count].long()
         )
         if lengths.shape[0] != sequence_count:
             raise RuntimeError(
@@ -494,6 +503,15 @@ def _prepare_ple_batch(
             # One token per decode row:
             # this view is the padded tensor the general path would materialize.
             padded = tokens.unsqueeze(1)
+        elif _RND_PLE_B and rows_full:
+            # Fixed rows are the row-major grid, but graph padding can still
+            # invalidate an entire row. Avoid the indexed scatter while
+            # preserving EOS at every invalid position.
+            padded = torch.where(
+                valid_tokens.reshape(sequence_count, tokens_per_seq),
+                tokens.reshape(sequence_count, tokens_per_seq),
+                tokens.new_full((), ngram_eos_token_id),
+            )
         else:
             padded = tokens.new_full(
                 (sequence_count, tokens_per_seq), ngram_eos_token_id
@@ -531,6 +549,7 @@ def _prepare_ple_batch(
         query_start_loc=packed_query_start_loc,
         ngram_context=ngram_context,
         ngram_eos_token_id=ngram_eos_token_id,
+        rows_full=rows_full,
         intermediate_state_indices=intermediate_state_indices,
     )
 
@@ -1755,10 +1774,18 @@ class Qwen4ExpPLELayer(nn.Module):
             return F.silu(conv_output)
 
         state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
-        padded_seq = x.new_zeros(
-            (batch.lengths.shape[0], batch.tokens_per_seq, self.conv_channels)
-        )
-        padded_seq[batch.req_indices, batch.token_offsets] = x
+        # A full target-verify row already is the padded row grid.  Avoid both
+        # the zero allocation and indexed scatter on the width-complete path.
+        rows_full = _RND_PLE_B and batch.rows_full
+        if rows_full:
+            padded_seq = x.reshape(
+                batch.lengths.shape[0], batch.tokens_per_seq, self.conv_channels
+            )
+        else:
+            padded_seq = x.new_zeros(
+                (batch.lengths.shape[0], batch.tokens_per_seq, self.conv_channels)
+            )
+            padded_seq[batch.req_indices, batch.token_offsets] = x
         conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
         # Decode/verify use the graph-capturable NPU kernel. Its output is
         # already [B, W, C]; ordinary prefill retains native convolution.
@@ -1788,8 +1815,9 @@ class Qwen4ExpPLELayer(nn.Module):
                             :, :, 1 : batch.tokens_per_seq + 1
                         ]
                         .permute(0, 2, 1, 3)
-                        .contiguous()
                     )
+                    if not rows_full:
+                        intermediate_state = intermediate_state.contiguous()
                 else:
                     intermediate_state = x.new_empty(
                         (
@@ -1843,6 +1871,11 @@ class Qwen4ExpPLELayer(nn.Module):
                     dtype=conv_state.dtype
                 )
 
+        if rows_full:
+            # The row-major index walk reduces to reshape on complete rows.
+            return F.silu(
+                conv_output.reshape(batch.processed_tokens, self.conv_channels)
+            )
         return F.silu(conv_output[batch.req_indices, batch.token_offsets])
 
     def forward_idle(self, forward_batch: ForwardBatch) -> None:
@@ -2977,14 +3010,19 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
 
     def _rnd_ple_side_log(self) -> None:
         ple, index, reason = self._rnd_ple_side_status()
-        if ple is not None:
+        if not (_RND_PLE_A or _RND_PLE_B):
+            logger.info(
+                "PLE side stream: off (SGLANG_RND_PLE_SIDE_PARTS=%r names no part)",
+                _RND_PLE_PARTS,
+            )
+        elif ple is not None:
             logger.info(
                 "PLE side stream: on (parts=%s, layer=%d)", _RND_PLE_PARTS, index
             )
         else:
+            if _RND_PLE_B:
+                reason += "; only the full-row verify shortcuts (b) apply"
             logger.info("PLE side stream: off (%s)", reason)
-        if "b" in _RND_PLE_PARTS:
-            logger.info("PLE side stream: part 'b' (full-row verify) not ported; ignored")
 
     def _rnd_ple_side_for(
         self, input_ids: torch.Tensor, forward_batch: ForwardBatch
