@@ -61,17 +61,28 @@ class TestU2MoePackGroupsWiring(unittest.TestCase):
         self.assertIn("G1PackParams g1{};", text)
 
     def test_declined_prologue_discards_both_shortened_layouts(self):
-        text = _cuh()
-        select = text.split("if (strides_fused) {", 1)[1].split("auto* gemm1_result", 1)[0]
-        packed, fallback = select.split("} else {")
-        for i in (1, 2):
-            self.assertIn(f"gemm{i}_tma_ws_input = a3_gemm{i}_input;", packed)
-            self.assertNotIn(f"a3_gemm{i}_input", fallback)
-            # setup takes value copies; mutating num_groups must never shorten
-            # the shared templates the second (non-fused) setup starts from.
-            self.assertIn(f"auto gemm{i}_tma_ws_input = tma_ws_grouped_gemm{i}_input_;", text)
-        self.assertIn("std::tie(gemm1_tma_ws_input, gemm2_tma_ws_input) = setupTmaWarpSpecializedInputs(", fallback)
-        self.assertIn("parallelism_config, enable_pdl, stream);", fallback)
+        for variant in ("vt", "vtoea"):
+            text = (OVERLAYS / variant / "flashinfer" / CUH_REL).read_text()
+            select = text.split("if (strides_fused) {", 1)[1].split(
+                "auto* gemm1_result", 1
+            )[0]
+            packed, fallback = select.split("} else {")
+            for i in (1, 2):
+                self.assertIn(f"gemm{i}_tma_ws_input = a3_gemm{i}_input;", packed)
+                self.assertNotIn(f"a3_gemm{i}_input", fallback)
+                # setup takes value copies; mutating num_groups must never
+                # shorten the templates the non-fused setup starts from.
+                self.assertIn(
+                    f"auto gemm{i}_tma_ws_input = "
+                    f"tma_ws_grouped_gemm{i}_input_;",
+                    text,
+                )
+            self.assertIn(
+                "std::tie(gemm1_tma_ws_input, gemm2_tma_ws_input) = "
+                "setupTmaWarpSpecializedInputs(",
+                fallback,
+            )
+            self.assertIn("parallelism_config, enable_pdl, stream);", fallback)
 
     def test_manifest_pins(self):
         manifest = json.loads((OVERLAYS / "MANIFEST.json").read_text())

@@ -56,6 +56,31 @@ class TestVtMoeMaskWiring(unittest.TestCase):
             self.assertEqual(eval(code, {"vt_lens": value, "enable_alltoall": alltoall,
                                          "runner_config": SimpleNamespace(moe_ep_size=ep)}), expected)
 
+    def test_mxfp4_route_masks_tail_and_passes_supported_lengths(self):
+        from types import SimpleNamespace
+
+        func = next(n for n in ast.walk(ast.parse(RUNNER.read_text()))
+                    if isinstance(n, ast.FunctionDef)
+                    and n.name == "_fused_experts_flashinfer_mxfp4_cutlass")
+        body = ast.get_source_segment(RUNNER.read_text(), func)
+        self.assertIn("vt_lens = active_lengths()", body)
+        self.assertIn("mask_verify_tail_(topk_ids, topk_weights)", body)
+        self.assertLess(body.index("mask_verify_tail_(topk_ids"),
+                        body.index("_call_cutlass_moe_with_oom_retry("))
+        call = next(n for n in ast.walk(func) if isinstance(n, ast.Call)
+                    and ast.unparse(n.func) == "_call_cutlass_moe_with_oom_retry")
+        expansion = [kw.value for kw in call.keywords if kw.arg is None
+                     and "vt_lens" in ast.unparse(kw.value)]
+        self.assertEqual(len(expansion), 1)
+        code = compile(ast.Expression(expansion[0]), str(RUNNER), "eval")
+        lens = object()
+        for value, ep, expected in (
+            (lens, 1, {"vt_lens": lens}), (None, 1, {}), (lens, 2, {})
+        ):
+            self.assertEqual(eval(code, {"vt_lens": value,
+                                         "runner_config": SimpleNamespace(moe_ep_size=ep)}),
+                             expected)
+
     def test_vt_helpers_exist(self):
         src = VT.read_text()
         for name in ("verify_moe_context", "active_lengths", "mask_verify_tail_"):
