@@ -2740,9 +2740,19 @@ class HybridLinearAttnBackend(AttentionBackend):
                     mamba_track_indices,
                     mamba_steps_to_track.clamp(min=0),
                 ]
-            _grouped_foreach_copy_(refresh_dsts, refresh_srcs)
+            copied = False
             if do_boundary:
-                self._rec_track_idx_buf[:B].mul_(crossed)
+                from sglang.kernels.ops.memory.small_copy import try_small_copy
+
+                copied = try_small_copy(
+                    refresh_dsts,
+                    refresh_srcs,
+                    masks=(None, None, crossed, None),
+                )
+            if not copied:
+                _grouped_foreach_copy_(refresh_dsts, refresh_srcs)
+                if do_boundary:
+                    self._rec_track_idx_buf[:B].mul_(crossed)
             if B_bucket is not None and B_bucket > B:
                 # Pad rows [B:bucket] → reserved slot 0 (never a real request, so
                 # their recovery output is discarded harmlessly).

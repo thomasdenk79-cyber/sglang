@@ -14,6 +14,8 @@ def _small_copy_kernel(
     cols,
     source_strides,
     dest_strides,
+    masks,
+    MASK_FLAGS: tl.constexpr,
     BIT_WIDTHS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -44,11 +46,19 @@ def _small_copy_kernel(
                 src = src.to(tl.pointer_type(tl.uint64))
                 dst = dst.to(tl.pointer_type(tl.uint64))
             values = tl.load(src + src_offset, offsets < sizes[i], other=0)
+            if MASK_FLAGS[i]:
+                mask_ptr = masks[i].to(tl.pointer_type(tl.uint8))
+                keep = tl.load(mask_ptr + offsets, offsets < sizes[i], other=0)
+                values = values * (keep != 0).to(values.dtype)
             tl.store(dst + dst_offset, values, offsets < sizes[i])
 
 
-def try_small_copy(dsts, srcs):
+def try_small_copy(dsts, srcs, masks=None):
     if len(dsts) < 2 or len(dsts) != len(srcs):
+        return False
+    if masks is None:
+        masks = (None,) * len(dsts)
+    if len(masks) != len(dsts):
         return False
     supported = (
         torch.bool,
@@ -66,8 +76,16 @@ def try_small_copy(dsts, srcs):
     if device.type != "cuda":
         return False
     sizes, cols, src_strides, dst_strides, bit_widths = [], [], [], [], []
-    src_ranges, dst_ranges = [], []
-    for dst, src in zip(dsts, srcs):
+    src_ranges, dst_ranges, mask_ranges = [], [], []
+    for dst, src, mask in zip(dsts, srcs, masks):
+        if mask is not None and (
+            mask.dtype != torch.bool
+            or mask.device != device
+            or mask.ndim != 1
+            or mask.shape != dst.reshape(-1).shape
+            or not mask.is_contiguous()
+        ):
+            return False
         if (
             dst.dtype not in supported
             or src.dtype not in supported
@@ -108,6 +126,19 @@ def try_small_copy(dsts, srcs):
                 else 0
             )
             ranges.append((first, first + extent))
+        if mask is None:
+            mask_ranges.append(None)
+        else:
+            first = mask.data_ptr()
+            extent = mask.numel() * mask.element_size()
+            mask_ranges.append((first, first + extent))
+    for mask_range in mask_ranges:
+        if mask_range is None:
+            continue
+        first, last = mask_range
+        for other_first, other_last in dst_ranges:
+            if first < other_last and other_first < last:
+                return False
     for i, (first, last) in enumerate(dst_ranges):
         for j, (other_first, other_last) in enumerate(src_ranges):
             if first < other_last and other_first < last:
@@ -130,6 +161,8 @@ def try_small_copy(dsts, srcs):
             tuple(cols),
             tuple(src_strides),
             tuple(dst_strides),
+            tuple(src if mask is None else mask for src, mask in zip(srcs, masks)),
+            tuple(mask is not None for mask in masks),
             tuple(bit_widths),
             BLOCK=256,
         )
