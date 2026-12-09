@@ -177,6 +177,7 @@ class TestCutlassMoeOomRetry(CustomTestCase):
                 input=torch.zeros(4, 3),
                 output=output,
                 input_sf=torch.arange(20).reshape(5, 4),
+                use_deepseek_fp8_block_scale=True,
                 token_selected_experts=torch.zeros(4, 2, dtype=torch.int32),
                 token_final_scales=scales,
             )
