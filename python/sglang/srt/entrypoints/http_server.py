@@ -547,17 +547,21 @@ app.include_router(elastic_ep_router)
 # Outermost, and registered at import so that tokenizer workers get it too.
 # The serving config can be redacted or reconstructed in a tokenizer-only process;
 # an explicitly inherited SGLang admin key remains the authoritative secret there.
-def _http_auth_keys():
-    server_args = get_context().server_args
-    raw_input = getattr(server_args, "_raw_input", None) or {}
-    configured_from_env = (
-        getattr(server_args, "_admin_api_key_from_env", False)
-        or raw_input.get("admin_api_key") is None
+def _http_auth_keys_for(server_args, serving_config):
+    raw_input = getattr(server_args, "_raw_input", None)
+    configured_from_env = getattr(server_args, "_admin_api_key_from_env", False) or (
+        isinstance(raw_input, dict)
+        and "admin_api_key" in raw_input
+        and raw_input["admin_api_key"] is None
     )
-    return get_serving().api_key, runtime_admin_api_key(
-        get_serving().admin_api_key,
+    return serving_config.api_key, runtime_admin_api_key(
+        serving_config.admin_api_key,
         configured_from_env=configured_from_env,
     )
+
+
+def _http_auth_keys():
+    return _http_auth_keys_for(get_context().server_args, get_serving())
 
 
 add_api_key_middleware(app, get_keys=_http_auth_keys)
