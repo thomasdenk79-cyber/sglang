@@ -631,8 +631,13 @@ class QwenSparseAttnBackend(AttentionBackend):
     def __init__(self, runner=None) -> None:
         self.runner = runner
         self.token_to_kv_pool = getattr(runner, "token_to_kv_pool", None)
-        self._fused_kv_pool_eligible = self._supports_fused_kv_pool(
-            self.token_to_kv_pool
+        # SGLANG_OPT_TRITON_DECODE_ATTN owns plain FP8/BF16 QSA decode when
+        # requested; never let the upstream TRT-LLM fused-KV decode path hijack
+        # draft/target decode ahead of _forward_triton_decode.
+        self._triton_decode_attn = envs.SGLANG_OPT_TRITON_DECODE_ATTN.get()
+        self._fused_kv_pool_eligible = (
+            not self._triton_decode_attn
+            and self._supports_fused_kv_pool(self.token_to_kv_pool)
         )
         # Logical-page KV sharding: the pool keeps only this rank's pages, so
         # an extend reads the prefix from the shard scratch, which is planned
@@ -683,7 +688,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._trtllm_workspace = None
         self._trtllm_counters = {}
         self._flydsl_decode_workspace = None
-        self._triton_decode_attn = envs.SGLANG_OPT_TRITON_DECODE_ATTN.get()
         self._qsa_paged_prefill = envs.SGLANG_QSA_PAGED_PREFILL.get()
         self._decode_attn_workspace: Optional[QSADecodeAttnWorkspace] = None
         # NVFP4 gather scratch dtype (SGLANG_QSA_NVFP4_SCRATCH) and the split-K
@@ -714,6 +718,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             self._log_nvfp4_kv_plan()
         # SGLANG_QSA_NVFP4_DECODE=cake: FlashInfer Cake decode on the pool in place.
         self._nvfp4_cake = envs.SGLANG_QSA_NVFP4_DECODE.get().strip().lower() == "cake"
+        if self._nvfp4_cake and nvfp4_pool:
+            self._require_cake_loadable()
         self._cake_scales: Dict[int, Tuple[float, float]] = {}
         self._cake_buffers: Optional[Tuple[torch.Tensor, ...]] = None
         if _qsa_nvfp4_quant_method(self.token_to_kv_pool) is not None:
@@ -1406,9 +1412,15 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> None:
         if self.token_to_kv_pool is None:
             self.token_to_kv_pool = getattr(self.runner, "token_to_kv_pool", None)
-            self._fused_kv_pool_eligible = self._supports_fused_kv_pool(
-                self.token_to_kv_pool
+            self._fused_kv_pool_eligible = (
+                not self._triton_decode_attn
+                and self._supports_fused_kv_pool(self.token_to_kv_pool)
             )
+            if (
+                self._nvfp4_cake
+                and _qsa_nvfp4_quant_method(self.token_to_kv_pool) is not None
+            ):
+                self._require_cake_loadable()
         if self.req_to_token is None:
             req_pool = getattr(self.runner, "req_to_token_pool", None)
             self.req_to_token = getattr(req_pool, "req_to_token", None)
@@ -1930,7 +1942,13 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
 
     def _try_fused_kv_attention(self, q, k, v, layer, forward_batch, indices):
-        if not self._fused_kv_pool_eligible or not q.is_cuda or k is None or v is None:
+        if (
+            self._triton_decode_attn
+            or not self._fused_kv_pool_eligible
+            or not q.is_cuda
+            or k is None
+            or v is None
+        ):
             return None
         mode = forward_batch.forward_mode
         if mode.is_decode():
@@ -2835,6 +2853,19 @@ class QwenSparseAttnBackend(AttentionBackend):
         output = output * v_d
         return output.reshape(q.shape[0], -1)
 
+    @staticmethod
+    def _require_cake_loadable():
+        from sglang.srt.layers.attention.qsa import cake_decode
+
+        mod = cake_decode.load_cake()
+        if mod is None:
+            raise RuntimeError(
+                "SGLANG_QSA_NVFP4_DECODE=cake requested but cake_qsa_nvfp4 is not "
+                f"loadable ({cake_decode.load_error()}). Provision "
+                "$SGLANG_QSA_CAKE_PATH or unset SGLANG_QSA_NVFP4_DECODE."
+            )
+        return mod
+
     def _forward_nvfp4_cake_decode(
         self,
         q,
@@ -2847,16 +2878,16 @@ class QwenSparseAttnBackend(AttentionBackend):
         nvfp4_scales,
     ):
         """FlashInfer Cake decode over the NVFP4 pool in place (decode, MTP
-        verify and draft rows alike: one query token per row). None = not
-        expressible; the caller falls back to the gather paths."""
+        verify and draft rows alike: one query token per row). Raises if
+        explicitly requested Cake cannot be loaded; returns None only when the
+        runtime shape/dtype is unsupported so the caller may fall back."""
         from sglang.srt.layers.attention.qsa import cake_decode
 
         def skip(reason):
             print_warning_once(f"SGLANG_QSA_NVFP4_DECODE=cake skipped: {reason}")
             return None
 
-        if cake_decode.load_cake() is None:
-            return skip(f"package not loadable ({cake_decode.load_error()})")
+        self._require_cake_loadable()
         reason = cake_decode.unsupported_reason(q, k_buffer, layer.scaling)
         if reason is not None:
             return skip(reason)
