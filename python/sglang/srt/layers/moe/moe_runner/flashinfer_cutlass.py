@@ -588,6 +588,30 @@ def _run_flashinfer_cutlass(
     w13_weight = quant_info.w13_weight
     w2_weight = quant_info.w2_weight
     quant_scales = quant_info.quant_scales
+    if quant_info.quant_type == "fp4" and os.environ.get(
+        "SGLANG_SM120_LOWM_MOE", "0"
+    ).lower() in ("1", "true", "yes", "on"):
+        from sglang.srt.layers.moe import sm120_lowm_moe
+
+        result = sm120_lowm_moe.maybe_run_sm120_lowm_moe(
+            x=x,
+            x_sf=x_sf,
+            output=output,
+            output_dtype=output_dtype,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            w13_weight=w13_weight,
+            w2_weight=w2_weight,
+            quant_scales=quant_scales,
+            quant_info=quant_info,
+            runner_config=runner_config,
+            vt_lens=vt_lens,
+            oea_kwargs={},
+            enable_alltoall=enable_alltoall,
+            policy_kwargs={},
+        )
+        if result is not None:
+            return result
     if quant_info.expert_tier is not None:
         from sglang.srt.layers.moe.expert_tier import integration
 
