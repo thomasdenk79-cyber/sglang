@@ -29,7 +29,9 @@ logger = logging.getLogger(__name__)
 def handle_admin_api_key_env(server_args: Any) -> None:
     """`--admin-api-key` wins; without it the server takes `SGLANG_ADMIN_API_KEY`."""
     env_key = envs.SGLANG_ADMIN_API_KEY.get()
+    server_args._admin_api_key_from_env = False
     if resolving_view(server_args).admin_api_key is None and env_key:
+        server_args._admin_api_key_from_env = True
         declare_resolution(
             server_args, "_handle_admin_api_key_env", admin_api_key=env_key
         )

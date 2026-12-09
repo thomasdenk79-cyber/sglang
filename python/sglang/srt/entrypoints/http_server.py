@@ -530,6 +530,7 @@ app.include_router(v1_loads_router)
 from sglang.srt.arg_groups.serving_hook import ssl_verify_of
 from sglang.srt.entrypoints.elastic_ep import router as elastic_ep_router
 from sglang.srt.runtime_context import (
+    get_context,
     get_disagg,
     get_exec,
     get_lora,
@@ -547,8 +548,10 @@ app.include_router(elastic_ep_router)
 # The serving config can be redacted or reconstructed in a tokenizer-only process;
 # an explicitly inherited SGLang admin key remains the authoritative secret there.
 def _http_auth_keys():
+    server_args = get_context().server_args
     return get_serving().api_key, runtime_admin_api_key(
-        get_serving().admin_api_key
+        get_serving().admin_api_key,
+        configured_from_env=getattr(server_args, "_admin_api_key_from_env", False),
     )
 
 
