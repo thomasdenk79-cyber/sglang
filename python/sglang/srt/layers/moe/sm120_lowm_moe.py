@@ -470,8 +470,8 @@ def maybe_run_sm120_lowm_moe(
         or a2_q.dtype != torch.float32
         or g1_alphas.dtype != torch.float32
         or g2_alphas.dtype != torch.float32
-        or w13_sf_swz.numel() != _E * (2 * _I) * (_H // 16)
-        or w2_sf_swz.numel() != _E * _H * (_I // 16)
+        or tuple(w13_sf_swz.shape) != (_E, 2 * _I, _H // 16)
+        or tuple(w2_sf_swz.shape) != (_E, _H, _I // 16)
         or w13_sf_swz.element_size() != 1
         or w2_sf_swz.element_size() != 1
         or not w13_sf_swz.is_contiguous()
