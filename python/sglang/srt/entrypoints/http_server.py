@@ -226,7 +226,7 @@ from sglang.srt.utils import (
     is_mps,
     kill_process_tree,
 )
-from sglang.srt.utils.auth import add_api_key_middleware
+from sglang.srt.utils.auth import add_api_key_middleware, runtime_admin_api_key
 from sglang.srt.utils.json_response import (
     SGLangORJSONResponse,
     dumps_json,
@@ -544,9 +544,15 @@ elastic_ep_router.route_class = ORJSONRoute
 app.include_router(elastic_ep_router)
 
 # Outermost, and registered at import so that tokenizer workers get it too.
-add_api_key_middleware(
-    app, get_keys=lambda: (get_serving().api_key, get_serving().admin_api_key)
-)
+# The serving config can be redacted or reconstructed in a tokenizer-only process;
+# an explicitly inherited SGLang admin key remains the authoritative secret there.
+def _http_auth_keys():
+    return get_serving().api_key, runtime_admin_api_key(
+        get_serving().admin_api_key
+    )
+
+
+add_api_key_middleware(app, get_keys=_http_auth_keys)
 
 
 def _anthropic_validation_message(raw_errors) -> str:
