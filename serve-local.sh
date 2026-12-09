@@ -49,14 +49,16 @@ fi
 READAHEAD_GB="${LAB_FAST_READAHEAD_GB:-0}"
 [[ "$READAHEAD_GB" =~ ^[0-9]+$ ]] || { echo "[serve-local] LAB_FAST_READAHEAD_GB must be a nonnegative integer" >&2; exit 2; }
 
-if [ "${FLASH_NEXT_ADMIN_API_KEY+x}" = x ]; then
+if [ "${SGLANG_ADMIN_API_KEY+x}" = x ]; then
+  [ -n "$SGLANG_ADMIN_API_KEY" ] || { echo "[serve-local] SGLANG_ADMIN_API_KEY must not be empty" >&2; exit 2; }
+elif [ "${FLASH_NEXT_ADMIN_API_KEY+x}" = x ]; then
   [ -n "$FLASH_NEXT_ADMIN_API_KEY" ] || { echo "[serve-local] FLASH_NEXT_ADMIN_API_KEY must not be empty" >&2; exit 2; }
-  ADMIN_API_KEY="$FLASH_NEXT_ADMIN_API_KEY"
+  echo "[serve-local] FLASH_NEXT_ADMIN_API_KEY is deprecated; use SGLANG_ADMIN_API_KEY" >&2
+  export SGLANG_ADMIN_API_KEY="$FLASH_NEXT_ADMIN_API_KEY"
 else
-  ADMIN_API_KEY="$("${PYTHON:-python3}" -I -B -c 'import secrets; print(secrets.token_hex(32))')"
+  export SGLANG_ADMIN_API_KEY="$("${PYTHON:-python3}" -I -B -c 'import secrets; print(secrets.token_hex(32))')"
 fi
-unset FLASH_NEXT_ADMIN_API_KEY
-export -n ADMIN_API_KEY
+unset FLASH_NEXT_ADMIN_API_KEY ADMIN_API_KEY
 
 CMD=("${PYTHON:-python3}" -P "$REPO/server.py" serve \
   --model-path "$TARGET_MODEL" \
@@ -81,9 +83,8 @@ CMD=("${PYTHON:-python3}" -P "$REPO/server.py" serve \
   ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
   "$@")
 
-# Pass the key to server.py through the environment, which only the same user and root can read.
-export FLASH_NEXT_ADMIN_API_KEY="$ADMIN_API_KEY"
-
+# Keep the admin key in the environment so SGLang records env provenance and
+# explicit --admin-api-key arguments continue to win through normal resolution.
 if [ "$PRINT_ONLY" = 1 ]; then
   exec "${PYTHON:-python3}" -I -B -c '
 import json, os, re, sys

@@ -8,18 +8,18 @@ from pathlib import Path
 import sys
 
 
-def _take_admin_key(argv, environ):
+def _migrate_legacy_admin_key(environ):
     key = environ.pop("FLASH_NEXT_ADMIN_API_KEY", None)
     if key is None:
         return
     if not key:
         print("[server] FLASH_NEXT_ADMIN_API_KEY must not be empty", file=sys.stderr)
         sys.exit(2)
-    argv.append("--admin-api-key=" + key)
+    environ.setdefault("SGLANG_ADMIN_API_KEY", key)
 
 
 if __name__ == "__main__":
-    _take_admin_key(sys.argv, os.environ)
+    _migrate_legacy_admin_key(os.environ)
 
 
 if __name__ == "__main__" and os.environ.get("SGLANG_PLE_EARLY_READ") == "1":
