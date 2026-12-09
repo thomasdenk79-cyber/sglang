@@ -494,14 +494,35 @@ class TestAdminAuthHeaders(CustomTestCase):
         with envs.SGLANG_ADMIN_API_KEY.override(None):
             self.assertEqual(admin_auth_headers(None), {})
 
-    def test_runtime_admin_key_recovers_only_missing_or_redacted_config(self):
+    def test_admin_key_env_resolution_records_provenance(self):
+        from sglang.srt.arg_groups.serving_hook import handle_admin_api_key_env
+        from sglang.srt.server_args import ServerArgs
+
+        with envs.SGLANG_ADMIN_API_KEY.override("sk-env"):
+            args = ServerArgs(model_path="dummy")
+            handle_admin_api_key_env(args)
+            self.assertTrue(args._admin_api_key_from_env)
+
+            explicit = ServerArgs(model_path="dummy", admin_api_key="sk-cli")
+            handle_admin_api_key_env(explicit)
+            self.assertFalse(explicit._admin_api_key_from_env)
+
+    def test_runtime_admin_key_requires_env_provenance_for_redacted_config(self):
         with envs.SGLANG_ADMIN_API_KEY.override("sk-env"):
             self.assertEqual(runtime_admin_api_key("sk-config"), "sk-config")
-            self.assertEqual(runtime_admin_api_key(None), "sk-env")
-            self.assertEqual(runtime_admin_api_key("<redacted>"), "sk-env")
-        with envs.SGLANG_ADMIN_API_KEY.override(None):
-            self.assertEqual(runtime_admin_api_key("sk-config"), "sk-config")
             self.assertIsNone(runtime_admin_api_key("<redacted>"))
+            self.assertEqual(
+                runtime_admin_api_key("<redacted>", configured_from_env=True),
+                "sk-env",
+            )
+            self.assertIsNone(runtime_admin_api_key(None))
+            self.assertEqual(
+                runtime_admin_api_key(None, configured_from_env=True), "sk-env"
+            )
+        with envs.SGLANG_ADMIN_API_KEY.override(None):
+            self.assertIsNone(
+                runtime_admin_api_key("<redacted>", configured_from_env=True)
+            )
 
 
 if __name__ == "__main__":

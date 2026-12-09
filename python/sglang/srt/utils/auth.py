@@ -31,11 +31,15 @@ def admin_auth_headers(admin_api_key: Optional[str] = None) -> dict:
     return bearer_auth_headers(admin_api_key or envs.SGLANG_ADMIN_API_KEY.get())
 
 
-def runtime_admin_api_key(configured: Optional[str]) -> Optional[str]:
-    """Recover an inherited key if the frontend config only retained its redaction."""
+def runtime_admin_api_key(
+    configured: Optional[str], *, configured_from_env: bool = False
+) -> Optional[str]:
+    """Recover a redacted key only when resolution proved it came from the env."""
     if configured and configured != "<redacted>":
         return configured
-    return envs.SGLANG_ADMIN_API_KEY.get()
+    if configured == "<redacted>" and not configured_from_env:
+        return None
+    return envs.SGLANG_ADMIN_API_KEY.get() if configured_from_env else configured
 
 
 @dataclass(frozen=True)
