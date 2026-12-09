@@ -549,9 +549,14 @@ app.include_router(elastic_ep_router)
 # an explicitly inherited SGLang admin key remains the authoritative secret there.
 def _http_auth_keys():
     server_args = get_context().server_args
+    raw_input = getattr(server_args, "_raw_input", None) or {}
+    configured_from_env = (
+        getattr(server_args, "_admin_api_key_from_env", False)
+        or raw_input.get("admin_api_key") is None
+    )
     return get_serving().api_key, runtime_admin_api_key(
         get_serving().admin_api_key,
-        configured_from_env=getattr(server_args, "_admin_api_key_from_env", False),
+        configured_from_env=configured_from_env,
     )
 
 
