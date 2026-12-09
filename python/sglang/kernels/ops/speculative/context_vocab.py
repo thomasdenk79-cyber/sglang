@@ -25,6 +25,7 @@ def _plan_context_vocab_kernel(
     VOCAB: tl.constexpr,
     CAPACITY: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
+    LENGTH_SCALE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # A single CTA serializes insertion order across requests. Keep the FIFO
@@ -34,7 +35,7 @@ def _plan_context_vocab_kernel(
     dirty = tl.full((BLOCK,), 0, tl.int32)
     cursor = tl.load(Cursor)
     for row in range(BATCH):
-        length = tl.load(Lengths + row) if HAS_LENGTHS else WIDTH
+        length = tl.load(Lengths + row) * LENGTH_SCALE if HAS_LENGTHS else WIDTH
         tl.device_assert((length >= 0) & (length <= WIDTH), "invalid accepted length")
         length = tl.minimum(tl.maximum(length, 0), WIDTH)
         for column in range(length):
@@ -165,6 +166,7 @@ def update_context_vocab(
     token_map,
     hot_count,
     weight_offset=None,
+    length_scale=1,
 ):
     """Plan accepted prefixes and copy only dirty tail rows, on the current stream.
 
@@ -173,8 +175,11 @@ def update_context_vocab(
     accept all columns and need no temporary device tensor.
     """
     width = _integer(width, "width")
+    length_scale = _integer(length_scale, "length_scale")
     if width <= 0:
         raise ValueError("width must be positive")
+    if length_scale <= 0 or width % length_scale:
+        raise ValueError("length_scale must be a positive divisor of width")
     if (
         ids.ndim != 1
         or ids.dtype not in (torch.int32, torch.int64)
@@ -224,6 +229,7 @@ def update_context_vocab(
         VOCAB=source_head.shape[1],
         CAPACITY=capacity,
         HAS_LENGTHS=accept_lens is not None,
+        LENGTH_SCALE=length_scale,
         BLOCK=triton.next_power_of_2(max(1, capacity)),
         num_warps=4,
         debug=True,

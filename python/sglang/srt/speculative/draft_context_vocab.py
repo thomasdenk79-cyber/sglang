@@ -282,7 +282,7 @@ class DraftContextVocab:
         self.cursor = torch.zeros(1, dtype=torch.int64, device=device)
         self.dirty = torch.zeros(self.capacity, dtype=torch.int32, device=device)
 
-    def _update(self, ids, accept_lens, width):
+    def _update(self, ids, accept_lens, width, length_scale=1):
         self._update_device(
             ids,
             accept_lens,
@@ -298,6 +298,7 @@ class DraftContextVocab:
             self.hot_token_id,
             len(self.hot_ids),
             weight_offset=self._weight_offset,
+            length_scale=length_scale,
         )
         for token_map, prefix_count in self._extra_maps:
             self._update_map_device(
@@ -447,7 +448,12 @@ class DraftContextVocab:
         ):
             raise ValueError("target top-k must be device integer [batch, rows, k] with accepted lengths")
         _, width, k = token_ids.shape
-        self._update(token_ids.reshape(-1), (accept_lens * k).contiguous(), width * k)
+        self._update(
+            token_ids.reshape(-1),
+            accept_lens.contiguous(),
+            width * k,
+            length_scale=k,
+        )
 
     def mask_logits(self, logits):
         self._mask_device(logits, self.resident_tokens, len(self.hot_ids))
