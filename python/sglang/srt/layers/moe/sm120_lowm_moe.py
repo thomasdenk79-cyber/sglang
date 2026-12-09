@@ -371,7 +371,7 @@ def run_sm120_lowm_moe_direct(
         var,
         _OUT_MODE,
         _ENABLE_PDL,
-        False,
+        True,
     )
     return output
 
@@ -401,12 +401,27 @@ def maybe_run_sm120_lowm_moe(
         return None
     if quant_info.expert_tier is not None or enable_alltoall:
         return None
-    if quant_info.moe_tp_size != 1 or quant_info.moe_ep_size != 1:
+    if (
+        runner_config.moe_tp_size != 1
+        or runner_config.moe_ep_size != 1
+        or quant_info.swiglu_alpha is not None
+        or quant_info.swiglu_beta is not None
+        or quant_info.swiglu_limit is not None
+    ):
         return None
 
-    # Eagerly pre-load extension & <1MB workspace on the first non-capturing FP4 MoE call
+    if x.is_cuda:
+        try:
+            if torch.cuda.get_device_capability(x.device) < (12, 0):
+                return None
+        except (RuntimeError, AssertionError):
+            return None
+
+    # Eagerly pre-load extension & workspace on the first non-capturing FP4 MoE call
     # (even if that call is a large prefill M > _MAX_M) so CUDA graph capture never sees a cold workspace.
     capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
+    if capturing and (_EXT is None or x.device not in _WORKSPACES):
+        return None
     if x.is_cuda and not capturing:
         _load_ext()
         _get_workspace(x.device)
@@ -427,6 +442,20 @@ def maybe_run_sm120_lowm_moe(
         return None
     if quant_scales is None or len(quant_scales) != 6:
         return None
+    if int(topk_ids.shape[0]) != m or int(topk_weights.shape[0]) != m:
+        return None
+    if tuple(output.shape) != (m, _H) or output.dtype != torch.bfloat16:
+        return None
+    if capturing and (topk_ids.dtype != torch.int32 or topk_weights.dtype != torch.float32):
+        return None
+    if not (
+        x.is_contiguous()
+        and w13_weight.is_contiguous()
+        and w2_weight.is_contiguous()
+        and topk_ids.is_contiguous()
+        and topk_weights.is_contiguous()
+    ):
+        return None
     if "oea_stats" in oea_kwargs:
         # Delegate to FlashInfer when live OEA stats instrumentation is requested.
         return None
@@ -441,6 +470,29 @@ def maybe_run_sm120_lowm_moe(
         or a2_q.dtype != torch.float32
         or g1_alphas.dtype != torch.float32
         or g2_alphas.dtype != torch.float32
+        or w13_sf_swz.numel() != _E * (2 * _I) * (_H // 16)
+        or w2_sf_swz.numel() != _E * _H * (_I // 16)
+        or w13_sf_swz.element_size() != 1
+        or w2_sf_swz.element_size() != 1
+        or not w13_sf_swz.is_contiguous()
+        or not w2_sf_swz.is_contiguous()
+    ):
+        return None
+    if any(
+        tensor.device != x.device
+        for tensor in (
+            output,
+            topk_ids,
+            topk_weights,
+            w13_weight,
+            w2_weight,
+            a1_q,
+            w13_sf_swz,
+            g1_alphas,
+            a2_q,
+            w2_sf_swz,
+            g2_alphas,
+        )
     ):
         return None
 
@@ -504,6 +556,6 @@ def maybe_run_sm120_lowm_moe(
         _VARIANT,
         _OUT_MODE,
         _ENABLE_PDL,
-        False,
+        True,
     )
     return output

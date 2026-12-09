@@ -163,10 +163,19 @@ class TestSm120LowMMoe(unittest.TestCase):
         topk_weights = torch.empty((1, TOPK), dtype=torch.float32, device="meta")
         weights13 = torch.empty((E, 2 * I, H // 2), dtype=torch.uint8, device="meta")
         weights2 = torch.empty((E, H, I // 2), dtype=torch.uint8, device="meta")
-        quant_info = SimpleNamespace(
-            quant_type="fp4", expert_tier=None, moe_tp_size=1, moe_ep_size=1
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            FlashInferCutlassMoeQuantInfo,
         )
-        runner_config = SimpleNamespace(is_gated=True, activation="silu")
+
+        quant_info = FlashInferCutlassMoeQuantInfo(
+            quant_type="fp4", w13_weight=weights13, w2_weight=weights2
+        )
+        runner_config = SimpleNamespace(
+            is_gated=True,
+            activation="silu",
+            moe_tp_size=1,
+            moe_ep_size=1,
+        )
         with mock.patch.object(sm120_lowm_moe, "_ENABLED", True), mock.patch.object(
             sm120_lowm_moe, "_load_ext"
         ) as load_ext:
@@ -313,11 +322,48 @@ class TestSm120LowMMoe(unittest.TestCase):
             w_t = torch.softmax(torch.randn((m, TOPK), device=dev, dtype=torch.float32), dim=-1).contiguous()
             out = torch.empty((m, H), dtype=torch.bfloat16, device=dev)
 
-            ext.forward(
-                x, ids_t, w_t, w13, sf13_swz, g1, a1, w2, sf2_swz, g2, a2,
-                out, ws["ws_int"], ws["ws_w"], ws["ws_act"], ws["ws_f32_out"],
-                None, None, 0.0, 1, 2, 64, 0, 2, True, True,
-            )
+            if (m, pool) == (1, 20):
+                from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+                    FlashInferCutlassMoeQuantInfo,
+                )
+
+                quant_info = FlashInferCutlassMoeQuantInfo(
+                    quant_type="fp4",
+                    w13_weight=w13,
+                    w2_weight=w2,
+                    quant_scales=[a1, sf13_swz, g1, a2, sf2_swz, g2],
+                )
+                runner_config = SimpleNamespace(
+                    is_gated=True,
+                    activation="silu",
+                    moe_tp_size=1,
+                    moe_ep_size=1,
+                )
+                with mock.patch.object(sm120_lowm_moe, "_ENABLED", True):
+                    integrated = sm120_lowm_moe.maybe_run_sm120_lowm_moe(
+                        x=x,
+                        x_sf=None,
+                        output=out,
+                        output_dtype=torch.bfloat16,
+                        topk_ids=ids_t,
+                        topk_weights=w_t,
+                        w13_weight=w13,
+                        w2_weight=w2,
+                        quant_scales=quant_info.quant_scales,
+                        quant_info=quant_info,
+                        runner_config=runner_config,
+                        vt_lens=None,
+                        oea_kwargs={},
+                        enable_alltoall=False,
+                        policy_kwargs={},
+                    )
+                self.assertIs(integrated, out, "eligible runtime hook fell back")
+            else:
+                ext.forward(
+                    x, ids_t, w_t, w13, sf13_swz, g1, a1, w2, sf2_swz, g2, a2,
+                    out, ws["ws_int"], ws["ws_w"], ws["ws_act"], ws["ws_f32_out"],
+                    None, None, 0.0, 1, 2, 64, 0, 2, True, True,
+                )
             torch.cuda.synchronize()
             self.assertFalse(torch.isnan(out).any().item(), f"M={m}: NaN in output")
             self.assertFalse(torch.isinf(out).any().item(), f"M={m}: Inf in output")
