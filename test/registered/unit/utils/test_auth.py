@@ -16,6 +16,7 @@ from sglang.srt.utils.auth import (
     add_api_key_middleware,
     admin_auth_headers,
     decide_request_auth,
+    runtime_admin_api_key,
     undeclared_routes,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -492,6 +493,15 @@ class TestAdminAuthHeaders(CustomTestCase):
     def test_no_key_sends_no_header(self):
         with envs.SGLANG_ADMIN_API_KEY.override(None):
             self.assertEqual(admin_auth_headers(None), {})
+
+    def test_runtime_admin_key_recovers_only_missing_or_redacted_config(self):
+        with envs.SGLANG_ADMIN_API_KEY.override("sk-env"):
+            self.assertEqual(runtime_admin_api_key("sk-config"), "sk-config")
+            self.assertEqual(runtime_admin_api_key(None), "sk-env")
+            self.assertEqual(runtime_admin_api_key("<redacted>"), "sk-env")
+        with envs.SGLANG_ADMIN_API_KEY.override(None):
+            self.assertEqual(runtime_admin_api_key("sk-config"), "sk-config")
+            self.assertIsNone(runtime_admin_api_key("<redacted>"))
 
 
 if __name__ == "__main__":
