@@ -29,7 +29,6 @@ import os
 import signal
 import socket
 import ssl
-import sys
 import tempfile
 import threading
 import time
@@ -548,21 +547,20 @@ app.include_router(elastic_ep_router)
 # Outermost, and registered at import so that tokenizer workers get it too.
 # The serving config can be redacted or reconstructed in a tokenizer-only process;
 # an explicitly inherited SGLang admin key remains the authoritative secret there.
-def _http_auth_keys_for(server_args, serving_config, cli_args=None):
+def _http_auth_keys_for(server_args, serving_config):
     raw_input = getattr(server_args, "_raw_input", None)
-    argv = list(sys.argv if cli_args is None else cli_args)
-    cli_admin_key = any(
-        arg == "--admin-api-key" or arg.startswith("--admin-api-key=")
-        for arg in argv
+    overrides = getattr(server_args, "_resolved_overrides", None) or ()
+    env_declared = any(
+        source == "_handle_admin_api_key_env"
+        and "admin_api_key" in fields
+        for source, fields in overrides
     )
-    configured_from_env = (
-        getattr(server_args, "_admin_api_key_from_env", False)
-        or (
-            isinstance(raw_input, dict)
-            and "admin_api_key" in raw_input
-            and raw_input["admin_api_key"] is None
-        )
-        or (not isinstance(raw_input, dict) and "serve" in argv and not cli_admin_key)
+    configured_from_env = env_declared or getattr(
+        server_args, "_admin_api_key_from_env", False
+    ) or (
+        isinstance(raw_input, dict)
+        and "admin_api_key" in raw_input
+        and raw_input["admin_api_key"] is None
     )
     return serving_config.api_key, runtime_admin_api_key(
         serving_config.admin_api_key,
