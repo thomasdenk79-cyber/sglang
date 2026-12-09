@@ -1,3 +1,4 @@
+import ast
 import hashlib
 import json
 import unittest
@@ -49,8 +50,28 @@ class FlashInferOverlayContractTest(unittest.TestCase):
                 / variant
                 / "flashinfer/quantization/kernels/mxfp8_quantize.py"
             ).read_text()
+            tree = ast.parse(source)
+            function = next(
+                node
+                for node in tree.body
+                if isinstance(node, ast.FunctionDef)
+                and node.name == "_compute_optimal_warps"
+            )
+            branch = next(
+                node
+                for node in function.body
+                if isinstance(node, ast.If)
+                and isinstance(node.test, ast.BoolOp)
+            )
+            self.assertEqual(len(branch.test.values), 2)
+            self.assertIsInstance(branch.body[0], ast.Return)
+            self.assertEqual(ast.literal_eval(branch.body[0].value), 8)
+            threads_per_row = (640 // 32) * 4
+            threads = 8 * 32
+            self.assertEqual(
+                (threads // threads_per_row, threads % threads_per_row), (3, 16)
+            )
             self.assertIn("if K == 640 and sf_blocks_per_warp == 8:", source)
-            self.assertIn("return 8", source)
             self.assertIn(
                 "quantization/kernels/mxfp8_quantize.py",
                 self.manifest["trees"][variant]["files"],

@@ -137,7 +137,7 @@ def _use_sm107_small_blocks(m: int, k: int, is_float32: bool = False) -> bool:
 
 def _compute_optimal_warps(K: int, sf_blocks_per_warp: int = SF_BLOCKS_PER_WARP) -> int:
     """
-    Compute optimal WARPS_PER_BLOCK for 100% thread utilization.
+    Compute a WARPS_PER_BLOCK specialization, usually at full row utilization.
 
     For the swizzled kernel, we need:
         (WARPS x sf_blocks_per_warp) % num_sf_blocks == 0
@@ -147,8 +147,10 @@ def _compute_optimal_warps(K: int, sf_blocks_per_warp: int = SF_BLOCKS_PER_WARP)
     This ensures that col_units_per_block is evenly divisible by
     num_sf_blocks_per_row, so all threads are utilized.
 
-    We prefer LARGER warp counts (up to _MAX_WARPS) for better occupancy,
-    while maintaining 100% thread utilization.
+    We normally prefer LARGER warp counts (up to _MAX_WARPS) while maintaining
+    full row utilization.  The explicitly documented K=640 4T/SF exception
+    trades a partially used final row for a much smaller CTA and higher SM
+    concurrency on the SM120 decode path.
 
     Args:
         K: Number of columns (must be divisible by 32)
@@ -164,9 +166,11 @@ def _compute_optimal_warps(K: int, sf_blocks_per_warp: int = SF_BLOCKS_PER_WARP)
 
     # The 30-warp K=640 specialization underutilizes SM120: its 11 large CTAs
     # serialize the small quantizer while adjacent decode streams contend for
-    # the same SMs.  Eight warps give 43 small CTAs and preserve every thread's
-    # 4T/SF coverage while reducing measured concurrent latency to the A05
-    # class.  Keep this scoped to the observed shape/thread mode.
+    # the same SMs.  Eight warps give 43 small CTAs at M=128. 256 is not an
+    # integer multiple of 80 threads/row: each CTA computes three full rows
+    # plus SF columns 0..3 of the next row with 16 threads.  That duplicate
+    # computation is byte-identical to the next CTA's first 16 threads, but
+    # still wins under concurrent-stream load.  Keep this shape/mode scoped.
     if K == 640 and sf_blocks_per_warp == 8:
         return 8
 
