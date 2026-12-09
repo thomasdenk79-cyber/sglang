@@ -1985,11 +1985,13 @@ class Qwen4ExpPLELayer(nn.Module):
         return embeddings
 
     def drop_prefetch(self) -> None:
-        if self._prefetch_state is not None:
-            torch.get_device_module().current_stream().wait_stream(
-                self._prefetch_stream
-            )
+        if self._prefetch_state is not None or self._rnd_side_state is not None:
+            if self._prefetch_stream is not None:
+                torch.get_device_module().current_stream().wait_stream(
+                    self._prefetch_stream
+                )
             self._prefetch_state = None
+            self._rnd_side_state = None
 
     def rnd_start_side(
         self,
@@ -3176,7 +3178,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     )
                 prepared_norm = norms.output
         except Exception:
-            # Callers may catch a failed forward and reuse the model.
+            # Callers may catch a failed forward and reuse the model; clear any
+            # pending PLE prefetch or side-stream state before re-raising (#54948).
             for i in range(self.start_layer, self.end_layer):
                 ple = self.layers[i].ple
                 if ple is not None:
