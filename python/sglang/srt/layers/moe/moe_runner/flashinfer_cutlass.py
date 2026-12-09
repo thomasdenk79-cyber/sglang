@@ -199,6 +199,103 @@ def _flashinfer_cutlass_fused_moe():
     return cutlass_fused_moe, ActivationType
 
 
+def _split_cutlass_moe_input_sf(
+    input_sf: Optional[torch.Tensor],
+    rows: int,
+    *,
+    swizzled_input_sf: bool,
+    use_deepseek_fp8_block_scale: bool,
+) -> tuple[int, tuple[Optional[torch.Tensor], Optional[torch.Tensor]]]:
+    """Return ``(midpoint, (sf_first, sf_second))`` for splitting ``rows`` tokens.
+
+    Follows FlashInfer ``cutlass_fused_moe`` scale layouts:
+    - ``input_sf is None``: unscaled, split at ``rows // 2``.
+    - ``use_deepseek_fp8_block_scale=True``: 2D ``[k_blocks, rows]``.
+    - ``swizzled_input_sf=False`` (LINEAR): 2D ``[rows, sf_cols]`` or 1D
+      ``[rows * sf_cols]`` (row-major).
+    - ``swizzled_input_sf=True`` (default, SWIZZLED_128x4 ``get_sf_out_offset_128x4``):
+      layout ``(ceil(rows/128), ceil(sf_cols/4), 32, 4, 4)``. For ``rows > 128``,
+      splits cleanly on a 128-row M-tile boundary with zero re-swizzling; for
+      ``1 < rows <= 128``, unswizzles the single tile, slices each half into a
+      zero-padded 128-row tile, and re-swizzles.
+    """
+    if input_sf is None or input_sf.ndim == 0:
+        return rows // 2, (input_sf, input_sf)
+
+    if use_deepseek_fp8_block_scale:
+        if input_sf.ndim != 2 or input_sf.shape[-1] != rows:
+            raise RuntimeError(
+                f"cannot split DeepSeek FP8 block input_sf of shape "
+                f"{tuple(input_sf.shape)} for rows={rows}"
+            )
+        midpoint = rows // 2
+        return midpoint, (
+            input_sf[:, :midpoint].contiguous(),
+            input_sf[:, midpoint:].contiguous(),
+        )
+
+    if not swizzled_input_sf:
+        midpoint = rows // 2
+        if input_sf.ndim == 2 and input_sf.shape[0] == rows:
+            return midpoint, (
+                input_sf[:midpoint].contiguous(),
+                input_sf[midpoint:].contiguous(),
+            )
+        if input_sf.ndim == 1 and input_sf.numel() % rows == 0:
+            mat = input_sf.contiguous().view(rows, -1)
+            return midpoint, (
+                mat[:midpoint].contiguous().view(-1),
+                mat[midpoint:].contiguous().view(-1),
+            )
+        raise RuntimeError(
+            f"cannot split linear CUTLASS MoE input_sf of shape "
+            f"{tuple(input_sf.shape)} for rows={rows}"
+        )
+
+    # SWIZZLED_128x4 layout: (num_m_tiles, num_k_tiles, 32, 4, 4)
+    num_m_tiles = (rows + 127) // 128
+    padded_rows = num_m_tiles * 128
+    total = input_sf.numel()
+    if input_sf.ndim not in (1, 2) or total == 0 or total % (padded_rows * 4) != 0:
+        raise RuntimeError(
+            f"cannot split swizzled 128x4 CUTLASS MoE input_sf of shape "
+            f"{tuple(input_sf.shape)} for rows={rows}"
+        )
+    padded_k = total // padded_rows
+    if input_sf.ndim == 2 and tuple(input_sf.shape) != (padded_rows, padded_k):
+        raise RuntimeError(
+            f"cannot split swizzled 128x4 CUTLASS MoE input_sf: expected "
+            f"({padded_rows}, {padded_k}), got {tuple(input_sf.shape)}"
+        )
+    num_k_tiles = padded_k // 4
+    tiled = input_sf.contiguous().view(num_m_tiles, num_k_tiles, 32, 4, 4)
+
+    def _restore_shape(chunk_tiled: torch.Tensor, tile_count: int) -> torch.Tensor:
+        if input_sf.ndim == 1:
+            return chunk_tiled.reshape(-1)
+        return chunk_tiled.reshape(tile_count * 128, padded_k)
+
+    if num_m_tiles >= 2:
+        split_tiles = num_m_tiles // 2
+        midpoint = split_tiles * 128
+        first = _restore_shape(tiled[:split_tiles].contiguous(), split_tiles)
+        second = _restore_shape(
+            tiled[split_tiles:].contiguous(), num_m_tiles - split_tiles
+        )
+        return midpoint, (first, second)
+
+    # Single 128-row tile (1 < rows <= 128): unswizzle -> slice + zero-pad -> re-swizzle.
+    midpoint = rows // 2
+    linear = tiled[0].permute(2, 1, 0, 3).reshape(128, padded_k)
+    chunks = []
+    for start, stop in ((0, midpoint), (midpoint, rows)):
+        buf = torch.zeros((128, padded_k), dtype=input_sf.dtype, device=input_sf.device)
+        buf[: stop - start] = linear[start:stop]
+        swz = buf.view(4, 32, num_k_tiles, 4).permute(2, 1, 0, 3).contiguous()
+        chunks.append(_restore_shape(swz, 1))
+    return midpoint, (chunks[0], chunks[1])
+
+
 def _call_cutlass_moe_with_oom_retry(call, /, **kwargs):
     """Split token-independent CUTLASS MoE rows after a workspace OOM."""
     try:
@@ -223,15 +320,6 @@ def _call_cutlass_moe_with_oom_retry(call, /, **kwargs):
         if x is None or output is None or x.shape[0] <= 1:
             raise
         rows = x.shape[0]
-        midpoint = rows // 2
-        logger.warning(
-            "FlashInfer CUTLASS MoE workspace allocation failed at rows=%d; "
-            "splitting into rows=%d+%d",
-            rows,
-            midpoint,
-            rows - midpoint,
-        )
-        torch.cuda.empty_cache()
 
         required_row_keys = (
             "input",
@@ -247,17 +335,31 @@ def _call_cutlass_moe_with_oom_retry(call, /, **kwargs):
                     f"got {tuple(value.shape)}"
                 )
 
-        row_keys = (*required_row_keys, "input_sf", "swizzled_input_sf")
-        for start, stop in ((0, midpoint), (midpoint, rows)):
+        midpoint, sf_chunks = _split_cutlass_moe_input_sf(
+            kwargs.get("input_sf"),
+            rows,
+            swizzled_input_sf=bool(kwargs.get("swizzled_input_sf", True)),
+            use_deepseek_fp8_block_scale=bool(
+                kwargs.get("use_deepseek_fp8_block_scale", False)
+            ),
+        )
+        logger.warning(
+            "FlashInfer CUTLASS MoE workspace allocation failed at rows=%d; "
+            "splitting into rows=%d+%d",
+            rows,
+            midpoint,
+            rows - midpoint,
+        )
+        torch.cuda.empty_cache()
+
+        for (start, stop), sf_chunk in zip(
+            ((0, midpoint), (midpoint, rows)), sf_chunks
+        ):
             chunk = dict(kwargs)
-            for key in row_keys:
-                value = chunk.get(key)
-                if value is None or value.ndim == 0:
-                    continue
-                if key in ("input_sf", "swizzled_input_sf") and value.shape[-1] == rows:
-                    chunk[key] = value[..., start:stop]
-                elif value.shape[0] == rows:
-                    chunk[key] = value[start:stop]
+            for key in required_row_keys:
+                chunk[key] = chunk[key][start:stop]
+            if "input_sf" in chunk and sf_chunk is not None:
+                chunk["input_sf"] = sf_chunk
             result = _call_cutlass_moe_with_oom_retry(call, **chunk)
             # The pinned VT overlay also returns three auxiliary expert tensors
             # after the output in ordinary mode. Only the token output is joined.
