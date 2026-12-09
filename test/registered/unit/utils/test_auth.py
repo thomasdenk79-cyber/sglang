@@ -523,6 +523,18 @@ class TestAdminAuthHeaders(CustomTestCase):
                 self.assertEqual(_http_auth_keys_for(args, serving), (None, None))
             env_args = SimpleNamespace(_raw_input={"admin_api_key": None})
             self.assertEqual(_http_auth_keys_for(env_args, serving), (None, "sk-env"))
+            self.assertEqual(
+                _http_auth_keys_for(SimpleNamespace(), serving, ["sglang", "serve"]),
+                (None, "sk-env"),
+            )
+            self.assertEqual(
+                _http_auth_keys_for(
+                    SimpleNamespace(),
+                    serving,
+                    ["sglang", "serve", "--admin-api-key=sk-cli"],
+                ),
+                (None, None),
+            )
 
     def test_runtime_admin_key_requires_env_provenance_for_redacted_config(self):
         with envs.SGLANG_ADMIN_API_KEY.override("sk-env"):
