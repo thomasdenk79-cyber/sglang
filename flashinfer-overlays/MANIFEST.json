@@ -27,9 +27,13 @@
         "jit/fused_moe.py": {
           "sha256": "e1646a5d61181bf85192236f7cbad2c9f07f9b69d84e00d7ac3f7a3056919430",
           "wheel_sha256": "6923f4f85250b408efb6d4dd975222b0fb8e1908c444b918466595db684562d3"
+        },
+        "quantization/kernels/mxfp8_quantize.py": {
+          "sha256": "0f48a612298773555ca26841dd73751da2f1cbdc1594b3f55dde01b3248d61a9",
+          "wheel_sha256": "d324027143d789ea06dd1e0f836fcb5259a793c756a68eb6c94ba6a36f20e77d"
         }
       },
-      "tree_sha256": "7626ccef34ba92b5aef00b8b1e015d4f7e2e0443a811d001d2801cb6d9553351"
+      "tree_sha256": "d7cd6cfa094d6555dfc118f4111facd841e1eae09f2910f3f1bd4c02c33406be"
     },
     "vtoea": {
       "files": {
@@ -56,9 +60,13 @@
         "jit/fused_moe.py": {
           "sha256": "dbacf42bedf197fd494caea38663ecf5193908e699e405ff2d378760fcc08e5e",
           "wheel_sha256": "6923f4f85250b408efb6d4dd975222b0fb8e1908c444b918466595db684562d3"
+        },
+        "quantization/kernels/mxfp8_quantize.py": {
+          "sha256": "0f48a612298773555ca26841dd73751da2f1cbdc1594b3f55dde01b3248d61a9",
+          "wheel_sha256": "d324027143d789ea06dd1e0f836fcb5259a793c756a68eb6c94ba6a36f20e77d"
         }
       },
-      "tree_sha256": "20164adc67c5400ea470f0069c2b4b388b47c0225bcd70f6ff84293bf69ac058"
+      "tree_sha256": "80cdb3e15a7c5916af7972f282d8ef0daa6322cc6422fe80f281f3adcb915658"
     }
   },
   "version": "0.7.5.post1"

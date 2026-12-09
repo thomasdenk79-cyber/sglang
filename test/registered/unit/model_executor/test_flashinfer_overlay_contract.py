@@ -42,6 +42,20 @@ class FlashInferOverlayContractTest(unittest.TestCase):
                     actual = hashlib.sha256(path.read_bytes()).hexdigest()
                     self.assertEqual(actual, expected["sha256"])
 
+    def test_mxfp8_k640_lowm_specialization_is_scoped(self):
+        for variant in ("vt", "vtoea"):
+            source = (
+                OVERLAYS
+                / variant
+                / "flashinfer/quantization/kernels/mxfp8_quantize.py"
+            ).read_text()
+            self.assertIn("if K == 640 and sf_blocks_per_warp == 8:", source)
+            self.assertIn("return 8", source)
+            self.assertIn(
+                "quantization/kernels/mxfp8_quantize.py",
+                self.manifest["trees"][variant]["files"],
+            )
+
     def test_vt_and_vtoea_binding_surfaces_are_distinct(self):
         vt = (OVERLAYS / "vt/flashinfer/fused_moe/core.py").read_text()
         vtoea = (OVERLAYS / "vtoea/flashinfer/fused_moe/core.py").read_text()
