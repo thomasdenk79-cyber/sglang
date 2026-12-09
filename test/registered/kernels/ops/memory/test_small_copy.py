@@ -85,6 +85,79 @@ class TestSmallCopy(CustomTestCase):
                     self.assertTrue(torch.equal(d1, s1.long()))
                     self.assertTrue(bool((backing[:, n:] == -7).all()))
 
+    def test_masked_copy_matches_cast_then_mask(self):
+        n = 37
+        src_i64 = torch.arange(n, device="cuda", dtype=torch.int64) + 10
+        dst_i32 = torch.empty(n, device="cuda", dtype=torch.int32)
+        src_bool = torch.arange(n, device="cuda", dtype=torch.int32) % 2 == 0
+        dst_bool = torch.empty_like(src_bool)
+        keep = torch.arange(n, device="cuda") % 3 != 0
+        self.assertTrue(
+            try_small_copy(
+                [dst_i32, dst_bool],
+                [src_i64, src_bool],
+                masks=[keep, None],
+            )
+        )
+        self.assertTrue(torch.equal(dst_i32, src_i64.int() * keep))
+        self.assertTrue(torch.equal(dst_bool, src_bool))
+
+        raw = torch.tensor([0, 2, 255, 1], device="cuda", dtype=torch.uint8)
+        noncanonical_bool = raw.view(torch.bool)
+        raw_src = torch.arange(4, device="cuda", dtype=torch.int64) + 3
+        raw_dst = torch.empty(4, device="cuda", dtype=torch.int64)
+        spare_src = torch.empty_like(raw_dst)
+        spare_dst = torch.empty_like(raw_dst)
+        self.assertTrue(
+            try_small_copy(
+                [raw_dst, spare_dst],
+                [raw_src, spare_src],
+                masks=[noncanonical_bool, None],
+            )
+        )
+        self.assertTrue(torch.equal(raw_dst, raw_src * (raw != 0)))
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            self.assertTrue(
+                try_small_copy(
+                    [dst_i32, dst_bool],
+                    [src_i64, src_bool],
+                    masks=[keep, None],
+                )
+            )
+        for _ in range(3):
+            src_i64.add_(n)
+            keep.logical_not_()
+            graph.replay()
+            self.assertTrue(torch.equal(dst_i32, src_i64.int() * keep))
+            self.assertTrue(torch.equal(dst_bool, src_bool))
+
+    def test_mask_overlap_refuses(self):
+        n = 16
+        storage = torch.arange(n, device="cuda", dtype=torch.int32)
+        mask = storage.view(torch.bool)[:n]
+        destination = torch.empty(n, device="cuda", dtype=torch.int32)
+        other = torch.empty(n, device="cuda", dtype=torch.int32)
+        self.assertFalse(
+            try_small_copy(
+                [storage, other],
+                [destination, destination],
+                masks=[mask, None],
+            )
+        )
+
+        source_storage = torch.arange(n, device="cuda", dtype=torch.int32)
+        dest_storage = torch.empty(n * 2, device="cuda", dtype=torch.int32)
+        overlapping_mask = dest_storage.view(torch.bool)[:n]
+        self.assertFalse(
+            try_small_copy(
+                [dest_storage[:n], other],
+                [source_storage, source_storage],
+                masks=[overlapping_mask, None],
+            )
+        )
+
     def test_fallbacks(self):
         x = torch.arange(17, device="cuda")
         y = torch.empty_like(x)
