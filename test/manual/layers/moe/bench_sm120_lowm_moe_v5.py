@@ -32,6 +32,9 @@ ROW_KEYS = {
     "stock_ms",
     "custom_ms",
     "ratio",
+    "comparison_class",
+    "stock_arithmetic",
+    "custom_arithmetic",
     "max_rel",
     "cosine",
     "config",
@@ -67,6 +70,25 @@ def _validate_row(row: dict[str, Any]) -> None:
         raise ValueError(f"benchmark row missing keys: {sorted(missing)}")
     if row["m"] not in MS:
         raise ValueError(f"unexpected M={row['m']}")
+    if row["variant"] not in VARIANTS:
+        raise ValueError(f"unexpected variant={row['variant']}")
+    if row["execution"] not in ("eager", "graph"):
+        raise ValueError(f"unexpected execution={row['execution']}")
+    if row["l2_policy"] not in ("warm", "evict"):
+        raise ValueError(f"unexpected l2_policy={row['l2_policy']}")
+    if row["comparison_class"] not in ("same-arithmetic", "different-arithmetic"):
+        raise ValueError(f"unexpected comparison_class={row['comparison_class']}")
+    if row["custom_arithmetic"] != ("fp4xfp4" if row["variant"] == "v3" else "w4a16"):
+        raise ValueError("custom arithmetic does not match variant")
+    if row["stock_arithmetic"] != "fp4xfp4":
+        raise ValueError("stock arithmetic must be fp4xfp4")
+    for name, value in row["checksums"].items():
+        if not isinstance(name, str) or not isinstance(value, str) or len(value) != 64:
+            raise ValueError("checksums must map names to sha256 strings")
+    if row["config"].get("prune_tau") != 0.0:
+        raise ValueError("stock/custom comparison requires prune_tau=0")
+    if row["config"].get("lowm_enabled") is not False:
+        raise ValueError("stock comparison requires LOWM disabled")
     if row["stock_ms"] is not None and row["stock_ms"] <= 0:
         raise ValueError("stock_ms must be positive")
     if row["custom_ms"] is not None and row["custom_ms"] <= 0:
@@ -98,8 +120,9 @@ def _make_result_row(
         actual = custom_out.float().flatten()
         reference = stock_out.float().flatten()
         cosine = float(F.cosine_similarity(actual[None], reference[None]).item())
-        denominator = reference.abs().max().clamp_min(1e-12)
-        max_rel = float(((actual - reference).abs().max() / denominator).item())
+        denominator = reference.abs().clamp_min(1e-12)
+        max_rel = float((((actual - reference).abs() / denominator).max()).item())
+    custom_arithmetic = "fp4xfp4" if variant == "v3" else "w4a16"
     row = {
         "m": m,
         "variant": variant,
@@ -109,6 +132,12 @@ def _make_result_row(
         "stock_ms": stock_ms,
         "custom_ms": custom_ms,
         "ratio": custom_ms / stock_ms if stock_ms and custom_ms else None,
+        "comparison_class": (
+            "same-arithmetic" if custom_arithmetic == "fp4xfp4"
+            else "different-arithmetic"
+        ),
+        "stock_arithmetic": "fp4xfp4",
+        "custom_arithmetic": custom_arithmetic,
         "max_rel": max_rel,
         "cosine": cosine,
         "config": {
