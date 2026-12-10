@@ -1,0 +1,96 @@
+"""CPU schema and call-contract tests for the SM120 stock-oracle benchmark."""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+
+def _load_benchmark():
+    try:
+        import torch  # noqa: F401
+    except ModuleNotFoundError:
+        # The mock/schema test does not execute tensor operations. Minimal import
+        # shims keep it runnable in a CPU-only checkout without a torch wheel.
+        torch_mod = types.ModuleType("torch")
+        nn_mod = types.ModuleType("torch.nn")
+        functional_mod = types.ModuleType("torch.nn.functional")
+        torch_mod.nn = nn_mod
+        nn_mod.functional = functional_mod
+        sys.modules.update(
+            {
+                "torch": torch_mod,
+                "torch.nn": nn_mod,
+                "torch.nn.functional": functional_mod,
+            }
+        )
+    path = Path(__file__).parents[5] / "test/manual/layers/moe/bench_sm120_lowm_moe_v5.py"
+    spec = importlib.util.spec_from_file_location("bench_sm120_lowm_moe_v5", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+BENCH = _load_benchmark()
+
+
+class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
+    def test_cpu_mock_uses_quantize_then_deployed_runner(self):
+        x, ids, route_weights = object(), object(), object()
+        quantized, input_sf, output = object(), object(), object()
+        quantize = mock.Mock(return_value=(quantized, input_sf))
+        runner = mock.Mock(return_value=output)
+        quant_info = SimpleNamespace(quant_scales=[mock.sentinel.global_scale])
+
+        result = BENCH._stock_step(
+            quantize=quantize,
+            run_flashinfer=runner,
+            dispatch_cls=lambda **kwargs: SimpleNamespace(**kwargs),
+            topk_cls=lambda **kwargs: SimpleNamespace(**kwargs),
+            x=x,
+            ids=ids,
+            route_weights=route_weights,
+            quant_info=quant_info,
+            runner_config=mock.sentinel.config,
+            output=output,
+        )
+
+        self.assertIs(result, output)
+        quantize.assert_called_once_with(x, global_scale=mock.sentinel.global_scale)
+        call = runner.call_args.kwargs
+        self.assertIs(call["dispatch_output"].hidden_states, quantized)
+        self.assertIs(call["dispatch_output"].hidden_states_scale, input_sf)
+        self.assertIs(call["dispatch_output"].topk_output.topk_ids, ids)
+        self.assertIs(call["dispatch_output"].topk_output.topk_weights, route_weights)
+        self.assertIs(call["output"], output)
+        self.assertFalse(call["enable_alltoall"])
+
+    def test_result_schema_and_defaults_are_honest(self):
+        row = BENCH._make_result_row(
+            m=2,
+            variant="v2",
+            execution="eager",
+            l2_policy="evict",
+            pdl=False,
+            stock={"median_ms": 2.0, "samples_us": [1900.0], "cv": 0.0},
+            custom={"median_ms": 1.0, "samples_us": [1000.0], "cv": 0.0},
+            stock_out=None,
+            custom_out=None,
+            config={"prune_tau": 0.0, "lowm_enabled": False},
+            checksums={"x": "abc"},
+        )
+        BENCH._validate_row(row)
+        self.assertEqual(BENCH.MS, (1, 2, 4, 8, 16, 32, 52, 64))
+        self.assertEqual(row["ratio"], 0.5)
+        self.assertIsNone(row["max_rel"])
+        self.assertIsNone(row["cosine"])
+        self.assertFalse(row["config"]["lowm_enabled"])
+
+
+if __name__ == "__main__":
+    unittest.main()
