@@ -499,6 +499,16 @@ class ConfidenceStepSlot:
         self._dbg = os.environ.get("SGLANG_ADAPTIVE_DEBUG", "") == "1"
 
     # -- inputs ------------------------------------------------------------
+    @property
+    def desired_steps(self) -> int:
+        """The confidence policy decides and applies in one step (_recompute
+        swaps current_steps itself), so its desired step is always the active
+        one; it has no deferred commit hook (the controller's
+        note_runtime_state_activated call is getattr-protected and skips
+        this slot). Making it two-phase like AdaptiveStepSlot is separate
+        work."""
+        return self.current_steps
+
     def _bucket(self, conf: float) -> int:
         i = 0
         for edge in self.buckets:

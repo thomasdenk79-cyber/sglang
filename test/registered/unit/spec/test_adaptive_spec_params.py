@@ -18,11 +18,17 @@ class TestAdaptiveStepSlot(CustomTestCase):
     def _make_params_from_config(self, initial_steps: int, config: dict):
         return AdaptiveStepSlot(initial_steps=initial_steps, cfg=config)
 
+    def _activate_desired(self, params: AdaptiveStepSlot) -> None:
+        """Controller stand-in: the switch commits only once its runtime
+        state is live."""
+        params.note_runtime_state_activated(params.desired_steps)
+
     def test_initial_steps_snaps_to_middle_when_missing(self):
         params = self._make_params_from_config(2, {"candidate_steps": [1, 3, 7]})
 
         self.assertEqual(params.candidate_steps, [1, 3, 7])
         self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.desired_steps, 3)
         self.assertEqual(params.ema_accept_len, 2.0)
 
     def test_update_respects_warmup_and_interval(self):
@@ -43,6 +49,11 @@ class TestAdaptiveStepSlot(CustomTestCase):
         self.assertEqual(params.current_steps, 3)
 
         self.assertTrue(params.update([0, 0]))
+        # The decision is only a desire: the worker keeps running the old
+        # width until the controller commits it after activation.
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.desired_steps, 1)
+        self._activate_desired(params)
         self.assertEqual(params.current_steps, 1)
 
     def test_empty_batches_do_not_consume_warmup_or_shift_steps(self):
@@ -64,7 +75,8 @@ class TestAdaptiveStepSlot(CustomTestCase):
         self.assertEqual(params.current_steps, 3)
 
         self.assertTrue(params.update([0, 0]))
-        self.assertEqual(params.current_steps, 1)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.desired_steps, 1)
 
     def test_update_scales_up_across_candidates(self):
         params = self._make_params_from_config(
@@ -79,10 +91,13 @@ class TestAdaptiveStepSlot(CustomTestCase):
         )
 
         self.assertTrue(params.update([1, 1]))
-        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.current_steps, 1)
+        self.assertEqual(params.desired_steps, 3)
+        self._activate_desired(params)
 
         self.assertTrue(params.update([3, 3]))
-        self.assertEqual(params.current_steps, 7)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.desired_steps, 7)
 
     def test_update_can_scale_down_across_candidates_in_one_recompute(self):
         params = self._make_params_from_config(
@@ -96,7 +111,8 @@ class TestAdaptiveStepSlot(CustomTestCase):
         )
 
         self.assertTrue(params.update([0, 0]))
-        self.assertEqual(params.current_steps, 1)
+        self.assertEqual(params.current_steps, 7)
+        self.assertEqual(params.desired_steps, 1)
 
     def test_exact_rise_threshold_does_not_upshift(self):
         params = self._make_params_from_config(
@@ -115,7 +131,8 @@ class TestAdaptiveStepSlot(CustomTestCase):
         self.assertEqual(params.ema_accept_len, 2.5)
 
         self.assertTrue(params.update([3, 3]))
-        self.assertEqual(params.current_steps, 7)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.desired_steps, 7)
 
     def test_exact_drop_threshold_does_downshift(self):
         params = self._make_params_from_config(
@@ -131,7 +148,8 @@ class TestAdaptiveStepSlot(CustomTestCase):
         )
 
         self.assertTrue(params.update([0, 1]))
-        self.assertEqual(params.current_steps, 1)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.desired_steps, 1)
         self.assertEqual(params.ema_accept_len, 0.5)
 
     def test_hysteresis_can_prevent_premature_upshift(self):
@@ -154,7 +172,8 @@ class TestAdaptiveStepSlot(CustomTestCase):
         self.assertEqual(params.current_steps, 3)
 
         self.assertTrue(params.update([3, 3]))
-        self.assertEqual(params.current_steps, 7)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.desired_steps, 7)
 
     def test_down_hysteresis_can_prevent_premature_downshift(self):
         params = self._make_params_from_config(
@@ -172,7 +191,8 @@ class TestAdaptiveStepSlot(CustomTestCase):
         self.assertEqual(params.current_steps, 7)
 
         self.assertTrue(params.update([1, 1]))
-        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.current_steps, 7)
+        self.assertEqual(params.desired_steps, 3)
 
     def test_multi_batch_sequence_can_ramp_up_then_back_down(self):
         params = self._make_params_from_config(
@@ -195,19 +215,24 @@ class TestAdaptiveStepSlot(CustomTestCase):
         self.assertEqual(params.ema_accept_len, 2.5)
 
         self.assertTrue(params.update([3, 3]))
-        self.assertEqual(params.current_steps, 7)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.desired_steps, 7)
         self.assertEqual(params.ema_accept_len, 2.75)
+        self._activate_desired(params)
 
         self.assertTrue(params.update([0, 0]))
-        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.current_steps, 7)
+        self.assertEqual(params.desired_steps, 3)
         self.assertEqual(params.ema_accept_len, 1.375)
+        self._activate_desired(params)
 
         self.assertFalse(params.update([0, 0]))
         self.assertEqual(params.current_steps, 3)
         self.assertEqual(params.ema_accept_len, 0.6875)
 
         self.assertTrue(params.update([0, 0]))
-        self.assertEqual(params.current_steps, 1)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.desired_steps, 1)
         self.assertEqual(params.ema_accept_len, 0.34375)
 
     def test_zero_step_mixed_slot_drops_probes_and_rechecks(self):
@@ -223,15 +248,20 @@ class TestAdaptiveStepSlot(CustomTestCase):
         )
 
         self.assertTrue(params.update([0, 0]))
-        self.assertEqual(params.current_steps, 0)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.desired_steps, 0)
         self.assertEqual(params.ema_accept_len, 0.0)
+        self._activate_desired(params)
 
         self.assertTrue(params.update([3, 3]))
-        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.current_steps, 0)
+        self.assertEqual(params.desired_steps, 3)
         self.assertEqual(params.ema_accept_len, 0.0)
+        self._activate_desired(params)
 
         self.assertTrue(params.update([0, 0]))
-        self.assertEqual(params.current_steps, 0)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.desired_steps, 0)
         self.assertEqual(params.ema_accept_len, 0.0)
 
     def test_ceiling_coeff_caps_steps(self):
@@ -249,7 +279,117 @@ class TestAdaptiveStepSlot(CustomTestCase):
         params.ema_accept_len = 1.0
         self.assertTrue(params.update([1, 1]))
         # ceiling = ceil(1.0 * 1.0) = 1, target capped to 1
-        self.assertEqual(params.current_steps, 1)
+        self.assertEqual(params.current_steps, 7)
+        self.assertEqual(params.desired_steps, 1)
+
+    def test_three_fifteen_drops_stale_samples_and_graces_switch(self):
+        """Deferred commit: the decision only sets desired_steps; the EMA
+        reseed and the grace window are armed at commit, and the stale-sample
+        filter keeps tracking the width that actually ran."""
+        params = self._make_params_from_config(
+            3,
+            {
+                "candidate_steps": [3, 15],
+                "ema_alpha": 0.5,
+                "warmup_batches": 0,
+                "update_interval": 1,
+                "switch_grace_batches": 2,
+                "reset_ema_on_switch": True,
+            },
+        )
+        params.update([15])
+        self.assertEqual(params.ema_accept_len, 2.0)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params._grace_until, 0)
+
+        # The decision is a desire only: nothing is committed, no reseed,
+        # no grace arming.
+        self.assertTrue(params._apply_target_steps(3, 15))
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.desired_steps, 15)
+        self.assertEqual(params.ema_accept_len, 2.0)
+        self.assertEqual(params._grace_until, 0)
+
+        # The commit arms the reseed and the grace window...
+        self._activate_desired(params)
+        self.assertEqual(params.ema_accept_len, 14.0)
+        self.assertGreater(params._grace_until, params._batch_count)
+        self.assertFalse(params.update([2]))
+        self.assertFalse(params.update([0]))
+        self.assertEqual(params.current_steps, 15)
+
+        # ...and the next decision is a desire again until committed.
+        self.assertTrue(params.update([0]))
+        self.assertEqual(params.current_steps, 15)
+        self.assertEqual(params.desired_steps, 3)
+        self.assertEqual(params.ema_accept_len, 2.0)
+        self._activate_desired(params)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.ema_accept_len, 2.0)
+
+    def test_stale_sample_filter_tracks_the_active_width_until_commit(self):
+        """While a decision is pending, the worker still runs the old width:
+        samples that only that width can produce must keep updating the EMA;
+        the filter may only use the decided width after the commit."""
+        params = self._make_params_from_config(
+            15,
+            {
+                "candidate_steps": [3, 15],
+                "ema_alpha": 0.5,
+                "warmup_batches": 0,
+                "update_interval": 1,
+                "down_hysteresis": -0.25,
+            },
+        )
+        # A pending decision to 3 (e.g. the controller's on_verify_complete
+        # decided it one batch before the next activation boundary).
+        params.desired_steps = 3
+        self.assertEqual(params.current_steps, 15)
+
+        # A 10-accept verify cannot come from a 3-step chain but is a normal
+        # reading for the live 15-step chain: the filter uses the ACTIVE
+        # width, so the sample is kept and the EMA moves toward it.
+        self.assertFalse(params.update([10]))
+        self.assertEqual(params.ema_accept_len, 12.0)
+
+        # After the commit the live width is 3: the same 10-accept reading
+        # is now a stale leftover from the outgoing width and must be dropped
+        # (the EMA stays at 12.0; only the rise decision from the surviving
+        # history fires).
+        self._activate_desired(params)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.ema_accept_len, 12.0)
+        self.assertTrue(params.update([10]))
+        self.assertEqual(params.ema_accept_len, 12.0)
+        self.assertEqual(params.desired_steps, 15)
+
+    def test_commit_ignores_foreign_or_stale_steps(self):
+        """A commit only applies to the pending decision: activations of
+        other widths (a step-up remap, a foreign or already-consumed
+        decision) must not move the slot."""
+        params = self._make_params_from_config(
+            3,
+            {
+                "candidate_steps": [3, 15],
+                "ema_alpha": 1.0,
+                "warmup_batches": 0,
+                "update_interval": 1,
+                "switch_grace_batches": 2,
+                "reset_ema_on_switch": True,
+            },
+        )
+        params.desired_steps = 15
+        params._batch_count = 4
+        params.note_runtime_state_activated(3)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params.ema_accept_len, 2.0)
+        params.note_runtime_state_activated(7)
+        self.assertEqual(params.current_steps, 3)
+        self.assertEqual(params._grace_until, 0)
+        params.note_runtime_state_activated(15)
+        self.assertEqual(params.current_steps, 15)
+        self.assertEqual(params.ema_accept_len, 14.0)
+        self.assertEqual(params._grace_until, 6)
 
 
 class TestAdaptiveSpeculativeParams(CustomTestCase):

@@ -195,14 +195,17 @@ class AdaptiveStepSlot:
                 "reset_ema_on_switch must be true, false or \"down\", got "
                 f"{self.reset_ema_on_switch!r}"
             )
-        # Batches after a switch during which no new decision may be taken.
-        # A swap leaves the draft model cold (its per-step KV branches and the
-        # state's QSA shared-index buffers were captured for the other step
-        # count), so the first verifies after it under-report acceptance. With
-        # a short decision interval the controller reads its own transient,
-        # decides the new setting is bad, switches back -- and never observes
-        # either setting's steady state. The EMA keeps updating through the
-        # grace window; only the decision is held.
+        # Batches after a switch's runtime state was committed during which
+        # no new decision may be taken. A swap leaves the draft model cold
+        # (its per-step KV branches and the state's QSA shared-index buffers
+        # were captured for the other step count), so the first verifies
+        # after it under-report acceptance. With a short decision interval the
+        # controller reads its own transient, decides the new setting is bad,
+        # switches back -- and never observes either setting's steady state.
+        # The EMA keeps updating through the grace window; only the decision
+        # is held. The window is armed at commit (note_runtime_state_
+        # activated), never at decision time: the cold transient starts when
+        # the swap goes live.
         self.switch_grace_batches = cfg.get("switch_grace_batches", 0)
         self._grace_until = 0
 
@@ -210,6 +213,11 @@ class AdaptiveStepSlot:
             self.current_steps = initial_steps
         else:
             self.current_steps = self.candidate_steps[len(self.candidate_steps) // 2]
+        # The decided step that the controller must activate before it becomes
+        # current_steps: a switch commits only once its runtime state is live
+        # (note_runtime_state_activated), so the EMA, the fresh-sample filter
+        # and the grace clock always track the width that actually ran.
+        self.desired_steps = self.current_steps
 
         # Initialize EMA at current steps - 1 (neutral starting point)
         self.ema_accept_len = float(self.current_steps - 1)
@@ -340,26 +348,43 @@ class AdaptiveStepSlot:
 
     def _apply_target_steps(self, old_steps: int, target: int) -> bool:
         if target != old_steps:
-            decided_at = self.ema_accept_len
-            self.current_steps = target
-            self._grace_until = self._batch_count + self.switch_grace_batches
-            if target > 0 and (
-                self.reset_ema_on_switch is True
-                or (self.reset_ema_on_switch == "down" and target < old_steps)
-            ):
-                self.ema_accept_len = float(target - 1)
+            # Decide only: current_steps, the grace clock and the EMA stay
+            # on the active width until the controller commits the switch
+            # after the runtime state activated (note_runtime_state_
+            # activated), so a failed or deferred activation can never leave
+            # the policy claiming a step count the worker never ran.
+            self.desired_steps = target
             log_info_on_rank0(
                 logger,
                 f"Adaptive spec params updated: steps {old_steps} -> {target} "
-                f"(ema_accept_len={decided_at:.2f}"
-                + (
-                    f", ema reseeded to {self.ema_accept_len:.2f})"
-                    if self.ema_accept_len != decided_at
-                    else ")"
-                ),
+                f"(ema_accept_len={self.ema_accept_len:.2f})",
             )
             return True
         return False
+
+    def note_runtime_state_activated(self, steps: int) -> None:
+        """Commit a decided switch once its runtime state is live.
+
+        The controller calls this after ``_activate`` applied the resources
+        for *steps*. Only the pending decision is committed: a different
+        step (a stale or foreign activation) is ignored, and the freshest
+        decision always wins when several were made before activation.
+        """
+        if steps != self.desired_steps:
+            return
+        old_steps = self.current_steps
+        self.current_steps = steps
+        self._grace_until = self._batch_count + self.switch_grace_batches
+        if steps > 0 and (
+            self.reset_ema_on_switch is True
+            or (self.reset_ema_on_switch == "down" and steps < old_steps)
+        ):
+            self.ema_accept_len = float(steps - 1)
+        log_info_on_rank0(
+            logger,
+            f"Adaptive spec switch committed: steps {old_steps} -> {steps} "
+            f"(ema_accept_len={self.ema_accept_len:.2f})",
+        )
 
 
 def adaptive_capture_bs_for_step(
@@ -441,7 +466,14 @@ class AdaptiveSpeculativeParams:
         return self._route(batch_size).candidate_steps
 
     def get_steps_for_batch(self, batch_size: int) -> int:
-        return self._route(batch_size).current_steps
+        """The step the policy wants for this batch.
+
+        This is the *desired* step: it becomes the slot's active step only
+        after the controller's activation attempt succeeded (see
+        ``note_runtime_state_activated``), so activation targets the pending
+        decision while the slot keeps tracking the width that actually ran.
+        """
+        return self._route(batch_size).desired_steps
 
     def observe_confidence(self, confidences: list[float], batch_size: int) -> None:
         """Feed the draft's position-0 top-1 probabilities to the live slot.
@@ -480,8 +512,22 @@ class AdaptiveSpeculativeParams:
             return None
         params = self._route(batch_size)
         if params.update(num_correct_drafts_per_req):
-            return params.current_steps
+            return params.desired_steps
         return None
+
+    def note_runtime_state_activated(self, steps: int, batch_size: int) -> None:
+        """Commit the decided switch in the slot routed by *batch_size*.
+
+        Slot-scoped on purpose: only the slot that owns this batch's bucket
+        may commit, so an activation for another bucket can never flip a
+        different slot's active step (slot reuse). Slots without a deferred
+        commit path (the confidence policy decides and applies in one step)
+        are left untouched.
+        """
+        slot = self._route(batch_size)
+        commit = getattr(slot, "note_runtime_state_activated", None)
+        if commit is not None:
+            commit(steps)
 
     def cuda_graph_bs_for_step(self, step: int) -> list[int] | None:
         """Return cuda_graph_bs values that can reach *step* at runtime.
