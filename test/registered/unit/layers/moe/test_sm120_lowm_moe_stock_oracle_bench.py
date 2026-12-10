@@ -84,7 +84,7 @@ class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
             stock_out=None,
             custom_out=None,
             config={"prune_tau": 0.0, "lowm_enabled": False},
-            checksums={"x": "a" * 64},
+            checksums={name: "a" * 64 for name in BENCH.CHECKSUM_KEYS},
         )
         BENCH._validate_row(row)
         self.assertEqual(BENCH.MS, (1, 2, 4, 8, 16, 32, 52, 64))
@@ -95,9 +95,29 @@ class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
         self.assertEqual(row["custom_arithmetic"], "w4a16")
         self.assertFalse(row["config"]["lowm_enabled"])
         with self.assertRaisesRegex(ValueError, "sha256"):
-            BENCH._validate_row({**row, "checksums": {"x": "abc"}})
+            BENCH._validate_row({
+                **row,
+                "checksums": {**row["checksums"], "x": "z" * 64},
+            })
+        with self.assertRaisesRegex(ValueError, "checksums"):
+            BENCH._validate_row({**row, "checksums": {}})
         with self.assertRaisesRegex(ValueError, "comparison_class"):
             BENCH._validate_row({**row, "comparison_class": "same-work"})
+        stock_row = BENCH._make_result_row(
+            m=1,
+            variant="stock",
+            execution="eager",
+            l2_policy="warm",
+            pdl=False,
+            stock={"median_ms": 2.0, "samples_us": [2000.0], "cv": 0.0},
+            custom=None,
+            stock_out=None,
+            custom_out=None,
+            config={"prune_tau": 0.0, "lowm_enabled": False},
+            checksums=row["checksums"],
+        )
+        self.assertEqual(stock_row["comparison_class"], "stock-only")
+        self.assertIsNone(stock_row["custom_arithmetic"])
 
 
 if __name__ == "__main__":
