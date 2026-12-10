@@ -267,6 +267,48 @@ class TestAdaptiveCommitAfterActivation(unittest.TestCase):
             speculative_num_draft_tokens=16,
         )
 
+    def test_eagle_qsa_partial_install_and_context_rollback_keep_original_error(self):
+        from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
+
+        class Backend:
+            def __init__(self, shared):
+                self._mtp_shared_sparse_indices = shared
+                self.calls = []
+
+            def set_mtp_shared_sparse_indices(self, state):
+                self._mtp_shared_sparse_indices = state
+                self.calls.append(state)
+
+        worker = _runtime_worker()
+        old_share, new_share = object(), object()
+        old_backend, new_backend = Backend(old_share), Backend(old_share)
+        worker._draft_worker.draft_attn_backend = old_backend
+        worker._draft_worker.draft_extend_attn_backend = None
+        state = SimpleNamespace(
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=4,
+            draft_attn_backend=new_backend,
+            draft_extend_attn_backend=None,
+            cuda_graph_runner="new_graph",
+            cuda_graph_runner_for_draft_extend="new_extend_graph",
+            qsa_mtp_shared_sparse_indices=new_share,
+            target_attn_backend="new_target",
+            target_graph_runner="new_target_graph",
+        )
+
+        def partial_install(**kwargs):
+            kwargs["draft_attn_backend"].set_mtp_shared_sparse_indices(new_share)
+            raise RuntimeError("qsa install failed")
+
+        worker._draft_worker._install_qsa_mtp_index_share = partial_install
+        with patch("sglang.srt.speculative.eagle_worker_v2.get_context") as context:
+            context.return_value.override.side_effect = RuntimeError("context failed")
+            with self.assertRaisesRegex(RuntimeError, "qsa install failed") as caught:
+                EAGLEWorkerV2.apply_runtime_state(worker, state)
+        self.assertEqual(new_backend._mtp_shared_sparse_indices, old_share)
+        self.assertEqual(old_backend._mtp_shared_sparse_indices, old_share)
+        self.assertIn("context rollback failed", "\n".join(caught.exception.__notes__))
+
     def test_partial_apply_failure_does_not_commit_policy(self):
         worker = _FakeWorker(initial_steps=15)
         policy = self._params(self._SINGLE_BUCKET, 15)
@@ -288,6 +330,29 @@ class TestAdaptiveCommitAfterActivation(unittest.TestCase):
         worker.apply_runtime_state = original_apply
         controller.activate_step_by_batch(batch_size=1)
         self.assertEqual(policy._slots[1].current_steps, 3)
+
+    def test_confidence_cancel_replaces_stale_controller_pending(self):
+        from sglang.srt.speculative import adaptive_confidence
+
+        with patch.object(
+            adaptive_confidence, "confidence_policy_enabled", return_value=True
+        ):
+            policy = self._params(self._SINGLE_BUCKET, 15)
+        worker = _FakeWorker(initial_steps=15)
+        controller = AdaptiveController(worker, policy)
+        controller.init_states()
+        slot = policy._slots[1]
+        slot._desired_steps = 3
+        controller._pending_steps = (1, 3)
+        slot._pmn[15] = 1
+        slot.best_steps = lambda: (15, 1.0)
+        slot.update = lambda _: slot._recompute()
+
+        controller.on_verify_complete([1], batch_size=1)
+        self.assertEqual(controller._pending_steps, (1, 15))
+        controller.activate_step_by_batch(batch_size=1)
+        self.assertEqual(worker.speculative_num_steps, 15)
+        self.assertIsNone(controller._pending_steps)
 
     def test_cross_bucket_pending_is_rejected_and_commit_is_slot_scoped(self):
         worker = _FakeWorker(initial_steps=15)
