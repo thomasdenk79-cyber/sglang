@@ -51,6 +51,28 @@ def _config(mode):
 
 
 class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
+    def test_persistent_uses_cooperative_launch_without_pdl(self):
+        source = (
+            Path(__file__).parents[5]
+            / "python/sglang/srt/layers/moe/csrc/sm120_lowm_moe.cu"
+        ).read_text()
+        self.assertIn("cudaLaunchCooperativeKernel", source)
+        self.assertIn("persistent path rejects programmatic stream serialization", source)
+        self.assertIn("launch_cooperative_persistent(\n        moe_persistent_m1_direct_kernel", source)
+        self.assertIn("launch_cooperative_persistent(\n        moe_persistent_m8_kernel", source)
+
+    def test_static_v3_bypasses_w4a16_low_count_fallback(self):
+        source = (
+            Path(__file__).parents[5]
+            / "python/sglang/srt/layers/moe/csrc/sm120_lowm_moe.cu"
+        ).read_text()
+        self.assertIn(
+            "(variant == 2 || variant == 3) ? nullptr : ws_int_ptr", source
+        )
+        self.assertIn("if (variant == 2 || variant == 3) {", source)
+        self.assertIn("fc1_fp4tc_v3_2d_kernel<H_FIXED, I_FIXED, 0>", source)
+        self.assertIn("fc2_fp4tc_v3_2d_kernel<H_FIXED, I_FIXED, 0, false>", source)
+
     def test_stock_global_scales_are_scalar_views(self):
         a1, a2 = mock.Mock(), mock.Mock()
         a1.reshape.return_value = mock.sentinel.a1_scalar
@@ -125,6 +147,8 @@ class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
         self.assertEqual(BENCH.MS, (1, 2, 4, 8, 16, 32, 52, 64))
         self.assertEqual(row["ratio"], 0.5)
         self.assertIsNone(row["max_rel"])
+        self.assertIsNone(row["norm_rel"])
+        self.assertIsNone(row["max_abs"])
         self.assertIsNone(row["cosine"])
         self.assertEqual(row["comparison_class"], "different-arithmetic")
         self.assertEqual(row["custom_arithmetic"], "w4a16")

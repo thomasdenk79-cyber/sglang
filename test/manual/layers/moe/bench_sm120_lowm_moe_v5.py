@@ -46,6 +46,8 @@ ROW_KEYS = {
     "stock_arithmetic",
     "custom_arithmetic",
     "max_rel",
+    "norm_rel",
+    "max_abs",
     "cosine",
     "config",
     "checksums",
@@ -59,6 +61,17 @@ def _swizzle_128x4(scales: torch.Tensor) -> torch.Tensor:
         .permute(0, 1, 4, 3, 2, 5)
         .contiguous()
         .view(experts, rows, blocks)
+    )
+
+
+def _unswizzle_128x4(scales: torch.Tensor) -> torch.Tensor:
+    rows, blocks = scales.shape
+    return (
+        scales.view(rows // 128, 128, blocks)
+        .view(rows // 128, blocks // 4, 32, 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .view(rows, blocks)
     )
 
 
@@ -162,6 +175,10 @@ def _validate_row(row: dict[str, Any]) -> None:
             raise ValueError(f"{side}_samples_us must contain finite positives")
     if row["max_rel"] is not None and (row["max_rel"] < 0 or not math.isfinite(row["max_rel"])):
         raise ValueError("max_rel must be finite and non-negative")
+    for key in ("norm_rel", "max_abs"):
+        value = row[key]
+        if value is not None and (not math.isfinite(value) or value < 0):
+            raise ValueError(f"{key} must be finite and non-negative")
     if row["cosine"] is not None and not math.isfinite(row["cosine"]):
         raise ValueError("cosine must be finite")
 
@@ -182,13 +199,16 @@ def _make_result_row(
 ) -> dict[str, Any]:
     stock_ms = stock["median_ms"] if stock else None
     custom_ms = custom["median_ms"] if custom else None
-    cosine = max_rel = None
+    cosine = max_rel = norm_rel = max_abs = None
     if stock_out is not None and custom_out is not None:
         actual = custom_out.float().flatten()
         reference = stock_out.float().flatten()
         cosine = float(F.cosine_similarity(actual[None], reference[None]).item())
+        delta = (actual - reference).abs()
         denominator = reference.abs().clamp_min(1e-12)
-        max_rel = float((((actual - reference).abs() / denominator).max()).item())
+        max_rel = float((delta / denominator).max().item())
+        max_abs = float(delta.max().item())
+        norm_rel = float((delta.norm() / reference.norm().clamp_min(1e-12)).item())
     mode = config.get("mode", "both")
     if mode == "stock" and custom is not None:
         raise ValueError("stock mode cannot contain custom timing")
@@ -216,6 +236,8 @@ def _make_result_row(
         "stock_arithmetic": "fp4xfp4",
         "custom_arithmetic": custom_arithmetic,
         "max_rel": max_rel,
+        "norm_rel": norm_rel,
+        "max_abs": max_abs,
         "cosine": cosine,
         "config": {
             **config,
@@ -299,6 +321,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--v3-variant", type=int, choices=(0, 2, 3), default=3)
     parser.add_argument("--seed", type=int, default=3100)
     parser.add_argument("--out", type=Path, default=Path("sm120_lowm_moe_stock_oracle.json"))
+    parser.add_argument("--quant-diagnostic", action="store_true")
     args = parser.parse_args()
     args.variant_list = _parse_choices(args.variants, VARIANTS)
     args.m_list = [int(item) for item in args.ms.split(",") if item.strip()]
@@ -577,6 +600,7 @@ def main() -> None:
         l2_policies = ("warm", "evict") if args.l2_policy == "both" else (args.l2_policy,)
         pdls = (False, True) if args.pdl == "both" else (args.pdl == "on",)
         rows = []
+        quant_diagnostics = []
         with _standalone_stock_tune(fc), torch.inference_mode():
             for m in args.m_list:
                 gen = torch.Generator(device="cuda").manual_seed(args.seed + 10_000 + m)
@@ -646,6 +670,36 @@ def main() -> None:
                                 if args.mode in ("custom", "both"):
                                     custom_step()
                                     torch.cuda.synchronize()
+                                if (
+                                    args.quant_diagnostic
+                                    and variant == "v3"
+                                    and workspace is not None
+                                ):
+                                    ref_q, ref_sf = fp4_quantize(
+                                        x, global_scale=prepared["a1"].reshape(())
+                                    )
+                                    custom_q = workspace["ws_x_fp4"][:m]
+                                    custom_sf = workspace["ws_x_sf"][:m]
+                                    ref_sf_linear = _unswizzle_128x4(ref_sf)[:m]
+                                    q_mismatch = ref_q.ne(custom_q)
+                                    sf_mismatch = ref_sf_linear.ne(custom_sf)
+                                    diagnostic = {
+                                        "m": m,
+                                        "q_mismatch": int(q_mismatch.sum().item()),
+                                        "q_elements": int(q_mismatch.numel()),
+                                        "q_max_abs": int(
+                                            (ref_q.to(torch.int16) - custom_q.to(torch.int16))
+                                            .abs().max().item()
+                                        ),
+                                        "sf_mismatch": int(sf_mismatch.sum().item()),
+                                        "sf_elements": int(sf_mismatch.numel()),
+                                        "sf_max_abs": int(
+                                            (ref_sf_linear.to(torch.int16) - custom_sf.to(torch.int16))
+                                            .abs().max().item()
+                                        ),
+                                    }
+                                    quant_diagnostics.append(diagnostic)
+                                    print("quant-diagnostic " + json.dumps(diagnostic, sort_keys=True), flush=True)
                                 stock_stats = (
                                     _timing_stats(
                                         stock_step,
@@ -712,6 +766,7 @@ def main() -> None:
             "device": torch.cuda.get_device_name(),
             "capability": list(torch.cuda.get_device_capability()),
             "rows": rows,
+            "quant_diagnostics": quant_diagnostics,
             "defaults": {
                 "ms": list(MS),
                 "prune_tau": 0.0,
