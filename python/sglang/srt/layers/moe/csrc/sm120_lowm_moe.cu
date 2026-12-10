@@ -167,19 +167,19 @@ __device__ __forceinline__ uint8_t f32_to_e2m1_nibble(float value) {
   }
   const float magnitude = fabsf(value);
   uint8_t code;
-  if (magnitude < 0.25f) {
+  if (magnitude <= 0.25f) {
     code = 0u;
   } else if (magnitude < 0.75f) {
     code = 1u;
-  } else if (magnitude < 1.25f) {
+  } else if (magnitude <= 1.25f) {
     code = 2u;
   } else if (magnitude < 1.75f) {
     code = 3u;
-  } else if (magnitude < 2.5f) {
+  } else if (magnitude <= 2.5f) {
     code = 4u;
   } else if (magnitude < 3.5f) {
     code = 5u;
-  } else if (magnitude < 5.0f) {
+  } else if (magnitude <= 5.0f) {
     code = 6u;
   } else {
     code = 7u;

@@ -514,7 +514,9 @@ def maybe_run_sm120_lowm_moe(
     if not (
         x.is_contiguous()
         and w13_weight.is_contiguous()
+        and w13_weight.dtype == torch.uint8
         and w2_weight.is_contiguous()
+        and w2_weight.dtype == torch.uint8
         and topk_ids.is_contiguous()
         and topk_weights.is_contiguous()
     ):
@@ -535,8 +537,8 @@ def maybe_run_sm120_lowm_moe(
         or g2_alphas.dtype != torch.float32
         or tuple(w13_sf_swz.shape) != (_E, 2 * _I, _H // 16)
         or tuple(w2_sf_swz.shape) != (_E, _H, _I // 16)
-        or w13_sf_swz.element_size() != 1
-        or w2_sf_swz.element_size() != 1
+        or w13_sf_swz.dtype != torch.float8_e4m3fn
+        or w2_sf_swz.dtype != torch.float8_e4m3fn
         or not w13_sf_swz.is_contiguous()
         or not w2_sf_swz.is_contiguous()
     ):
