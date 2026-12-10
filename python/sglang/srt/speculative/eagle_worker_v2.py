@@ -3478,21 +3478,34 @@ class EAGLEWorkerV2(BaseSpecWorker):
         from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
 
         qsa_backups = {}
-        for backend in (
-            dw.draft_attn_backend,
-            dw.draft_extend_attn_backend,
-            state.draft_attn_backend,
-            state.draft_extend_attn_backend,
-        ):
+
+        def snapshot_qsa_owner(backend) -> None:
             if backend is None:
-                continue
+                return
             resolved = resolve_qsa_sparse_backend(backend)
+            children = getattr(resolved, "attn_backends", None)
+            if children:
+                # Multi-step wrappers fan the setter into every child and do
+                # not own state themselves. Snapshot each leaf, not the
+                # wrapper's nonexistent attribute (which would roll leaves
+                # back to None).
+                for child in children:
+                    snapshot_qsa_owner(child)
+                return
             setter = getattr(resolved, "set_mtp_shared_sparse_indices", None)
             if setter is not None and id(resolved) not in qsa_backups:
                 qsa_backups[id(resolved)] = (
                     setter,
                     getattr(resolved, "_mtp_shared_sparse_indices", None),
                 )
+
+        for backend in (
+            dw.draft_attn_backend,
+            dw.draft_extend_attn_backend,
+            state.draft_attn_backend,
+            state.draft_extend_attn_backend,
+        ):
+            snapshot_qsa_owner(backend)
         backup = (
             self.speculative_num_steps,
             self.speculative_num_draft_tokens,
