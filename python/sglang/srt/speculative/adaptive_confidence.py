@@ -700,8 +700,11 @@ class ConfidenceStepSlot:
                 target,
             )
         if target == self.current_steps:
+            if self._desired_steps == self.current_steps:
+                return False
+            # A fresh decision for the active width cancels a pending switch.
             self._desired_steps = self.current_steps
-            return False
+            return True
         old = self.current_steps
         e_old = self.expected_accept_for(old)
         e_new = self.expected_accept_for(target)
@@ -709,12 +712,15 @@ class ConfidenceStepSlot:
         v_new = self.value(target) * 1000
         direction = 1 if target > old else -1
         if direction == -self._last_dir:
-            self._grace = min(self.max_grace_batches,
-                              max(1.0, self._grace) * self.grace_backoff)
+            desired_grace = min(
+                self.max_grace_batches,
+                max(1.0, self._grace) * self.grace_backoff,
+            )
         else:
-            self._grace = float(self.switch_grace_batches)
+            desired_grace = float(self.switch_grace_batches)
         self._desired_steps = target
         self._desired_direction = direction
+        self._desired_grace = desired_grace
         logger.info(
             "Adaptive spec params updated (confidence): steps %d -> %d "
             "(E@%d=%.2f -> %.0f tok/s, E@%d=%.2f -> %.0f tok/s, conf=%s)",
@@ -729,4 +735,5 @@ class ConfidenceStepSlot:
             return
         self.current_steps = steps
         self._last_dir = self._desired_direction
+        self._grace = self._desired_grace
         self._grace_until = self._batch_count + int(self._grace)

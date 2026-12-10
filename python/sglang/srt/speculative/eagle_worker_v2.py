@@ -3475,6 +3475,24 @@ class EAGLEWorkerV2(BaseSpecWorker):
         chain_buffers = {
             name: getattr(dw, name, None) for name in chain_buffer_names
         }
+        from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
+
+        qsa_backups = {}
+        for backend in (
+            dw.draft_attn_backend,
+            dw.draft_extend_attn_backend,
+            state.draft_attn_backend,
+            state.draft_extend_attn_backend,
+        ):
+            if backend is None:
+                continue
+            resolved = resolve_qsa_sparse_backend(backend)
+            setter = getattr(resolved, "set_mtp_shared_sparse_indices", None)
+            if setter is not None and id(resolved) not in qsa_backups:
+                qsa_backups[id(resolved)] = (
+                    setter,
+                    getattr(resolved, "_mtp_shared_sparse_indices", None),
+                )
         backup = (
             self.speculative_num_steps,
             self.speculative_num_draft_tokens,
@@ -3526,7 +3544,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 speculative_num_steps=state.speculative_num_steps,
                 speculative_num_draft_tokens=state.speculative_num_draft_tokens,
             )
-        except Exception:
+        except Exception as original:
+            # Restore every pointer/object first. Rollback actions below are
+            # best-effort so a broken QSA/context teardown cannot mask the
+            # original activation failure or skip independent restorations.
             (
                 self.speculative_num_steps,
                 self.speculative_num_draft_tokens,
@@ -3542,19 +3563,21 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 self._target_worker.model_runner.attn_backend,
                 self._target_worker.model_runner.decode_cuda_graph_runner,
             ) = backup
-            if dw.qsa_mtp_shared_sparse_indices is not None:
-                dw._install_qsa_mtp_index_share(
-                    state=dw.qsa_mtp_shared_sparse_indices,
-                    draft_attn_backend=dw.draft_attn_backend,
-                    draft_extend_attn_backend=dw.draft_extend_attn_backend,
-                )
-            get_context().override(
-                "adaptive_spec.restore_rollback",
-                speculative_num_steps=self.speculative_num_steps,
-                speculative_num_draft_tokens=self.speculative_num_draft_tokens,
-            )
             for name, value in chain_buffers.items():
                 setattr(dw, name, value)
+            for setter, old_qsa_state in qsa_backups.values():
+                try:
+                    setter(old_qsa_state)
+                except Exception as rollback_error:
+                    original.add_note(f"QSA rollback failed: {rollback_error!r}")
+            try:
+                get_context().override(
+                    "adaptive_spec.restore_rollback",
+                    speculative_num_steps=self.speculative_num_steps,
+                    speculative_num_draft_tokens=self.speculative_num_draft_tokens,
+                )
+            except Exception as rollback_error:
+                original.add_note(f"context rollback failed: {rollback_error!r}")
             raise
 
     @contextlib.contextmanager
