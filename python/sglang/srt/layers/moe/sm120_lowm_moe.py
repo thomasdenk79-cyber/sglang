@@ -82,6 +82,22 @@ def is_enabled() -> bool:
     return _ENABLED and _MAX_M >= 1
 
 
+def _select_fast_path(m: int, ext) -> Optional[str]:
+    """Return the explicitly enabled fast path, or None to use the stock runner."""
+    if _V3_ENABLED and _OUT_MODE == 2 and m >= _V3_MIN_M and hasattr(ext, "forward_v3"):
+        return "v3_fp4tc"
+    if (
+        _PERSISTENT_ENABLED
+        and _OUT_MODE == 2
+        and m <= _PERSISTENT_MAX_M
+        and hasattr(ext, "forward_persistent")
+    ):
+        return "persistent_1k"
+    if _V3_ENABLED or _PERSISTENT_ENABLED:
+        return None
+    return "v2_w4a16"
+
+
 def _jit_cache_so_path() -> Optional[Path]:
     here = Path(__file__).resolve().parent
     src = here / "csrc" / "sm120_lowm_moe.cu"
@@ -585,20 +601,11 @@ def maybe_run_sm120_lowm_moe(
     if vt_arg is None and m > 32:
         prune_tau = 0.0
 
-    use_v3 = (
-        _V3_ENABLED
-        and _OUT_MODE == 2
-        and m >= _V3_MIN_M
-        and hasattr(ext, "forward_v3")
-    )
-    use_persistent = (
-        not use_v3
-        and _PERSISTENT_ENABLED
-        and _OUT_MODE == 2
-        and m <= _PERSISTENT_MAX_M
-        and hasattr(ext, "forward_persistent")
-    )
-    path_tag = "v3_fp4tc" if use_v3 else ("persistent_1k" if use_persistent else "v2_w4a16")
+    path_tag = _select_fast_path(m, ext)
+    if path_tag is None:
+        return None
+    use_v3 = path_tag == "v3_fp4tc"
+    use_persistent = path_tag == "persistent_1k"
 
     key = (m, vt_arg is not None, oea_k0 is not None, capturing, path_tag)
     if key not in _LOGGED_SHAPES:
