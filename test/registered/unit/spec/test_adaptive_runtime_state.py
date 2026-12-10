@@ -1,6 +1,8 @@
 import json
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.srt.speculative.adaptive_runtime_state import (
     AdaptiveController,
@@ -45,6 +47,36 @@ class _FakeWorker:
     def apply_runtime_state(self, state: SpecRuntimeState) -> None:
         self.speculative_num_steps = state.speculative_num_steps
         self.applied_steps.append(state.speculative_num_steps)
+
+
+def _runtime_worker(old_steps=15):
+    old_runner = SimpleNamespace(
+        attn_backend="old_draft_runner", draft_attn_backend="old_draft_runner"
+    )
+    dw = SimpleNamespace(
+        speculative_num_steps=old_steps,
+        speculative_num_draft_tokens=old_steps + 1,
+        draft_attn_backend="old_draft",
+        draft_extend_attn_backend="old_extend",
+        draft_runner=old_runner,
+        cuda_graph_runner="old_graph",
+        cuda_graph_runner_for_draft_extend="old_extend_graph",
+        qsa_mtp_shared_sparse_indices=None,
+        _topk1_parents_prealloc=object(),
+        _topk1_score_indices_prealloc=object(),
+        _chain_conf_buf=object(),
+        _vt_conf_buf=object(),
+        _rebuild_topk1_chain_buffers=lambda: None,
+    )
+    target_runner = SimpleNamespace(
+        attn_backend="old_target", decode_cuda_graph_runner="old_target_graph"
+    )
+    return SimpleNamespace(
+        speculative_num_steps=old_steps,
+        speculative_num_draft_tokens=old_steps + 1,
+        _draft_worker=dw,
+        _target_worker=SimpleNamespace(model_runner=target_runner),
+    )
 
 
 class _FakePolicy:
@@ -185,6 +217,55 @@ class TestAdaptiveCommitAfterActivation(unittest.TestCase):
         self.assertEqual(slot.ema_accept_len, 2.0)  # reseeded at commit
         self.assertEqual(slot._grace_until, slot._batch_count + 2)
         self.assertIsNone(controller._pending_steps)
+
+    def test_eagle_runtime_apply_rolls_back_exact_mutations(self):
+        from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
+
+        worker = _runtime_worker()
+        old_buffers = tuple(
+            getattr(worker._draft_worker, name)
+            for name in (
+                "_topk1_parents_prealloc",
+                "_topk1_score_indices_prealloc",
+                "_chain_conf_buf",
+                "_vt_conf_buf",
+            )
+        )
+        state = SimpleNamespace(
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=4,
+            draft_attn_backend="new_draft",
+            draft_extend_attn_backend="new_extend",
+            cuda_graph_runner="new_graph",
+            cuda_graph_runner_for_draft_extend="new_extend_graph",
+            qsa_mtp_shared_sparse_indices=None,
+            target_attn_backend="new_target",
+            target_graph_runner="new_target_graph",
+        )
+        worker._draft_worker._rebuild_topk1_chain_buffers = lambda: (_ for _ in ()).throw(
+            RuntimeError("rebuild failed")
+        )
+        with patch("sglang.srt.speculative.eagle_worker_v2.get_context") as context:
+            with self.assertRaisesRegex(RuntimeError, "rebuild failed"):
+                EAGLEWorkerV2.apply_runtime_state(worker, state)
+        self.assertEqual(worker.speculative_num_steps, 15)
+        self.assertEqual(worker._draft_worker.draft_attn_backend, "old_draft")
+        self.assertEqual(worker._target_worker.model_runner.attn_backend, "old_target")
+        restored = tuple(
+            getattr(worker._draft_worker, name)
+            for name in (
+                "_topk1_parents_prealloc",
+                "_topk1_score_indices_prealloc",
+                "_chain_conf_buf",
+                "_vt_conf_buf",
+            )
+        )
+        self.assertEqual(restored, old_buffers)
+        context.return_value.override.assert_called_once_with(
+            "adaptive_spec.restore_rollback",
+            speculative_num_steps=15,
+            speculative_num_draft_tokens=16,
+        )
 
     def test_partial_apply_failure_does_not_commit_policy(self):
         worker = _FakeWorker(initial_steps=15)

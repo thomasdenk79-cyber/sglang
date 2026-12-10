@@ -14,6 +14,10 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+def _commit_desired(slot):
+    slot.note_runtime_state_activated(slot.desired_steps)
+
+
 class LegacyConfidenceStepSlot(ConfidenceStepSlot):
     """Frozen pre-WA3 selection arithmetic for exact default parity checks."""
 
@@ -66,8 +70,16 @@ class TestConfidenceTransitionConfig(unittest.TestCase):
             accepted = [new.current_steps if i % 400 < 200 else rng.randrange(3)]
             new.observe_confidence(confidence)
             old.observe_confidence(confidence)
-            self.assertEqual(new.update(accepted), old.update(accepted))
-            self.assertEqual(vars(new), vars(old))
+            changed = new.update(accepted)
+            old_changed = old.update(accepted)
+            self.assertEqual(changed, old_changed)
+            if changed:
+                _commit_desired(new)
+            if old_changed:
+                _commit_desired(old)
+            new_state = {k: v for k, v in vars(new).items() if k not in ("_desired_steps", "_desired_direction")}
+            old_state = {k: v for k, v in vars(old).items() if k not in ("_desired_steps", "_desired_direction")}
+            self.assertEqual(new_state, old_state)
             self.assertEqual(new.best_steps(), old.best_steps())
 
     def test_down_margin_does_not_change_upward_threshold(self):
@@ -121,15 +133,18 @@ class TestConfidenceTransitionConfig(unittest.TestCase):
             slot._pmn[slot.current_steps] = 1
             slot.value = lambda s, target=target: 10.0 if s == target else 1.0
             self.assertTrue(slot._recompute())
+            _commit_desired(slot)
             self.assertEqual(slot._grace, expected)
             self.assertEqual(slot._grace_until, slot._batch_count + expected)
         slot.value = {3: 1.0, 7: 10.0, 15: 1.0}.__getitem__
         for _ in range(84):
             self.assertFalse(slot.update([0]))
         self.assertTrue(slot.update([0]))  # first interval after the grace ends
+        _commit_desired(slot)
         self.assertEqual(slot.current_steps, 7)
         slot.value = {3: 10.0, 7: 1.0, 15: 1.0}.__getitem__
         self.assertTrue(slot._recompute())
+        _commit_desired(slot)
         self.assertEqual(slot._grace, 40)  # continuing downward resets backoff
         self.assertEqual(slot.max_grace_batches, 80)
         self.assertEqual(self.slot().max_grace_batches, 2000)
@@ -183,6 +198,10 @@ class TestConfidenceStepTimeTable(unittest.TestCase):
                     accepts = list(pattern[i % len(pattern)])
                     changed = slot.update(accepts)
                     before = old.update(accepts)
+                    if changed:
+                        _commit_desired(slot)
+                    if before:
+                        _commit_desired(old)
                     trace.append((changed, slot.current_steps, slot.best_steps()[0]))
                     expected.append((before, old.current_steps, old.best_steps()[0]))
             self.assertEqual(trace, expected)
@@ -202,7 +221,8 @@ class TestConfidenceStepTimeTable(unittest.TestCase):
                     for _ in range(12):
                         for slot in (global_slot, measured_slot):
                             slot.observe_confidence([.97] * 8)
-                            slot.update([min(n, slot.current_steps) for n in range(8)])
+                            if slot.update([min(n, slot.current_steps) for n in range(8)]):
+                                _commit_desired(slot)
                     self.assertEqual(global_slot.current_steps, 7)
                     self.assertEqual(measured_slot.current_steps, 3)
                     for s in (3, 7):
