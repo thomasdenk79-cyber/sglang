@@ -101,6 +101,29 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
                 )
                 self.assertEqual(case.batch.ngram_context[-1, -3:].tolist(), [17] * 3)
 
+    def test_varlen_prefill_silu_reuses_conv_output(self):
+        with self._case(True, [3, 3, 0]) as case:
+            conv_output = torch.linspace(-3, 3, 18).reshape(9, 2)
+            expected = torch.nn.functional.silu(conv_output.clone())
+            layer = SimpleNamespace(
+                layer_id=0,
+                short_conv_dilation=1,
+                conv1d=SimpleNamespace(weight=torch.ones(2, 1, 3)),
+            )
+            with (
+                patch.object(qwen4_exp, "_use_qwen4_varlen_prefill", return_value=True),
+                patch(
+                    "sglang.kernels.ops.mamba.qwen4_short_conv.fused_qwen4_varlen_conv",
+                    return_value=conv_output,
+                ),
+            ):
+                actual = qwen4_exp.Qwen4ExpPLELayer._short_conv(
+                    layer, torch.zeros_like(conv_output), case.fb, case.batch
+                )
+
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            self.assertEqual(actual.data_ptr(), conv_output.data_ptr())
+
     def test_full_row_part_b_matches_general_verify_path(self):
         def run(part_b, padding_slot, with_cache_loc):
             with (
