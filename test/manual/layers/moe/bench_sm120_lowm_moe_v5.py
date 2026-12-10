@@ -230,6 +230,18 @@ def _make_result_row(
     return row
 
 
+def _stock_quant_scales(prepared: dict[str, torch.Tensor]) -> list[torch.Tensor]:
+    """Adapt shared global scales to FlashInfer's scalar-or-per-expert ABI."""
+    return [
+        prepared["a1"].reshape(()),
+        prepared["sf13"],
+        prepared["g1"],
+        prepared["a2"].reshape(()),
+        prepared["sf2"],
+        prepared["g2"],
+    ]
+
+
 def _stock_step(
     *,
     quantize: Callable[..., Any],
@@ -582,14 +594,7 @@ def main() -> None:
                     quant_type="fp4",
                     w13_weight=prepared["w13"],
                     w2_weight=prepared["w2"],
-                    quant_scales=[
-                        prepared["a1"],
-                        prepared["sf13"],
-                        prepared["g1"],
-                        prepared["a2"],
-                        prepared["sf2"],
-                        prepared["g2"],
-                    ],
+                    quant_scales=_stock_quant_scales(prepared),
                 )
                 stock_output = torch.empty((m, H), dtype=torch.bfloat16, device=device)
 
