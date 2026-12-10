@@ -186,6 +186,28 @@ class TestAdaptiveCommitAfterActivation(unittest.TestCase):
         self.assertEqual(slot._grace_until, slot._batch_count + 2)
         self.assertIsNone(controller._pending_steps)
 
+    def test_partial_apply_failure_does_not_commit_policy(self):
+        worker = _FakeWorker(initial_steps=15)
+        policy = self._params(self._SINGLE_BUCKET, 15)
+        controller = AdaptiveController(worker, policy)
+        controller.init_states()
+        self._decide_down(controller, batch_size=1)
+        original_apply = worker.apply_runtime_state
+
+        def fail_after_mutation(state):
+            worker.speculative_num_steps = state.speculative_num_steps
+            raise RuntimeError("simulated partial apply")
+
+        worker.apply_runtime_state = fail_after_mutation
+        with self.assertRaisesRegex(RuntimeError, "partial apply"):
+            controller.activate_step_by_batch(batch_size=1)
+        self.assertEqual(policy._slots[1].current_steps, 15)
+        self.assertEqual(controller._pending_steps, (1, 3))
+        worker.speculative_num_steps = 15
+        worker.apply_runtime_state = original_apply
+        controller.activate_step_by_batch(batch_size=1)
+        self.assertEqual(policy._slots[1].current_steps, 3)
+
     def test_cross_bucket_pending_is_rejected_and_commit_is_slot_scoped(self):
         worker = _FakeWorker(initial_steps=15)
         policy = self._params(self._TWO_BUCKETS, 15)
