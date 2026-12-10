@@ -27,6 +27,12 @@ CHECKSUM_KEYS = {
     "x", "ids", "weights", "w13", "sf13", "w2", "sf2",
     "g1", "g2", "a1", "a2",
 }
+CONFIG_KEYS = {
+    "mode", "route", "prune_tau", "v3_variant", "warmup", "rounds",
+    "iterations", "l2_bytes", "l2_flush_bytes", "persistent_ctas",
+    "stock_quantize", "stock_runner", "lowm_enabled",
+    "stock_samples_us", "stock_cv", "custom_samples_us", "custom_cv",
+}
 ROW_KEYS = {
     "m",
     "variant",
@@ -111,7 +117,32 @@ def _validate_row(row: dict[str, Any]) -> None:
             or any(c not in "0123456789abcdef" for c in value)
         ):
             raise ValueError("checksums must map names to lowercase sha256 strings")
-    if row["config"].get("prune_tau") != 0.0:
+    config = row["config"]
+    if set(config) != CONFIG_KEYS:
+        raise ValueError(
+            f"config keys differ: missing={sorted(CONFIG_KEYS - set(config))} "
+            f"extra={sorted(set(config) - CONFIG_KEYS)}"
+        )
+    mode = config.get("mode")
+    if mode not in ("stock", "custom", "both"):
+        raise ValueError("config.mode is invalid")
+    expected = {
+        "stock": (True, False),
+        "custom": (False, True),
+        "both": (True, True),
+    }[mode]
+    timing = (row["stock_ms"] is not None, row["custom_ms"] is not None)
+    samples = (
+        config["stock_samples_us"] is not None,
+        config["custom_samples_us"] is not None,
+    )
+    if timing != expected or samples != expected:
+        raise ValueError("mode/timing/sample presence is inconsistent")
+    if mode == "stock" and row["variant"] != "stock":
+        raise ValueError("stock mode requires stock variant")
+    if mode == "custom" and row["variant"] == "stock":
+        raise ValueError("custom mode requires custom variant")
+    if config.get("prune_tau") != 0.0:
         raise ValueError("stock/custom comparison requires prune_tau=0")
     if row["config"].get("lowm_enabled") is not False:
         raise ValueError("stock comparison requires LOWM disabled")

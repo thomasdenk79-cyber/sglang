@@ -39,6 +39,17 @@ def _load_benchmark():
 BENCH = _load_benchmark()
 
 
+def _config(mode):
+    return {
+        "mode": mode, "route": "uniform-512", "prune_tau": 0.0,
+        "v3_variant": 3, "warmup": 10, "rounds": 5, "iterations": 20,
+        "l2_bytes": 1, "l2_flush_bytes": 2, "persistent_ctas": 1,
+        "stock_quantize": "flashinfer.fp4_quantize",
+        "stock_runner": "_run_flashinfer_cutlass/cutlass_fused_moe",
+        "lowm_enabled": False,
+    }
+
+
 class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
     def test_cpu_mock_uses_quantize_then_deployed_runner(self):
         x, ids, route_weights = object(), object(), object()
@@ -83,7 +94,7 @@ class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
             custom={"median_ms": 1.0, "samples_us": [1000.0], "cv": 0.0},
             stock_out=None,
             custom_out=None,
-            config={"mode": "both", "prune_tau": 0.0, "lowm_enabled": False},
+            config=_config("both"),
             checksums={name: "a" * 64 for name in BENCH.CHECKSUM_KEYS},
         )
         BENCH._validate_row(row)
@@ -113,7 +124,7 @@ class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
             custom=None,
             stock_out=None,
             custom_out=None,
-            config={"mode": "stock", "prune_tau": 0.0, "lowm_enabled": False},
+            config=_config("stock"),
             checksums=row["checksums"],
         )
         self.assertEqual(stock_row["comparison_class"], "stock-only")
@@ -123,6 +134,12 @@ class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "samples_us"):
             bad_config = dict(row["config"])
             bad_config["stock_samples_us"] = [float("inf")]
+            BENCH._validate_row({**row, "config": bad_config})
+        with self.assertRaisesRegex(ValueError, "mode/timing"):
+            BENCH._validate_row({**row, "custom_ms": None})
+        with self.assertRaisesRegex(ValueError, "config keys"):
+            bad_config = dict(row["config"])
+            bad_config["extra"] = 1
             BENCH._validate_row({**row, "config": bad_config})
 
 
