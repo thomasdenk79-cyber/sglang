@@ -21,6 +21,9 @@ Model providers use ``MODEL_OVERRIDES`` for constants or
 
 from __future__ import annotations
 
+import argparse
+import copy
+import functools
 import json
 import logging
 import math
@@ -219,6 +222,88 @@ def kv_event_block_size_of(cfg: Any) -> int:
     (`mem_cache/kv_cache_builder.py`), and subscribers key on this.
     """
     return cfg.page_size * cfg.dcp_size
+
+
+_NONSECRET_TOKEN_OPTIONS = frozenset(
+    {"bucket-time-to-first-token", "kt-max-deferred-experts-per-token"}
+)
+
+_SENSITIVE_ARG_SUFFIXES = (
+    "key",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "auth",
+    "cred",
+    "creds",
+    "credential",
+    "credentials",
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _sensitive_argv_options():
+    # Import lazily: server_args itself imports this module.
+    from sglang.srt.server_args import ServerArgs
+
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    options = {
+        option.lstrip("-").lower().replace("_", "-")
+        for action in parser._actions
+        for option in action.option_strings
+        if option.startswith("--")
+    }
+    sensitive = frozenset(
+        name
+        for name in options
+        if name not in _NONSECRET_TOKEN_OPTIONS
+        and name.endswith(_SENSITIVE_ARG_SUFFIXES)
+    )
+    nonsensitive_prefixes = frozenset(
+        name
+        for name in options - sensitive
+        if any(option.startswith(name) for option in sensitive)
+    )
+    return sensitive, nonsensitive_prefixes
+
+
+def redacted_argv(argv: Sequence[str]) -> List[str]:
+    """Copy argv with credential flag values, including abbreviations, hidden."""
+    argv = list(argv)
+    sensitive_options, nonsensitive_prefixes = _sensitive_argv_options()
+    redact_next = False
+    for index, arg in enumerate(argv):
+        name, separator, _ = arg.partition("=")
+        normalized_name = name.lstrip("-").lower().replace("_", "-")
+        checked_name = bool(normalized_name) and normalized_name not in nonsensitive_prefixes
+        # A real secret option, by exact name or abbreviation.
+        names_secret_option = checked_name and arg.startswith("--") and (
+            any(option.startswith(normalized_name) for option in sensitive_options)
+            # Protect HF tokens even though this parser lacks --hf-token.
+            or "hf-token".startswith(normalized_name)
+        )
+        is_sensitive = arg.startswith("-") and checked_name and (
+            names_secret_option
+            or (
+                normalized_name not in _NONSECRET_TOKEN_OPTIONS
+                and normalized_name.endswith(_SENSITIVE_ARG_SUFFIXES)
+            )
+        )
+        if redact_next and not names_secret_option:
+            # A pending value is masked whatever it starts with. After a bare "--" or
+            # a credential-looking token, the next token is masked too.
+            argv[index] = "<redacted>"
+            redact_next = arg == "--" or (is_sensitive and not separator)
+            continue
+        redact_next = False
+        if is_sensitive:
+            if separator:
+                argv[index] = name + "=<redacted>"
+            else:
+                redact_next = True
+    return argv
 
 
 def modelexpress_config_of(cfg: Any) -> dict:
