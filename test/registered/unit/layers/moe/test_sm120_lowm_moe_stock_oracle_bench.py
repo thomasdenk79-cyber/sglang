@@ -51,6 +51,30 @@ def _config(mode):
 
 
 class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
+    def test_stock_global_scales_are_scalar_views(self):
+        a1, a2 = mock.Mock(), mock.Mock()
+        a1.reshape.return_value = mock.sentinel.a1_scalar
+        a2.reshape.return_value = mock.sentinel.a2_scalar
+        prepared = {
+            "a1": a1,
+            "sf13": mock.sentinel.sf13,
+            "g1": mock.sentinel.g1,
+            "a2": a2,
+            "sf2": mock.sentinel.sf2,
+            "g2": mock.sentinel.g2,
+        }
+        scales = BENCH._stock_quant_scales(prepared)
+        self.assertEqual(scales, [
+            mock.sentinel.a1_scalar,
+            mock.sentinel.sf13,
+            mock.sentinel.g1,
+            mock.sentinel.a2_scalar,
+            mock.sentinel.sf2,
+            mock.sentinel.g2,
+        ])
+        a1.reshape.assert_called_once_with(())
+        a2.reshape.assert_called_once_with(())
+
     def test_cpu_mock_uses_quantize_then_deployed_runner(self):
         x, ids, route_weights = object(), object(), object()
         quantized, input_sf, output = object(), object(), object()
