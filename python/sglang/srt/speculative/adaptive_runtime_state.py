@@ -153,6 +153,12 @@ class AdaptiveSpecPolicy(Protocol):
 
     def cuda_graph_bs_for_step(self, step: int) -> list[int] | None: ...
 
+    def note_runtime_state_activated(self, steps: int, batch_size: int) -> None:
+        """Optional hook: called after ``_activate`` succeeded so a policy
+        with a deferred decision (desired vs active step) can commit it; the
+        controller getattr-guards it for policies without one."""
+        ...
+
 
 class AdaptiveController:
     """Facade that owns adaptive decision-making and runtime state switching.
@@ -315,21 +321,34 @@ class AdaptiveController:
         self.params.observe_confidence(confidences, batch_size)
 
     def activate_step_by_batch(self, batch_size: int) -> None:
+        pending = self._pending_steps
         target = self.params.get_steps_for_batch(batch_size)
-        if self._pending_steps is not None:
-            bucket, steps = self._pending_steps
+        if pending is not None:
+            bucket, steps = pending
             if bucket == self.params.get_bucket_for_batch(
                 batch_size
             ) and steps in self.params.get_candidate_steps_for_batch(batch_size):
                 target = steps
-        self._pending_steps = None
         # Keep C1's chosen width/estimator untouched; remap execution only.
         # The registered states are the entire budget: never capture a new width.
         selected_steps = target
         if batch_size == 1:
             target = dl_stepup_steps(target, self._states)
         if target != self.worker.speculative_num_steps:
+            # On failure this raises before anything is committed: the policy
+            # keeps the outgoing active step, the grace clock and the pending
+            # decision, so the next batch retries the same switch.
             self._activate(target)
+        # The runtime state is live: commit the policy's decision for this
+        # bucket. The slot validates it against its own desired step and
+        # ignores foreign or stale activations.
+        note_activation = getattr(
+            self.params, "note_runtime_state_activated", None
+        )
+        if note_activation is not None:
+            note_activation(selected_steps, batch_size)
+        if pending is not None and self._pending_steps is pending:
+            self._pending_steps = None
         observer = getattr(self.params, "observe_execution_steps", None)
         if batch_size > 0 and observer is not None:
             observer(selected_steps, self.worker.speculative_num_steps, batch_size)
