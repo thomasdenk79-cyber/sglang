@@ -1696,7 +1696,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         # Page-table entries are full-KV page ids from the token-slot rows.
         page_table = metadata.graph_compressed_page_table
         max_pages = page_table.shape[1]
-        row_width_pages = self.req_to_token.shape[1] // full_page
+        # Count page starts inside the allocated row with a ceiling so the last
+        # in-row start in a trailing partial page is written (matches the graph
+        # kernel's row_width_pages); the [: num_pages*full_page : full_page] read
+        # clamps at the row width, so the tail past it is never touched.
+        row_width = self.req_to_token.shape[1]
+        row_width_pages = -(-row_width // full_page)
         num_pages = min(max_pages, row_width_pages)
         table = (
             self.req_to_token[req_indices, : num_pages * full_page : full_page].long()

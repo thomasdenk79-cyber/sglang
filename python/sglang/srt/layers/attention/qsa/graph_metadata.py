@@ -207,7 +207,10 @@ def _qsa_graph_row_metadata_kernel(
     # compressed slots as page_id * (FULL_PAGE // RATIO) + block_in_page.
     table_row = page_table_ptr + row.to(tl.int64) * max_pages
     offs = tl.arange(0, PAGE_BLOCK)
-    row_width_pages = req_to_token_row_stride // FULL_PAGE
+    # Ceiling: a row whose width is not a full-page multiple still has one
+    # real page start in its trailing partial page; the largest load offset
+    # stays (page_limit-1)*FULL_PAGE < stride, so the tail stays masked.
+    row_width_pages = (req_to_token_row_stride + FULL_PAGE - 1) // FULL_PAGE
     idx = tl.program_id(1) * PAGE_BLOCK + offs
     page_limit = tl.minimum(max_pages, row_width_pages)
     if PAGE_BOUND:
@@ -453,7 +456,10 @@ def _qsa_draft_steps_metadata_kernel(
 
     table_row = page_table_ptr + row.to(tl.int64) * max_pages
     offs = tl.arange(0, PAGE_BLOCK)
-    row_width_pages = req_to_token_row_stride // FULL_PAGE
+    # Ceiling: a row whose width is not a full-page multiple still has one
+    # real page start in its trailing partial page; the largest load offset
+    # stays (page_limit-1)*FULL_PAGE < stride, so the tail stays masked.
+    row_width_pages = (req_to_token_row_stride + FULL_PAGE - 1) // FULL_PAGE
     page_limit = tl.minimum(max_pages, row_width_pages)
     if PAGE_BOUND:
         page_limit = tl.minimum(page_limit, (seq_len + FULL_PAGE - 1) // FULL_PAGE)
