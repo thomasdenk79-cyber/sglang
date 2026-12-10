@@ -2009,6 +2009,15 @@ inline void launch_pdl(
   kernel<<<grid, block, smem, stream>>>(args...);
 }
 
+template <typename Kernel, typename... Args>
+inline void launch_cooperative_persistent(
+    Kernel kernel, dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args... args) {
+  void* kernel_args[] = {&args...};
+  cudaError_t const err = cudaLaunchCooperativeKernel(
+      reinterpret_cast<void const*>(kernel), grid, block, kernel_args, smem, stream);
+  TORCH_CHECK(err == cudaSuccess, "persistent cooperative launch failed: ", cudaGetErrorString(err));
+}
+
 template <int OUT_MODE>
 void dispatch_v2_impl(
     __nv_bfloat16 const* x_ptr,
@@ -3685,6 +3694,20 @@ void forward_persistent(
     TORCH_CHECK(M >= 1 && M <= 8 && x.size(1) == H_FIXED);
     TORCH_CHECK(ws_barrier.numel() >= 16 && ws_barrier.scalar_type() == torch::kInt32);
     TORCH_CHECK(resident_ctas >= 1);
+    TORCH_CHECK(!enable_pdl, "persistent path rejects programmatic stream serialization");
+    int max_ctas = 0;
+    cudaDeviceProp prop{};
+    cudaGetDeviceProperties(&prop, x.device().index());
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &max_ctas,
+        (M == 1)
+            ? reinterpret_cast<void const*>(moe_persistent_m1_direct_kernel<H_FIXED, I_FIXED>)
+            : reinterpret_cast<void const*>(moe_persistent_m8_kernel<H_FIXED, I_FIXED>),
+        128,
+        0);
+    TORCH_CHECK(
+        resident_ctas <= prop.multiProcessorCount * max_ctas,
+        "resident_ctas exceeds cooperative occupancy limit");
   }
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   int const* vt_ptr = (vt_lens.has_value() && vt_lens->defined()) ? vt_lens->data_ptr<int>() : nullptr;
@@ -3715,15 +3738,15 @@ void forward_persistent(
 
   int const grid_x = static_cast<int>(resident_ctas);
   if (use_m1_direct) {
-    launch_pdl(
+    launch_cooperative_persistent(
         moe_persistent_m1_direct_kernel<H_FIXED, I_FIXED>,
-        dim3(grid_x), dim3(128), 0, stream, enable_pdl,
+        dim3(grid_x), dim3(128), 0, stream,
         x_ptr, ids_ptr, w_ptr, w13_ptr, sf13_ptr, g1_ptr, a1_ptr,
         w2_ptr, sf2_ptr, g2_ptr, a2_ptr, ws_act_ptr, ws_f32_ptr, ws_bar_ptr, out_ptr);
   } else {
-    launch_pdl(
+    launch_cooperative_persistent(
         moe_persistent_m8_kernel<H_FIXED, I_FIXED>,
-        dim3(grid_x), dim3(128), 0, stream, enable_pdl,
+        dim3(grid_x), dim3(128), 0, stream,
         x_ptr, ids_ptr, w_ptr, M, vt_ptr, vt_bs, oea_ptr,
         static_cast<float>(prune_tau), static_cast<int>(prune_min_rank),
         static_cast<int>(prune_min_rows), static_cast<int>(prune_max_rows),
@@ -3813,7 +3836,9 @@ void forward_v3(
       static_cast<int>(prune_min_rows), static_cast<int>(prune_max_rows),
       ws_int_ptr, ws_w_ptr);
 
-  int const* d_tc_gate = (variant == 2) ? nullptr : ws_int_ptr;
+  // Variant 2 is the dynamic-scale all-FP4 path; variant 3 is the static-scale
+  // stock-arithmetic candidate. Both must bypass the W4A16 low-count fallback.
+  int const* d_tc_gate = (variant == 2 || variant == 3) ? nullptr : ws_int_ptr;
   if (variant == 3) {
     launch_pdl(
         quant_x_nvfp4_v3_kernel<H_FIXED, false>,
@@ -3828,7 +3853,7 @@ void forward_v3(
 
   int const max_d = (M * TOPK_FIXED < num_experts) ? (M * TOPK_FIXED) : num_experts;
   bool fused_finalized = false;
-  if (variant == 2) {
+  if (variant == 2 || variant == 3) {
     launch_pdl(
         fc1_fp4tc_v3_2d_kernel<H_FIXED, I_FIXED, 0>,
         dim3(40, max_d), dim3(128), 0, stream, enable_pdl,
