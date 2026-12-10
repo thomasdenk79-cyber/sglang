@@ -23,6 +23,7 @@ import torch.nn.functional as F
 E, H, I, TOPK = 512, 2560, 640, 10
 MS = (1, 2, 4, 8, 16, 32, 52, 64)
 VARIANTS = ("v2", "persistent", "v3")
+CHECKSUM_KEYS = {"x", "ids", "weights", "w13", "sf13", "w2", "sf2"}
 ROW_KEYS = {
     "m",
     "variant",
@@ -66,25 +67,47 @@ def _checksums(bundle: dict[str, Any]) -> dict[str, str]:
 
 def _validate_row(row: dict[str, Any]) -> None:
     missing = ROW_KEYS.difference(row)
-    if missing:
-        raise ValueError(f"benchmark row missing keys: {sorted(missing)}")
+    extra = set(row).difference(ROW_KEYS)
+    if missing or extra:
+        raise ValueError(
+            f"benchmark row keys differ: missing={sorted(missing)} extra={sorted(extra)}"
+        )
     if row["m"] not in MS:
         raise ValueError(f"unexpected M={row['m']}")
-    if row["variant"] not in VARIANTS:
+    if row["variant"] not in (*VARIANTS, "stock"):
         raise ValueError(f"unexpected variant={row['variant']}")
     if row["execution"] not in ("eager", "graph"):
         raise ValueError(f"unexpected execution={row['execution']}")
     if row["l2_policy"] not in ("warm", "evict"):
         raise ValueError(f"unexpected l2_policy={row['l2_policy']}")
-    if row["comparison_class"] not in ("same-arithmetic", "different-arithmetic"):
+    if row["comparison_class"] not in (
+        "same-arithmetic", "different-arithmetic", "stock-only"
+    ):
         raise ValueError(f"unexpected comparison_class={row['comparison_class']}")
-    if row["custom_arithmetic"] != ("fp4xfp4" if row["variant"] == "v3" else "w4a16"):
+    expected_custom = (
+        None if row["variant"] == "stock"
+        else "fp4xfp4" if row["variant"] == "v3"
+        else "w4a16"
+    )
+    if row["custom_arithmetic"] != expected_custom:
         raise ValueError("custom arithmetic does not match variant")
+    expected_class = "same-arithmetic" if expected_custom == "fp4xfp4" else (
+        "different-arithmetic" if expected_custom is not None else "stock-only"
+    )
+    if row["comparison_class"] != expected_class:
+        raise ValueError("comparison_class is inconsistent with arithmetic")
     if row["stock_arithmetic"] != "fp4xfp4":
         raise ValueError("stock arithmetic must be fp4xfp4")
+    if set(row["checksums"]) != CHECKSUM_KEYS:
+        raise ValueError(f"checksums must contain exactly {sorted(CHECKSUM_KEYS)}")
     for name, value in row["checksums"].items():
-        if not isinstance(name, str) or not isinstance(value, str) or len(value) != 64:
-            raise ValueError("checksums must map names to sha256 strings")
+        if (
+            not isinstance(name, str)
+            or not isinstance(value, str)
+            or len(value) != 64
+            or any(c not in "0123456789abcdef" for c in value)
+        ):
+            raise ValueError("checksums must map names to lowercase sha256 strings")
     if row["config"].get("prune_tau") != 0.0:
         raise ValueError("stock/custom comparison requires prune_tau=0")
     if row["config"].get("lowm_enabled") is not False:
@@ -122,7 +145,11 @@ def _make_result_row(
         cosine = float(F.cosine_similarity(actual[None], reference[None]).item())
         denominator = reference.abs().clamp_min(1e-12)
         max_rel = float((((actual - reference).abs() / denominator).max()).item())
-    custom_arithmetic = "fp4xfp4" if variant == "v3" else "w4a16"
+    custom_arithmetic = (
+        None if variant == "stock"
+        else "fp4xfp4" if variant == "v3"
+        else "w4a16"
+    )
     row = {
         "m": m,
         "variant": variant,
@@ -133,7 +160,8 @@ def _make_result_row(
         "custom_ms": custom_ms,
         "ratio": custom_ms / stock_ms if stock_ms and custom_ms else None,
         "comparison_class": (
-            "same-arithmetic" if custom_arithmetic == "fp4xfp4"
+            "stock-only" if custom_arithmetic is None
+            else "same-arithmetic" if custom_arithmetic == "fp4xfp4"
             else "different-arithmetic"
         ),
         "stock_arithmetic": "fp4xfp4",
