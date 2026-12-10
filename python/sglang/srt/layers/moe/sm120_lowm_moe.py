@@ -68,6 +68,11 @@ _PERSISTENT_CTAS_OVERRIDE = max(0, int(os.environ.get("SGLANG_SM120_MOE_PERSISTE
 _V3_ENABLED = os.environ.get("SGLANG_SM120_MOE_V3", "0").lower() in ("1", "true", "yes", "on")
 _V3_MIN_M = min(_MAX_M_HARD, max(1, int(os.environ.get("SGLANG_SM120_MOE_V3_MIN_M", "16") or "16")))
 _V3_VARIANT = int(os.environ.get("SGLANG_SM120_MOE_V3_VARIANT", "0") or "0")
+# The v3 kernel is validated for M=16..64 only. Fail-closed clamp: v3 never runs
+# above _V3_MAX_M, even if SGLANG_SM120_LOWM_MOE_MAX_M pushes the global gate up
+# to _MAX_M_HARD (128). If _V3_MIN_M > _V3_MAX_M the v3 window is empty and v3
+# stays off (no silent fall-through to v2).
+_V3_MAX_M = 64
 
 _LOCK = threading.RLock()
 _EXT = None
@@ -84,7 +89,12 @@ def is_enabled() -> bool:
 
 def _select_fast_path(m: int, ext) -> Optional[str]:
     """Return the explicitly enabled fast path, or None to use the stock runner."""
-    if _V3_ENABLED and _OUT_MODE == 2 and m >= _V3_MIN_M and hasattr(ext, "forward_v3"):
+    if (
+        _V3_ENABLED
+        and _OUT_MODE == 2
+        and _V3_MIN_M <= m <= _V3_MAX_M
+        and hasattr(ext, "forward_v3")
+    ):
         return "v3_fp4tc"
     if (
         _PERSISTENT_ENABLED
@@ -213,7 +223,7 @@ def _load_ext():
                     f"[hb-sm120-lowm-moe] loaded {so_path} | max_m={_MAX_M} variant={_VARIANT} "
                     f"out_mode={_OUT_MODE} det={int(_DET_OUT)} pdl={int(_ENABLE_PDL)} "
                     f"persistent={int(_PERSISTENT_ENABLED)}(max_m={_PERSISTENT_MAX_M}) "
-                    f"v3={int(_V3_ENABLED)}(min_m={_V3_MIN_M},var={_V3_VARIANT})",
+                    f"v3={int(_V3_ENABLED)}(min_m={_V3_MIN_M},max_m={_V3_MAX_M},var={_V3_VARIANT})",
                     flush=True,
                 )
             return _EXT

@@ -180,6 +180,51 @@ class TestSm120LowMMoe(unittest.TestCase):
             ):
                 self.assertEqual(sm120_lowm_moe._select_fast_path(m, ext), expected)
 
+    def test_cpu_v3_is_clamped_to_validated_max_m(self):
+        from sglang.srt.layers.moe import sm120_lowm_moe
+
+        self.assertEqual(sm120_lowm_moe._V3_MAX_M, 64)
+        ext = SimpleNamespace(forward_v3=object(), forward_persistent=object())
+        # (persistent, v3, global_max_m, m, expected) — the global gate may be
+        # pushed to _MAX_M_HARD via env, but v3 must stay inside the validated
+        # M<=_V3_MAX_M window and never silently fall through to v2.
+        cases = [
+            (False, True, 64, 64, "v3_fp4tc"),
+            (False, True, 128, 64, "v3_fp4tc"),
+            (False, True, 128, 65, None),
+            (False, True, 128, 128, None),
+            (True, True, 128, 8, "persistent_1k"),
+            (True, True, 128, 65, None),
+            (True, False, 128, 9, None),
+        ]
+        for persistent, v3, max_m, m, expected in cases:
+            with self.subTest(persistent=persistent, v3=v3, max_m=max_m, m=m), mock.patch.multiple(
+                sm120_lowm_moe,
+                _PERSISTENT_ENABLED=persistent,
+                _PERSISTENT_MAX_M=8,
+                _V3_ENABLED=v3,
+                _V3_MIN_M=16,
+                _V3_MAX_M=64,
+                _MAX_M=max_m,
+                _OUT_MODE=2,
+            ):
+                self.assertEqual(sm120_lowm_moe._select_fast_path(m, ext), expected)
+
+        # Degenerate config: _V3_MIN_M above the clamp leaves the v3 window
+        # empty; v3 stays off instead of widening past the validated range.
+        with self.subTest(empty_v3_window=True), mock.patch.multiple(
+            sm120_lowm_moe,
+            _PERSISTENT_ENABLED=False,
+            _PERSISTENT_MAX_M=8,
+            _V3_ENABLED=True,
+            _V3_MIN_M=100,
+            _V3_MAX_M=64,
+            _MAX_M=128,
+            _OUT_MODE=2,
+        ):
+            self.assertIsNone(sm120_lowm_moe._select_fast_path(64, ext))
+            self.assertIsNone(sm120_lowm_moe._select_fast_path(128, ext))
+
     def test_cpu_eligibility_rejects_without_loading_extension(self):
         from sglang.srt.layers.moe import sm120_lowm_moe
 
