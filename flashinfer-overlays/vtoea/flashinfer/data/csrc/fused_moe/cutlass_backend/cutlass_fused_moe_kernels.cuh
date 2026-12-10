@@ -1159,7 +1159,7 @@ __device__ void writeSF(int64_t num_tokens_before_expert, int64_t expert_id,
                         int64_t num_cols,
                         TmaWarpSpecializedGroupedGemmInput::ElementSF* act_sf_flat,
                         TmaWarpSpecializedGroupedGemmInput::ElementSF const* input_sf,
-                        bool const swizzled_input_sf = true) {
+                        bool const swizzled_input_sf = true, int64_t const input_num_cols = 0) {
   static constexpr int NumThreadsPerSF = VecSize / ElementsPerThread;
 
   // We need to offset into the scaling factors for just this expert
@@ -1193,7 +1193,7 @@ __device__ void writeSF(int64_t num_tokens_before_expert, int64_t expert_id,
             cvt_quant_get_sf_out_offset<TmaWarpSpecializedGroupedGemmInput::ElementSF,
                                         NumThreadsPerSF>(
                 std::nullopt /* batchIdx */, source_token_id, elem_idx, std::nullopt /* numRows */,
-                num_cols / VecSize,
+                (input_num_cols ? input_num_cols : num_cols) / VecSize,
                 const_cast<TmaWarpSpecializedGroupedGemmInput::ElementSF*>(input_sf),
                 QuantizationSFLayout::LINEAR);
         *sf_out = *sf_in;
@@ -2541,9 +2541,9 @@ __global__ void expandInputRowsKernel(
         } else {
           assert(act_scale_idx == 0 &&
                  "Cannot use per-expert act scale for pre-quantized activations");
-          writeSF<VecSize, ELEM_PER_THREAD>(num_tokens_before_expert, expert, source_row,
-                                            permuted_row, elem_index, padded_hidden_size,
-                                            fc1_act_sf_flat, input_sf, swizzled_input_sf);
+          writeSF<VecSize, ELEM_PER_THREAD>(
+              num_tokens_before_expert, expert, source_row, permuted_row, elem_index,
+              padded_hidden_size, fc1_act_sf_flat, input_sf, swizzled_input_sf, hidden_size);
           auto out_vec = cutlass::platform::bit_cast<OutputElem>(in_vec);
           cutlass::arch::global_store<OutputElem, sizeof(OutputElem)>(
               out_vec, dest_row_ptr + elem_index, true);
