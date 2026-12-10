@@ -309,6 +309,68 @@ class TestAdaptiveCommitAfterActivation(unittest.TestCase):
         self.assertEqual(old_backend._mtp_shared_sparse_indices, old_share)
         self.assertIn("context rollback failed", "\n".join(caught.exception.__notes__))
 
+    def test_eagle_qsa_aggregate_children_are_rolled_back_once(self):
+        from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2, EagleDraftWorker
+
+        old_a, old_b, new_share = object(), object(), object()
+
+        class Leaf:
+            def __init__(self, old, fail_rollback=False):
+                self._mtp_shared_sparse_indices = old
+                self.calls = []
+                self.fail_rollback = fail_rollback
+
+            def set_mtp_shared_sparse_indices(self, state):
+                self.calls.append(state)
+                if self.fail_rollback and state is old_a:
+                    raise RuntimeError("leaf rollback failed")
+                self._mtp_shared_sparse_indices = state
+
+        a = Leaf(old_a, fail_rollback=True)
+        b = Leaf(old_b)
+
+        class Aggregate:
+            def __init__(self):
+                # Duplicate owner tests that backup/set restore is idempotent.
+                self.attn_backends = [a, b, a]
+
+            def set_mtp_shared_sparse_indices(self, state):
+                for backend in self.attn_backends:
+                    backend.set_mtp_shared_sparse_indices(state)
+
+        aggregate = Aggregate()
+        worker = _runtime_worker()
+        worker._draft_worker.draft_attn_backend = aggregate
+        worker._draft_worker.draft_extend_attn_backend = aggregate
+        worker._draft_worker._install_qsa_mtp_index_share = (
+            EagleDraftWorker._install_qsa_mtp_index_share
+        )
+        state = SimpleNamespace(
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=4,
+            draft_attn_backend=aggregate,
+            draft_extend_attn_backend=aggregate,
+            cuda_graph_runner="new_graph",
+            cuda_graph_runner_for_draft_extend="new_extend_graph",
+            qsa_mtp_shared_sparse_indices=new_share,
+            target_attn_backend="new_target",
+            target_graph_runner="new_target_graph",
+        )
+        worker._draft_worker._rebuild_topk1_chain_buffers = lambda: (_ for _ in ()).throw(
+            RuntimeError("rebuild failed")
+        )
+        with patch("sglang.srt.speculative.eagle_worker_v2.get_context"):
+            with self.assertRaisesRegex(RuntimeError, "rebuild failed") as caught:
+                EAGLEWorkerV2.apply_runtime_state(worker, state)
+        self.assertEqual(a._mtp_shared_sparse_indices, new_share)  # rollback setter failed
+        self.assertEqual(b._mtp_shared_sparse_indices, old_b)
+        notes = "\n".join(caught.exception.__notes__)
+        self.assertIn("QSA rollback failed", notes)
+        # New leaf state was installed twice through duplicate aggregate slots;
+        # each resolved leaf has exactly one rollback attempt.
+        self.assertEqual(sum(x is old_a for x in a.calls), 1)
+        self.assertEqual(sum(x is old_b for x in b.calls), 1)
+
     def test_partial_apply_failure_does_not_commit_policy(self):
         worker = _FakeWorker(initial_steps=15)
         policy = self._params(self._SINGLE_BUCKET, 15)
