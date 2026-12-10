@@ -83,7 +83,7 @@ class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
             custom={"median_ms": 1.0, "samples_us": [1000.0], "cv": 0.0},
             stock_out=None,
             custom_out=None,
-            config={"prune_tau": 0.0, "lowm_enabled": False},
+            config={"mode": "both", "prune_tau": 0.0, "lowm_enabled": False},
             checksums={name: "a" * 64 for name in BENCH.CHECKSUM_KEYS},
         )
         BENCH._validate_row(row)
@@ -113,11 +113,17 @@ class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
             custom=None,
             stock_out=None,
             custom_out=None,
-            config={"prune_tau": 0.0, "lowm_enabled": False},
+            config={"mode": "stock", "prune_tau": 0.0, "lowm_enabled": False},
             checksums=row["checksums"],
         )
         self.assertEqual(stock_row["comparison_class"], "stock-only")
         self.assertIsNone(stock_row["custom_arithmetic"])
+        with self.assertRaisesRegex(ValueError, "finite"):
+            BENCH._validate_row({**row, "stock_ms": float("nan")})
+        with self.assertRaisesRegex(ValueError, "samples_us"):
+            bad_config = dict(row["config"])
+            bad_config["stock_samples_us"] = [float("inf")]
+            BENCH._validate_row({**row, "config": bad_config})
 
 
 if __name__ == "__main__":

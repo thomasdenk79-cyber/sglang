@@ -23,7 +23,10 @@ import torch.nn.functional as F
 E, H, I, TOPK = 512, 2560, 640, 10
 MS = (1, 2, 4, 8, 16, 32, 52, 64)
 VARIANTS = ("v2", "persistent", "v3")
-CHECKSUM_KEYS = {"x", "ids", "weights", "w13", "sf13", "w2", "sf2"}
+CHECKSUM_KEYS = {
+    "x", "ids", "weights", "w13", "sf13", "w2", "sf2",
+    "g1", "g2", "a1", "a2",
+}
 ROW_KEYS = {
     "m",
     "variant",
@@ -112,10 +115,20 @@ def _validate_row(row: dict[str, Any]) -> None:
         raise ValueError("stock/custom comparison requires prune_tau=0")
     if row["config"].get("lowm_enabled") is not False:
         raise ValueError("stock comparison requires LOWM disabled")
-    if row["stock_ms"] is not None and row["stock_ms"] <= 0:
-        raise ValueError("stock_ms must be positive")
-    if row["custom_ms"] is not None and row["custom_ms"] <= 0:
-        raise ValueError("custom_ms must be positive")
+    for key in ("stock_ms", "custom_ms", "ratio"):
+        value = row[key]
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            raise ValueError(f"{key} must be finite and positive")
+    for side in ("stock", "custom"):
+        cv = row["config"].get(f"{side}_cv")
+        samples = row["config"].get(f"{side}_samples_us")
+        if cv is not None and (not math.isfinite(cv) or cv < 0):
+            raise ValueError(f"{side}_cv must be finite and non-negative")
+        if samples is not None and (
+            not isinstance(samples, list)
+            or any(not math.isfinite(v) or v <= 0 for v in samples)
+        ):
+            raise ValueError(f"{side}_samples_us must contain finite positives")
     if row["max_rel"] is not None and (row["max_rel"] < 0 or not math.isfinite(row["max_rel"])):
         raise ValueError("max_rel must be finite and non-negative")
     if row["cosine"] is not None and not math.isfinite(row["cosine"]):
@@ -145,6 +158,11 @@ def _make_result_row(
         cosine = float(F.cosine_similarity(actual[None], reference[None]).item())
         denominator = reference.abs().clamp_min(1e-12)
         max_rel = float((((actual - reference).abs() / denominator).max()).item())
+    mode = config.get("mode", "both")
+    if mode == "stock" and custom is not None:
+        raise ValueError("stock mode cannot contain custom timing")
+    if mode == "custom" and stock is not None:
+        raise ValueError("custom mode cannot contain stock timing")
     custom_arithmetic = (
         None if variant == "stock"
         else "fp4xfp4" if variant == "v3"
