@@ -1742,7 +1742,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 track_indices=track_indices,
                 track_offsets=track_offsets,
             )
-            return F.silu(conv_output)
+            return F.silu(conv_output, inplace=True)
 
         if batch.use_decode_fast_path:
             # With tokens_per_seq=1 the padded/transpose path is x.unsqueeze(-1),
