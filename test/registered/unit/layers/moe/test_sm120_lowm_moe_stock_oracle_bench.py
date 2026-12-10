@@ -68,6 +68,8 @@ class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
         self.assertIs(call["dispatch_output"].topk_output.topk_ids, ids)
         self.assertIs(call["dispatch_output"].topk_output.topk_weights, route_weights)
         self.assertIs(call["output"], output)
+        self.assertIs(call["quant_info"], quant_info)
+        self.assertIs(call["runner_config"], mock.sentinel.config)
         self.assertFalse(call["enable_alltoall"])
 
     def test_result_schema_and_defaults_are_honest(self):
@@ -82,14 +84,20 @@ class TestSm120LowMMoeStockOracleBenchmark(unittest.TestCase):
             stock_out=None,
             custom_out=None,
             config={"prune_tau": 0.0, "lowm_enabled": False},
-            checksums={"x": "abc"},
+            checksums={"x": "a" * 64},
         )
         BENCH._validate_row(row)
         self.assertEqual(BENCH.MS, (1, 2, 4, 8, 16, 32, 52, 64))
         self.assertEqual(row["ratio"], 0.5)
         self.assertIsNone(row["max_rel"])
         self.assertIsNone(row["cosine"])
+        self.assertEqual(row["comparison_class"], "different-arithmetic")
+        self.assertEqual(row["custom_arithmetic"], "w4a16")
         self.assertFalse(row["config"]["lowm_enabled"])
+        with self.assertRaisesRegex(ValueError, "sha256"):
+            BENCH._validate_row({**row, "checksums": {"x": "abc"}})
+        with self.assertRaisesRegex(ValueError, "comparison_class"):
+            BENCH._validate_row({**row, "comparison_class": "same-work"})
 
 
 if __name__ == "__main__":
