@@ -347,20 +347,21 @@ class AdaptiveStepSlot:
         return self._apply_target_steps(old_steps, target)
 
     def _apply_target_steps(self, old_steps: int, target: int) -> bool:
-        if target != old_steps:
-            # Decide only: current_steps, the grace clock and the EMA stay
-            # on the active width until the controller commits the switch
-            # after the runtime state activated (note_runtime_state_
-            # activated), so a failed or deferred activation can never leave
-            # the policy claiming a step count the worker never ran.
-            self.desired_steps = target
-            log_info_on_rank0(
-                logger,
-                f"Adaptive spec params updated: steps {old_steps} -> {target} "
-                f"(ema_accept_len={self.ema_accept_len:.2f})",
-            )
-            return True
-        return False
+        if target == old_steps and self.desired_steps == old_steps:
+            return False
+
+        previous = self.desired_steps
+        # Decide only: current_steps, the grace clock and the EMA stay on the
+        # active width until the controller commits the switch after runtime
+        # activation. Selecting the active width explicitly cancels a pending
+        # stale transition instead of leaving it to fire later.
+        self.desired_steps = target
+        log_info_on_rank0(
+            logger,
+            f"Adaptive spec params updated: desired steps {previous} -> {target} "
+            f"(active={old_steps}, ema_accept_len={self.ema_accept_len:.2f})",
+        )
+        return True
 
     def note_runtime_state_activated(self, steps: int) -> None:
         """Commit a decided switch once its runtime state is live.
@@ -370,7 +371,7 @@ class AdaptiveStepSlot:
         step (a stale or foreign activation) is ignored, and the freshest
         decision always wins when several were made before activation.
         """
-        if steps != self.desired_steps:
+        if steps != self.desired_steps or steps == self.current_steps:
             return
         old_steps = self.current_steps
         self.current_steps = steps

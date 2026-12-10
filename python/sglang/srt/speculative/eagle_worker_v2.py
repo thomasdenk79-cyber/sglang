@@ -3466,46 +3466,87 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 f"{state.speculative_num_draft_tokens}",
             )
 
-        # Top-level
-        self.speculative_num_steps = state.speculative_num_steps
-        self.speculative_num_draft_tokens = state.speculative_num_draft_tokens
+        backup = (
+            self.speculative_num_steps,
+            self.speculative_num_draft_tokens,
+            dw.speculative_num_steps,
+            dw.speculative_num_draft_tokens,
+            dw.draft_attn_backend,
+            dw.draft_extend_attn_backend,
+            dw.draft_runner.draft_attn_backend,
+            dw.draft_runner.attn_backend,
+            dw.cuda_graph_runner,
+            dw.cuda_graph_runner_for_draft_extend,
+            dw.qsa_mtp_shared_sparse_indices,
+            self._target_worker.model_runner.attn_backend,
+            self._target_worker.model_runner.decode_cuda_graph_runner,
+        )
+        try:
+            # Top-level
+            self.speculative_num_steps = state.speculative_num_steps
+            self.speculative_num_draft_tokens = state.speculative_num_draft_tokens
 
-        # Draft side
-        dw.speculative_num_steps = state.speculative_num_steps
-        dw.speculative_num_draft_tokens = state.speculative_num_draft_tokens
-        dw.draft_attn_backend = state.draft_attn_backend
-        dw.draft_runner.draft_attn_backend = state.draft_attn_backend
-        dw.cuda_graph_runner = state.cuda_graph_runner
-        dw.draft_extend_attn_backend = state.draft_extend_attn_backend
-        # Keep the runner's attn_backend in step with the active draft-extend
-        # backend (the draft-extend forward reads draft_runner.attn_backend);
-        # mirrors init_attention_backend. When None, the runner keeps its
-        # initialized backend (consistent across step configs).
-        if state.draft_extend_attn_backend is not None:
-            dw.draft_runner.attn_backend = state.draft_extend_attn_backend
-        dw.cuda_graph_runner_for_draft_extend = state.cuda_graph_runner_for_draft_extend
-        dw.qsa_mtp_shared_sparse_indices = state.qsa_mtp_shared_sparse_indices
-        if state.qsa_mtp_shared_sparse_indices is not None:
-            dw._install_qsa_mtp_index_share(
-                state=state.qsa_mtp_shared_sparse_indices,
-                draft_attn_backend=state.draft_attn_backend,
-                draft_extend_attn_backend=state.draft_extend_attn_backend,
+            # Draft side
+            dw.speculative_num_steps = state.speculative_num_steps
+            dw.speculative_num_draft_tokens = state.speculative_num_draft_tokens
+            dw.draft_attn_backend = state.draft_attn_backend
+            dw.draft_runner.draft_attn_backend = state.draft_attn_backend
+            dw.cuda_graph_runner = state.cuda_graph_runner
+            dw.draft_extend_attn_backend = state.draft_extend_attn_backend
+            if state.draft_extend_attn_backend is not None:
+                dw.draft_runner.attn_backend = state.draft_extend_attn_backend
+            dw.cuda_graph_runner_for_draft_extend = state.cuda_graph_runner_for_draft_extend
+            dw.qsa_mtp_shared_sparse_indices = state.qsa_mtp_shared_sparse_indices
+            if state.qsa_mtp_shared_sparse_indices is not None:
+                dw._install_qsa_mtp_index_share(
+                    state=state.qsa_mtp_shared_sparse_indices,
+                    draft_attn_backend=state.draft_attn_backend,
+                    draft_extend_attn_backend=state.draft_extend_attn_backend,
+                )
+            if rebuild_chain:
+                dw._rebuild_topk1_chain_buffers()
+
+            # Target side
+            self._target_worker.model_runner.attn_backend = state.target_attn_backend
+            self._target_worker.model_runner.decode_cuda_graph_runner = (
+                state.target_graph_runner
             )
-        if rebuild_chain:
-            dw._rebuild_topk1_chain_buffers()
 
-        # Target side
-        self._target_worker.model_runner.attn_backend = state.target_attn_backend
-        self._target_worker.model_runner.decode_cuda_graph_runner = (
-            state.target_graph_runner
-        )
-
-        # Sync server_args
-        get_context().override(
-            "adaptive_spec.restore",
-            speculative_num_steps=state.speculative_num_steps,
-            speculative_num_draft_tokens=state.speculative_num_draft_tokens,
-        )
+            get_context().override(
+                "adaptive_spec.restore",
+                speculative_num_steps=state.speculative_num_steps,
+                speculative_num_draft_tokens=state.speculative_num_draft_tokens,
+            )
+        except Exception:
+            (
+                self.speculative_num_steps,
+                self.speculative_num_draft_tokens,
+                dw.speculative_num_steps,
+                dw.speculative_num_draft_tokens,
+                dw.draft_attn_backend,
+                dw.draft_extend_attn_backend,
+                dw.draft_runner.draft_attn_backend,
+                dw.draft_runner.attn_backend,
+                dw.cuda_graph_runner,
+                dw.cuda_graph_runner_for_draft_extend,
+                dw.qsa_mtp_shared_sparse_indices,
+                self._target_worker.model_runner.attn_backend,
+                self._target_worker.model_runner.decode_cuda_graph_runner,
+            ) = backup
+            if dw.qsa_mtp_shared_sparse_indices is not None:
+                dw._install_qsa_mtp_index_share(
+                    state=dw.qsa_mtp_shared_sparse_indices,
+                    draft_attn_backend=dw.draft_attn_backend,
+                    draft_extend_attn_backend=dw.draft_extend_attn_backend,
+                )
+            get_context().override(
+                "adaptive_spec.restore_rollback",
+                speculative_num_steps=self.speculative_num_steps,
+                speculative_num_draft_tokens=self.speculative_num_draft_tokens,
+            )
+            if rebuild_chain:
+                dw._rebuild_topk1_chain_buffers()
+            raise
 
     @contextlib.contextmanager
     def _override_worker_state(

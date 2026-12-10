@@ -158,6 +158,8 @@ class TestControllerSettles(CustomTestCase):
         for _ in range(batches):
             produced_by = inflight.pop(0) if lag else slot.current_steps
             slot.update([accept_at_steps[produced_by]])
+            if slot.desired_steps != slot.current_steps:
+                slot.note_runtime_state_activated(slot.desired_steps)
             inflight.append(slot.current_steps)
             trace.append(slot.current_steps)
         return slot, trace
@@ -206,9 +208,12 @@ class TestControllerSettles(CustomTestCase):
         slot = AdaptiveStepSlot(initial_steps=15, cfg=dict(self.CFG))
         slot.ema_accept_len = 9.0
         self.assertTrue(slot._apply_target_steps(15, 3))
+        self.assertEqual(slot.ema_accept_len, 9.0)
+        slot.note_runtime_state_activated(3)
         self.assertEqual(slot.ema_accept_len, 2.0)
         slot.ema_accept_len = 2.9
         self.assertTrue(slot._apply_target_steps(3, 15))
+        slot.note_runtime_state_activated(15)
         self.assertEqual(slot.ema_accept_len, 2.9)
 
     def test_grace_window_holds_decisions_after_a_switch(self):
@@ -216,8 +221,13 @@ class TestControllerSettles(CustomTestCase):
         cfg = dict(self.CFG)
         slot = AdaptiveStepSlot(initial_steps=15, cfg=cfg)
         # Force a switch, then feed values that would otherwise decide again.
-        while slot.current_steps == 15:
+        for _ in range(100):
             slot.update([1.0])
+            if slot.desired_steps != slot.current_steps:
+                slot.note_runtime_state_activated(slot.desired_steps)
+                break
+        else:
+            self.fail("no adaptive switch decided")
         switched_at = slot._batch_count
         for _ in range(cfg["switch_grace_batches"] - 1):
             self.assertFalse(slot.update([3.0]), "decided inside the grace window")

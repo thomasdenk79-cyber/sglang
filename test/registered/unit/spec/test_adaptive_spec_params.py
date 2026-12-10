@@ -23,6 +23,32 @@ class TestAdaptiveStepSlot(CustomTestCase):
         state is live."""
         params.note_runtime_state_activated(params.desired_steps)
 
+    def test_repeated_activation_does_not_extend_grace_or_reseed_ema(self):
+        params = self._make_params_from_config(
+            15,
+            {
+                "candidate_steps": [3, 15],
+                "reset_ema_on_switch": True,
+                "switch_grace_batches": 2,
+            },
+        )
+        params._apply_target_steps(15, 3)
+        params.note_runtime_state_activated(3)
+        grace = params._grace_until
+        ema = params.ema_accept_len
+        params._batch_count += 1
+        params.note_runtime_state_activated(3)
+        self.assertEqual(params._grace_until, grace)
+        self.assertEqual(params.ema_accept_len, ema)
+
+    def test_new_decision_to_active_width_cancels_pending_switch(self):
+        params = self._make_params_from_config(15, {"candidate_steps": [3, 15]})
+        self.assertTrue(params._apply_target_steps(15, 3))
+        self.assertTrue(params._apply_target_steps(15, 15))
+        self.assertEqual(params.desired_steps, 15)
+        params.note_runtime_state_activated(3)
+        self.assertEqual(params.current_steps, 15)
+
     def test_initial_steps_snaps_to_middle_when_missing(self):
         params = self._make_params_from_config(2, {"candidate_steps": [1, 3, 7]})
 
@@ -349,8 +375,12 @@ class TestAdaptiveStepSlot(CustomTestCase):
         # A 10-accept verify cannot come from a 3-step chain but is a normal
         # reading for the live 15-step chain: the filter uses the ACTIVE
         # width, so the sample is kept and the EMA moves toward it.
-        self.assertFalse(params.update([10]))
+        self.assertTrue(params.update([10]))
+        self.assertEqual(params.desired_steps, 15)  # active-width decision cancels 3
         self.assertEqual(params.ema_accept_len, 12.0)
+
+        # Reinstate a separate pending down-switch decision, then commit it.
+        params.desired_steps = 3
 
         # After the commit the live width is 3: the same 10-accept reading
         # is now a stale leftover from the outgoing width and must be dropped
