@@ -3466,6 +3466,15 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 f"{state.speculative_num_draft_tokens}",
             )
 
+        chain_buffer_names = (
+            "_topk1_parents_prealloc",
+            "_topk1_score_indices_prealloc",
+            "_chain_conf_buf",
+            "_vt_conf_buf",
+        )
+        chain_buffers = {
+            name: getattr(dw, name, None) for name in chain_buffer_names
+        }
         backup = (
             self.speculative_num_steps,
             self.speculative_num_draft_tokens,
@@ -3544,8 +3553,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 speculative_num_steps=self.speculative_num_steps,
                 speculative_num_draft_tokens=self.speculative_num_draft_tokens,
             )
-            if rebuild_chain:
-                dw._rebuild_topk1_chain_buffers()
+            for name, value in chain_buffers.items():
+                setattr(dw, name, value)
             raise
 
     @contextlib.contextmanager

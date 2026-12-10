@@ -399,6 +399,7 @@ class ConfidenceStepSlot:
             if initial_steps in candidates
             else candidates[len(candidates) // 2]
         )
+        self._desired_steps = self.current_steps
 
         self.alpha = float(cfg.get("rate_alpha", 0.05))
         self.weight_alpha = float(cfg.get("weight_alpha", 0.02))
@@ -501,13 +502,9 @@ class ConfidenceStepSlot:
     # -- inputs ------------------------------------------------------------
     @property
     def desired_steps(self) -> int:
-        """The confidence policy decides and applies in one step (_recompute
-        swaps current_steps itself), so its desired step is always the active
-        one; it has no deferred commit hook (the controller's
-        note_runtime_state_activated call is getattr-protected and skips
-        this slot). Making it two-phase like AdaptiveStepSlot is separate
-        work."""
-        return self.current_steps
+        """The pending confidence-policy width; active width stays unchanged
+        until ``note_runtime_state_activated`` confirms the runtime switch."""
+        return self._desired_steps
 
     def _bucket(self, conf: float) -> int:
         i = 0
@@ -703,6 +700,7 @@ class ConfidenceStepSlot:
                 target,
             )
         if target == self.current_steps:
+            self._desired_steps = self.current_steps
             return False
         old = self.current_steps
         e_old = self.expected_accept_for(old)
@@ -715,9 +713,8 @@ class ConfidenceStepSlot:
                               max(1.0, self._grace) * self.grace_backoff)
         else:
             self._grace = float(self.switch_grace_batches)
-        self._last_dir = direction
-        self.current_steps = target
-        self._grace_until = self._batch_count + int(self._grace)
+        self._desired_steps = target
+        self._desired_direction = direction
         logger.info(
             "Adaptive spec params updated (confidence): steps %d -> %d "
             "(E@%d=%.2f -> %.0f tok/s, E@%d=%.2f -> %.0f tok/s, conf=%s)",
@@ -725,3 +722,11 @@ class ConfidenceStepSlot:
             f"{self._last_conf:.3f}" if self._last_conf is not None else "-",
         )
         return True
+
+    def note_runtime_state_activated(self, steps: int) -> None:
+        """Commit a confidence decision only after runtime activation."""
+        if steps != self._desired_steps or steps == self.current_steps:
+            return
+        self.current_steps = steps
+        self._last_dir = self._desired_direction
+        self._grace_until = self._batch_count + int(self._grace)
