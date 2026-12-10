@@ -154,6 +154,32 @@ class TestSm120LowMMoe(unittest.TestCase):
         self.assertEqual(sm120_lowm_moe._I, 640)
         self.assertFalse(sm120_lowm_moe.is_enabled())
 
+    def test_cpu_opt_in_paths_do_not_silently_fall_through_to_v2(self):
+        from sglang.srt.layers.moe import sm120_lowm_moe
+
+        ext = SimpleNamespace(forward_v3=object(), forward_persistent=object())
+        cases = [
+            (True, False, 1, "persistent_1k"),
+            (True, False, 8, "persistent_1k"),
+            (True, False, 9, None),
+            (False, True, 15, None),
+            (False, True, 16, "v3_fp4tc"),
+            (True, True, 8, "persistent_1k"),
+            (True, True, 12, None),
+            (True, True, 16, "v3_fp4tc"),
+            (False, False, 32, "v2_w4a16"),
+        ]
+        for persistent, v3, m, expected in cases:
+            with self.subTest(persistent=persistent, v3=v3, m=m), mock.patch.multiple(
+                sm120_lowm_moe,
+                _PERSISTENT_ENABLED=persistent,
+                _PERSISTENT_MAX_M=8,
+                _V3_ENABLED=v3,
+                _V3_MIN_M=16,
+                _OUT_MODE=2,
+            ):
+                self.assertEqual(sm120_lowm_moe._select_fast_path(m, ext), expected)
+
     def test_cpu_eligibility_rejects_without_loading_extension(self):
         from sglang.srt.layers.moe import sm120_lowm_moe
 
