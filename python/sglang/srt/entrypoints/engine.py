@@ -2013,9 +2013,12 @@ def _set_envs_and_config(server_args: ServerArgs):
             or cfg.dsa_topk_backend == "flashinfer"
             or cfg.speculative_dsa_topk_backend == "flashinfer"
         ):
+            # U2's pinned image and assembled FlashInfer overlays are qualified on
+            # 0.7.5.post1. The upstream dependency floor tracks its own image and
+            # is not a runtime compatibility requirement for this fork.
             assert_pkg_version(
                 "flashinfer_python",
-                "0.7.6.post1",
+                "0.7.5.post1",
                 "Please uninstall the old version and "
                 "reinstall the latest version by following the instructions "
                 "at https://docs.flashinfer.ai/installation.html.",
