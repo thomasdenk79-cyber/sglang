@@ -6,7 +6,6 @@ verify.  This pins the reader, the fork/join and the stock fallback without
 importing torch.
 """
 
-import re
 import unittest
 from pathlib import Path
 

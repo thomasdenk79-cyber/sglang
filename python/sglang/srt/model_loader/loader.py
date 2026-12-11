@@ -550,6 +550,7 @@ class DefaultModelLoader(BaseModelLoader):
         """If defined, only accepted tensors are loaded from their indexed shards."""
 
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME
+        verify_checksum: bool = True
 
         is_unused_weight: Optional[Callable[[str], bool]] = None
         """Optional model rule over original checkpoint names, before remapping.
@@ -638,6 +639,7 @@ class DefaultModelLoader(BaseModelLoader):
                 fall_back_to_pt=fall_back_to_pt,
                 allow_patterns_overrides=allow_patterns_overrides,
                 safetensors_index_file=safetensors_index_file,
+                verify_checksum=verify_checksum,
             )
         )
         return resolved.hf_folder, list(resolved.weight_files), resolved.use_safetensors
@@ -697,7 +699,7 @@ class DefaultModelLoader(BaseModelLoader):
             hf_folder = model_name_or_path
 
         if (
-            verify_checksum
+            source.verify_checksum
             and get_server_args()
             and get_model().model_checksum is not None
         ):
@@ -1232,7 +1234,9 @@ class DefaultModelLoader(BaseModelLoader):
 
         target_device = torch.device(device_config.device)
         quant_config = self.model_quant_config(model_config)
-        _maybe_start_mtp_draft_prefetch(model_config, self.load_config.load_format)
+        _maybe_start_mtp_draft_prefetch(
+            model_config, getattr(self.load_config, "load_format", None)
+        )
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(

@@ -755,12 +755,13 @@ class QwenSparseAttnBackend(AttentionBackend):
             return
         ring_size = self.token_to_kv_pool.qsa_ring_size
         # Ring must fit max uncompressed tokens (compress_ratio - 1) + draft rows.
-        if self.compress_ratio + rows - 1 > ring_size:
+        max_rows = ring_size - self.compress_ratio + 1
+        if rows > max_rows:
+            mode_name = getattr(forward_mode, "name", type(forward_mode).__name__)
             raise NotImplementedError(
-                f"Qwen QSA {forward_mode.name} of {rows} rows per request needs "
-                "a pending index-key ring of at least "
-                f"{self.compress_ratio + rows - 1} slots, but it has {ring_size} "
-                "(sized at startup from --speculative-num-draft-tokens)"
+                f"Qwen QSA {mode_name} has {rows} speculative rows per request; "
+                f"the pending index-key ring maximum is {max_rows} "
+                f"(ring_size={ring_size}, compress_ratio={self.compress_ratio})"
             )
 
     @staticmethod

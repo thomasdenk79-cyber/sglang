@@ -20,7 +20,7 @@ not pass by accident.
 
 import contextlib
 import unittest
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest import mock
 
 import torch

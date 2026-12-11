@@ -656,7 +656,7 @@ def _chat_route_error_response(
 
 
 @app.exception_handler(HTTPException)
-async def validation_exception_handler(request: Request, exc: HTTPException):
+async def http_exception_handler(request: Request, exc: HTTPException):
     """Enrich HTTP exception with status code and other details.
 
     For /v1/responses, emit OpenAI-style nested error envelope:
@@ -719,7 +719,9 @@ async def validation_exception_handler(request: Request, exc: HTTPException):
 
 # Custom exception handlers to change validation error status codes
 @app.exception_handler(RequestValidationError)
-async def validation_exception_handler(request: Request, exc: RequestValidationError):
+async def validation_exception_handler(
+    request: Request, exc: RequestValidationError
+):
     """Override FastAPI's default 422 validation error with 400.
 
     For /v1/messages, emit Anthropic-style envelope and scrub the message so

@@ -37,7 +37,6 @@ measured at 96-98 % of this card's 1615 GB/s read roof on the lm_head shapes
 (EXCLUSIVE_TIME_MAP.md 5), so break-even needs ~55 % of roof here, not 40 %.
 """
 
-import functools
 import os
 from typing import Optional
 

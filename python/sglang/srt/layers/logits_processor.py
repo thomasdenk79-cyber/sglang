@@ -1379,7 +1379,7 @@ class LogitsProcessor(nn.Module):
                 group, local_width=local_logits.shape[1], dtype=local_logits.dtype
             )
             return self._finish_logits(
-                gather(local_logits), logits_metadata, use_logits_buffer
+                gather(local_logits), logits_metadata, use_logits_buffer, lm_head
             )
 
         note_dp_exchange_in_prefill_graph()
@@ -1584,13 +1584,16 @@ class LogitsProcessor(nn.Module):
 
         if keeps_lm_head_dtype:
             return logits[:, : self.vocab_size]
-        return self._finish_logits(logits, logits_metadata, use_logits_buffer)
+        return self._finish_logits(
+            logits, logits_metadata, use_logits_buffer, lm_head
+        )
 
     def _finish_logits(
         self,
         logits: torch.Tensor,
         logits_metadata: LogitsMetadata,
         use_logits_buffer: bool,
+        lm_head: VocabParallelEmbedding,
     ) -> torch.Tensor:
         """Crop, cast to FP32 and softcap full-vocab logits."""
         fuse_cast_softcap = (

@@ -27,7 +27,7 @@ import hashlib
 import json
 import logging
 import os
-from typing import Optional, Sequence
+from typing import Optional
 
 import torch
 

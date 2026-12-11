@@ -12,7 +12,6 @@ from __future__ import annotations
 import logging
 from contextlib import nullcontext
 from typing import List, Optional
-import logging
 
 import torch
 

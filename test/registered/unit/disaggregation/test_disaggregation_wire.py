@@ -929,6 +929,10 @@ class TestDisaggregationWire(unittest.TestCase):
                 "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
                 return_value=(0, None),
             ),
+            patch(
+                "sglang.srt.disaggregation.common.conn.get_local_ip_auto",
+                return_value="127.0.0.1",
+            ),
         ):
             prefill = MetadataBuffers(1, 16, torch.float32, max_sampling_mask_tokens=32)
             decode = MetadataBuffers(1, 16, torch.float32, max_sampling_mask_tokens=64)

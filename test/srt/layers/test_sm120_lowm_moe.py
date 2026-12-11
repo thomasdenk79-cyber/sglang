@@ -3,8 +3,6 @@
 """Unit tests for SM120 Low-M NVFP4 W4A16 Fused MoE (routing parity, FP32 accuracy, CUDA graph)."""
 from __future__ import annotations
 
-import math
-import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock

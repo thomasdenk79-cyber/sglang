@@ -782,11 +782,23 @@ def current_shared_experts() -> SharedExpertsConfig:
     """The shared-expert layout of the model being built or executed. A process
     that resolved no execution configs (tests and tools) sees only the startup
     intent."""
+    context = get_context()
+    if not context.is_config_namespace_published("model"):
+        # Tools and focused CPU tests may construct a model before runtime
+        # namespaces are published. This is a startup read only until execution
+        # configs have been installed.
+        if model_execution_configs_installed():
+            raise _unscoped_model_value("The shared-expert layout")
+        if not context.is_config_namespace_published("exec"):
+            return SharedExpertsConfig()
+        return default_shared_experts_config(get_exec().moe)
     bound = get_model().shared_experts
     if bound is not None:
         return bound
     if model_execution_configs_installed():
         raise _unscoped_model_value("The shared-expert layout")
+    if not context.is_config_namespace_published("exec"):
+        return SharedExpertsConfig()
     return default_shared_experts_config(get_exec().moe)
 
 

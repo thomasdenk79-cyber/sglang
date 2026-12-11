@@ -22,7 +22,6 @@ Model providers use ``MODEL_OVERRIDES`` for constants or
 from __future__ import annotations
 
 import argparse
-import copy
 import functools
 import json
 import logging
