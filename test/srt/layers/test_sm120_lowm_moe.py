@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 
@@ -151,6 +152,177 @@ class TestSm120LowMMoe(unittest.TestCase):
         self.assertEqual(sm120_lowm_moe._H, 2560)
         self.assertEqual(sm120_lowm_moe._I, 640)
         self.assertFalse(sm120_lowm_moe.is_enabled())
+
+    def test_cpu_workspace_keys_are_stream_scoped(self):
+        from sglang.srt.layers.moe import sm120_lowm_moe
+
+        device = torch.device("cuda:0")
+        streams = [SimpleNamespace(cuda_stream=11), SimpleNamespace(cuda_stream=22)]
+        with mock.patch.object(torch.cuda, "current_stream", side_effect=streams):
+            key1 = sm120_lowm_moe._workspace_key(device)
+            key2 = sm120_lowm_moe._workspace_key(device)
+
+        self.assertEqual(key1, (device, 11))
+        self.assertEqual(key2, (device, 22))
+        self.assertNotEqual(key1, key2)
+
+    def test_cpu_workspace_cache_isolated_per_stream(self):
+        from sglang.srt.layers.moe import sm120_lowm_moe
+
+        device = torch.device("cuda:0")
+        streams = [SimpleNamespace(cuda_stream=11), SimpleNamespace(cuda_stream=22)]
+        sentinel = object()
+        with mock.patch.object(sm120_lowm_moe, "_WORKSPACES", {}), mock.patch.object(
+            torch.cuda, "current_stream", side_effect=streams
+        ), mock.patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ), mock.patch.object(
+            torch, "empty", return_value=sentinel
+        ), mock.patch.object(
+            torch, "zeros", return_value=sentinel
+        ):
+            ws1 = sm120_lowm_moe._get_workspace(device)
+            ws2 = sm120_lowm_moe._get_workspace(device)
+
+            self.assertIsNot(ws1, ws2)
+            self.assertEqual(len(sm120_lowm_moe._WORKSPACES), 2)
+
+    def test_cpu_workspace_cache_is_single_writer_per_stream(self):
+        from sglang.srt.layers.moe import sm120_lowm_moe
+
+        device = torch.device("cuda:0")
+        stream = SimpleNamespace(cuda_stream=44)
+        sentinel = object()
+        with mock.patch.object(sm120_lowm_moe, "_WORKSPACES", {}), mock.patch.object(
+            torch.cuda, "current_stream", return_value=stream
+        ), mock.patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ), mock.patch.object(
+            torch, "empty", return_value=sentinel
+        ), mock.patch.object(
+            torch, "zeros", return_value=sentinel
+        ):
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                workspaces = list(pool.map(lambda _: sm120_lowm_moe._get_workspace(device), range(32)))
+
+            self.assertEqual(len({id(ws) for ws in workspaces}), 1)
+            self.assertEqual(len(sm120_lowm_moe._WORKSPACES), 1)
+
+    def test_cpu_capture_rejects_unwarmed_stream_workspace(self):
+        from sglang.srt.layers.moe import sm120_lowm_moe
+
+        device = torch.device("cuda:0")
+        stream = SimpleNamespace(cuda_stream=33)
+        with mock.patch.object(sm120_lowm_moe, "_WORKSPACES", {}), mock.patch.object(
+            torch.cuda, "current_stream", return_value=stream
+        ), mock.patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=True
+        ):
+            self.assertIsNone(sm120_lowm_moe._get_workspace(device))
+
+    def test_cpu_capture_declines_before_loading_unwarmed_stream(self):
+        from sglang.srt.layers.moe import sm120_lowm_moe
+
+        device = torch.device("cuda:0")
+        x = SimpleNamespace(is_cuda=True, device=device)
+        quant_info = SimpleNamespace(
+            quant_type="fp4",
+            expert_tier=None,
+            swiglu_alpha=None,
+            swiglu_beta=None,
+            swiglu_limit=None,
+        )
+        runner_config = SimpleNamespace(moe_tp_size=1, moe_ep_size=1)
+        with mock.patch.object(sm120_lowm_moe, "_ENABLED", True), mock.patch.object(
+            sm120_lowm_moe, "_WORKSPACES", {}
+        ), mock.patch.object(
+            torch.cuda, "get_device_capability", return_value=(12, 0)
+        ), mock.patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=True
+        ), mock.patch.object(
+            torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=55)
+        ), mock.patch.object(sm120_lowm_moe, "_load_ext") as load_ext:
+            result = sm120_lowm_moe.maybe_run_sm120_lowm_moe(
+                x=x,
+                x_sf=None,
+                output=mock.sentinel.output,
+                output_dtype=torch.bfloat16,
+                topk_ids=mock.sentinel.ids,
+                topk_weights=mock.sentinel.weights,
+                w13_weight=mock.sentinel.w13,
+                w2_weight=mock.sentinel.w2,
+                quant_scales=None,
+                quant_info=quant_info,
+                runner_config=runner_config,
+                vt_lens=None,
+                oea_kwargs={},
+                enable_alltoall=False,
+                policy_kwargs={},
+            )
+
+        self.assertIsNone(result)
+        load_ext.assert_not_called()
+
+    def test_cpu_route_helper_declines_cold_capture_before_load(self):
+        from sglang.srt.layers.moe import sm120_lowm_moe
+
+        device = torch.device("cuda:0")
+        ids = SimpleNamespace(
+            is_cuda=True,
+            ndim=2,
+            shape=(1, TOPK),
+            dtype=torch.int32,
+            device=device,
+            is_contiguous=lambda: True,
+        )
+        weights = SimpleNamespace(
+            dtype=torch.float32,
+            is_contiguous=lambda: True,
+        )
+        with mock.patch.object(sm120_lowm_moe, "_EXT", None), mock.patch.object(
+            sm120_lowm_moe, "_WORKSPACES", {}
+        ), mock.patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=True
+        ), mock.patch.object(
+            torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=66)
+        ), mock.patch.object(sm120_lowm_moe, "_load_ext") as load_ext:
+            result = sm120_lowm_moe.run_route_only_prune(ids, weights)
+
+        self.assertFalse(result)
+        load_ext.assert_not_called()
+
+    def test_cpu_direct_helper_declines_cold_capture_before_load(self):
+        from sglang.srt.layers.moe import sm120_lowm_moe
+
+        device = torch.device("cuda:0")
+        x = SimpleNamespace(shape=(1, H), device=device)
+        output = mock.sentinel.output
+        ids = SimpleNamespace(shape=(1, TOPK))
+        weights = SimpleNamespace(shape=(1, TOPK))
+        w13 = SimpleNamespace(shape=(E, 2 * I, H // 2))
+        w2 = SimpleNamespace(shape=(E, H, I // 2))
+        scalar = SimpleNamespace(numel=lambda: 1, dtype=torch.float32)
+        expert = SimpleNamespace(numel=lambda: E, dtype=torch.float32)
+        scales = [scalar, mock.sentinel.w13_sf, expert, scalar, mock.sentinel.w2_sf, expert]
+        with mock.patch.object(sm120_lowm_moe, "_EXT", None), mock.patch.object(
+            sm120_lowm_moe, "_WORKSPACES", {}
+        ), mock.patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=True
+        ), mock.patch.object(
+            torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=77)
+        ), mock.patch.object(sm120_lowm_moe, "_load_ext") as load_ext:
+            result = sm120_lowm_moe.run_sm120_lowm_moe_direct(
+                x=x,
+                output=output,
+                topk_ids=ids,
+                topk_weights=weights,
+                w13_weight=w13,
+                w2_weight=w2,
+                quant_scales=scales,
+            )
+
+        self.assertIsNone(result)
+        load_ext.assert_not_called()
 
     def test_cpu_opt_in_paths_do_not_silently_fall_through_to_v2(self):
         from sglang.srt.layers.moe import sm120_lowm_moe

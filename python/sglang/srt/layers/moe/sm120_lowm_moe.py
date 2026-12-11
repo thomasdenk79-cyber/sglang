@@ -77,7 +77,7 @@ _V3_MAX_M = 64
 _LOCK = threading.RLock()
 _EXT = None
 _EXT_FAILED = False
-_WORKSPACES: dict[torch.device, dict[str, torch.Tensor]] = {}
+_WORKSPACES: dict[tuple[torch.device, int], dict[str, torch.Tensor]] = {}
 _PERSISTENT_CTAS_BY_DEV: dict[torch.device, int] = {}
 _LOGGED_INIT = False
 _LOGGED_SHAPES: set[tuple] = set()
@@ -258,15 +258,24 @@ def _get_persistent_ctas(device: torch.device, ext=None) -> int:
     return _PERSISTENT_CTAS_BY_DEV[dev]
 
 
+def _workspace_key(device: torch.device) -> tuple[torch.device, int]:
+    """Keep mutable scratch/barrier state isolated from concurrent CUDA streams."""
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return dev, 0
+    return dev, int(torch.cuda.current_stream(dev).cuda_stream)
+
+
 def _get_workspace(device: torch.device) -> Optional[dict[str, torch.Tensor]]:
     dev = torch.device(device)
-    ws = _WORKSPACES.get(dev)
+    key = _workspace_key(dev)
+    ws = _WORKSPACES.get(key)
     if ws is not None:
         return ws
     if dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
         return None
     with _LOCK:
-        if dev not in _WORKSPACES:
+        if key not in _WORKSPACES:
             # Pre-allocated before CUDA graph capture: ~7.4 MB total
             # (6.25 MB deterministic FP32 slot buf + 315 KB v3 FP4 scratch + 64 B barrier)
             f32_buf = (
@@ -278,7 +287,7 @@ def _get_workspace(device: torch.device) -> Optional[dict[str, torch.Tensor]]:
                     else torch.empty((1,), dtype=torch.float32, device=dev)
                 )
             )
-            _WORKSPACES[dev] = dict(
+            _WORKSPACES[key] = dict(
                 ws_int=torch.zeros((8192,), dtype=torch.int32, device=dev),
                 ws_w=torch.zeros((_MAX_M_HARD * _TOPK,), dtype=torch.float32, device=dev),
                 ws_act=torch.empty((_MAX_M_HARD * _TOPK, _I), dtype=torch.bfloat16, device=dev),
@@ -290,7 +299,7 @@ def _get_workspace(device: torch.device) -> Optional[dict[str, torch.Tensor]]:
                 ws_x_sf=torch.empty((_MAX_M_HARD, _H // 16), dtype=torch.uint8, device=dev),
                 ws_x_inv_gs=torch.empty((_MAX_M_HARD,), dtype=torch.float32, device=dev),
             )
-    return _WORKSPACES[dev]
+        return _WORKSPACES[key]
 
 
 def _prune_params(require_in_prologue: bool = True) -> tuple[float, int, int, int]:
@@ -353,6 +362,10 @@ def run_route_only_prune(
         return False
     if topk_weights.dtype != torch.float32 or not topk_weights.is_contiguous():
         return False
+    if torch.cuda.is_current_stream_capturing() and (
+        _EXT is None or _workspace_key(topk_ids.device) not in _WORKSPACES
+    ):
+        return False
     ext = _load_ext()
     if ext is None:
         return False
@@ -411,6 +424,10 @@ def run_sm120_lowm_moe_direct(
         or a2_q.dtype != torch.float32
         or g1_alphas.dtype != torch.float32
         or g2_alphas.dtype != torch.float32
+    ):
+        return None
+    if torch.cuda.is_current_stream_capturing() and (
+        _EXT is None or _workspace_key(x.device) not in _WORKSPACES
     ):
         return None
     ext = _load_ext()
@@ -505,7 +522,7 @@ def maybe_run_sm120_lowm_moe(
     capturing = x.is_cuda and torch.cuda.is_current_stream_capturing()
     if capturing and (
         _EXT is None
-        or x.device not in _WORKSPACES
+        or _workspace_key(x.device) not in _WORKSPACES
         or (_PERSISTENT_ENABLED and x.device not in _PERSISTENT_CTAS_BY_DEV)
     ):
         return None
