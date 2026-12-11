@@ -217,6 +217,16 @@ class TestSm120LowMMoe(unittest.TestCase):
             self.assertEqual(len({id(ws) for ws in workspaces}), 1)
             self.assertEqual(len(sm120_lowm_moe._WORKSPACES), 1)
 
+    def test_cpu_persistent_capture_declines_unknown_occupancy(self):
+        from sglang.srt.layers.moe import sm120_lowm_moe
+
+        device = torch.device("cuda:0")
+        with mock.patch.object(sm120_lowm_moe, "_PERSISTENT_CTAS_BY_DEV", {}), mock.patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=True
+        ):
+            self.assertIsNone(sm120_lowm_moe._get_persistent_ctas(device))
+        self.assertEqual(sm120_lowm_moe._PERSISTENT_CTAS_BY_DEV, {})
+
     def test_cpu_capture_rejects_unwarmed_stream_workspace(self):
         from sglang.srt.layers.moe import sm120_lowm_moe
 
@@ -578,6 +588,7 @@ class TestSm120LowMMoe(unittest.TestCase):
         # Establish a deterministic eager reference for both boundary branches.
         refs = {}
         cases = {}
+        case_events = {}
         for m in (1, 8):
             x = torch.randn((m, H), device=dev, dtype=torch.bfloat16).contiguous()
             ids = torch.stack(
@@ -588,6 +599,9 @@ class TestSm120LowMMoe(unittest.TestCase):
             ).contiguous()
             output = torch.empty((m, H), dtype=torch.bfloat16, device=dev)
             cases[m] = (x, ids, weights)
+            case_events[m] = torch.cuda.Event()
+            case_events[m].record(torch.cuda.current_stream(dev))
+            streams[0].wait_event(case_events[m])
             with torch.cuda.stream(streams[0]):
                 ext.forward_persistent(
                     x,
@@ -620,6 +634,43 @@ class TestSm120LowMMoe(unittest.TestCase):
             wait_stream(streams[0])
             refs[m] = output.clone()
 
+        # M=1 finalize must loop the 20 required warps even below five CTAs.
+        x, ids, weights = cases[1]
+        streams[1].wait_event(case_events[1])
+        for low_ctas in (1, 4, 5):
+            low_output = torch.empty_like(refs[1])
+            with torch.cuda.stream(streams[1]):
+                ext.forward_persistent(
+                    x,
+                    ids,
+                    weights,
+                    w13,
+                    sf13,
+                    g1,
+                    a1,
+                    w2,
+                    sf2,
+                    g2,
+                    a2,
+                    low_output,
+                    workspaces[1]["ws_int"],
+                    workspaces[1]["ws_w"],
+                    workspaces[1]["ws_act"],
+                    workspaces[1]["ws_f32_out"],
+                    workspaces[1]["ws_barrier"],
+                    None,
+                    None,
+                    0.0,
+                    1,
+                    2,
+                    64,
+                    low_ctas,
+                    False,
+                    True,
+                )
+            wait_stream(streams[1])
+            self.assertTrue(torch.equal(low_output, refs[1]), f"low CTAs={low_ctas}")
+
         # 1000 eager launches per stream, split across M=1 and M=8. Every
         # launch owns an output slot so no transient corruption is overwritten.
         outputs = [
@@ -628,6 +679,8 @@ class TestSm120LowMMoe(unittest.TestCase):
         ]
         for m in (1, 8):
             x, ids, weights = cases[m]
+            for stream in streams:
+                stream.wait_event(case_events[m])
             for repeat_idx in range(500):
                 for stream_idx, stream in enumerate(streams):
                     with torch.cuda.stream(stream):

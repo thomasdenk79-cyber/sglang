@@ -235,13 +235,13 @@ def _load_ext():
             return None
 
 
-def _get_persistent_ctas(device: torch.device, ext=None) -> int:
+def _get_persistent_ctas(device: torch.device, ext=None) -> Optional[int]:
     dev = torch.device(device)
     cached = _PERSISTENT_CTAS_BY_DEV.get(dev)
     if cached is not None:
         return cached
     if dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
-        return 188
+        return None
     with _LOCK:
         if dev not in _PERSISTENT_CTAS_BY_DEV:
             dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
@@ -681,6 +681,8 @@ def maybe_run_sm120_lowm_moe(
         )
     elif use_persistent:
         resident_ctas = _get_persistent_ctas(x.device, ext)
+        if resident_ctas is None:
+            return None
         ext.forward_persistent(
             x,
             ids_i32,

@@ -2558,10 +2558,9 @@ __global__ void __launch_bounds__(128, 6) moe_persistent_m1_direct_kernel(
 
   resident_grid_barrier(ws_barrier + 2, ws_barrier + 3, grid_sz);
 
-  // ---- Phase 3: Deterministic FP32 Finalize (20 warps = first 5 resident CTAs) ----
+  // ---- Phase 3: Deterministic FP32 Finalize (20 warps, resident-grid loop) ----
   {
-    int const w_global = bid * 4 + warp;
-    if (w_global < 20) {
+    for (int w_global = bid * 4 + warp; w_global < 20; w_global += grid_sz * 4) {
       int const col4 = w_global * 32 + lane;
       float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
