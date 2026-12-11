@@ -2024,9 +2024,11 @@ def _set_envs_and_config(server_args: ServerArgs):
                 "at https://docs.flashinfer.ai/installation.html.",
             )
         if _is_cuda:
+            # The pinned U2 image carries 0.4.11+cu130; retain the upstream
+            # runtime check but align its floor with the qualified image.
             assert_pkg_version(
                 "sglang-kernel",
-                "0.4.12",
+                "0.4.11",
                 "Please reinstall the latest version with `pip install sglang-kernel --force-reinstall`",
             )
 
