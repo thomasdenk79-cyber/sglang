@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -505,6 +506,276 @@ class TestSm120LowMMoe(unittest.TestCase):
         special_hi = lut[(special.to(torch.long) >> 8) & 0xFF]
         special_want = torch.stack((special_lo, special_lo, special_hi, special_hi), dim=-1)
         torch.testing.assert_close(special_got, special_want, rtol=0, atol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_gpu_persistent_two_stream_stress_and_occupancy_failure(self):
+        cap = torch.cuda.get_device_capability()
+        if cap < (12, 0):
+            self.skipTest(f"SM120 required, got {cap}")
+
+        from sglang.srt.layers.moe import sm120_lowm_moe
+
+        ext = sm120_lowm_moe._load_ext()
+        if ext is None:
+            if os.environ.get("SGLANG_SM120_LOWM_REQUIRE_TEST_BINDINGS") == "1":
+                self.fail("required persistent low-M extension was not built")
+            self.skipTest("sm120_lowm_moe.so not built; set SGLANG_SM120_LOWM_MOE_SO")
+        if not hasattr(ext, "forward_persistent"):
+            if os.environ.get("SGLANG_SM120_LOWM_REQUIRE_TEST_BINDINGS") == "1":
+                self.fail("required persistent low-M extension binding is unavailable")
+            self.skipTest("persistent low-M extension is unavailable")
+
+        dev = torch.device("cuda")
+        streams = (torch.cuda.Stream(device=dev), torch.cuda.Stream(device=dev))
+        workspaces = []
+        for stream in streams:
+            with torch.cuda.stream(stream):
+                workspaces.append(sm120_lowm_moe._get_workspace(dev))
+        self.assertIsNotNone(workspaces[0])
+        self.assertIsNotNone(workspaces[1])
+        self.assertIsNot(workspaces[0], workspaces[1])
+
+        torch.manual_seed(73)
+        w13 = torch.zeros((E, 2 * I, H // 2), dtype=torch.uint8, device=dev)
+        w2 = torch.zeros((E, H, I // 2), dtype=torch.uint8, device=dev)
+        w13[:20].random_(0, 256)
+        w2[:20].random_(0, 256)
+        sf13 = torch.full(
+            (E, 2 * I, H // 16), 0.5, dtype=torch.float32, device=dev
+        ).to(torch.float8_e4m3fn)
+        sf2 = torch.full(
+            (E, H, I // 16), 0.5, dtype=torch.float32, device=dev
+        ).to(torch.float8_e4m3fn)
+        sf13 = _swizzle_128x4(sf13.view(torch.uint8)).view(torch.float8_e4m3fn)
+        sf2 = _swizzle_128x4(sf2.view(torch.uint8)).view(torch.float8_e4m3fn)
+        g1 = torch.full((E,), 0.02, dtype=torch.float32, device=dev)
+        g2 = torch.full((E,), 0.02, dtype=torch.float32, device=dev)
+        a1 = torch.tensor([0.5], dtype=torch.float32, device=dev)
+        a2 = torch.tensor([0.5], dtype=torch.float32, device=dev)
+
+        resident_ctas = 8
+        max_resident = int(ext.query_max_persistent_ctas(dev.index or 0))
+        self.assertLessEqual(resident_ctas, max_resident)
+
+        def wait_stream(stream, timeout_s=30.0):
+            event = torch.cuda.Event()
+            with torch.cuda.stream(stream):
+                event.record()
+            deadline = time.monotonic() + timeout_s
+            while not event.query():
+                if time.monotonic() >= deadline:
+                    self.fail(f"CUDA stream {stream.cuda_stream} exceeded {timeout_s}s watchdog")
+                time.sleep(0.01)
+
+        # Establish a deterministic eager reference for both boundary branches.
+        refs = {}
+        cases = {}
+        for m in (1, 8):
+            x = torch.randn((m, H), device=dev, dtype=torch.bfloat16).contiguous()
+            ids = torch.stack(
+                [torch.randperm(20, device=dev)[:TOPK] for _ in range(m)]
+            ).to(torch.int32).contiguous()
+            weights = torch.softmax(
+                torch.randn((m, TOPK), device=dev, dtype=torch.float32), dim=-1
+            ).contiguous()
+            output = torch.empty((m, H), dtype=torch.bfloat16, device=dev)
+            cases[m] = (x, ids, weights)
+            with torch.cuda.stream(streams[0]):
+                ext.forward_persistent(
+                    x,
+                    ids,
+                    weights,
+                    w13,
+                    sf13,
+                    g1,
+                    a1,
+                    w2,
+                    sf2,
+                    g2,
+                    a2,
+                    output,
+                    workspaces[0]["ws_int"],
+                    workspaces[0]["ws_w"],
+                    workspaces[0]["ws_act"],
+                    workspaces[0]["ws_f32_out"],
+                    workspaces[0]["ws_barrier"],
+                    None,
+                    None,
+                    0.0,
+                    1,
+                    2,
+                    64,
+                    resident_ctas,
+                    False,
+                    True,
+                )
+            wait_stream(streams[0])
+            refs[m] = output.clone()
+
+        # 1000 eager launches per stream, split across M=1 and M=8. Every
+        # launch owns an output slot so no transient corruption is overwritten.
+        outputs = [
+            {m: [torch.empty_like(refs[m]) for _ in range(500)] for m in refs}
+            for _ in streams
+        ]
+        for m in (1, 8):
+            x, ids, weights = cases[m]
+            for repeat_idx in range(500):
+                for stream_idx, stream in enumerate(streams):
+                    with torch.cuda.stream(stream):
+                        ext.forward_persistent(
+                            x,
+                            ids,
+                            weights,
+                            w13,
+                            sf13,
+                            g1,
+                            a1,
+                            w2,
+                            sf2,
+                            g2,
+                            a2,
+                            outputs[stream_idx][m][repeat_idx],
+                            workspaces[stream_idx]["ws_int"],
+                            workspaces[stream_idx]["ws_w"],
+                            workspaces[stream_idx]["ws_act"],
+                            workspaces[stream_idx]["ws_f32_out"],
+                            workspaces[stream_idx]["ws_barrier"],
+                            None,
+                            None,
+                            0.0,
+                            1,
+                            2,
+                            64,
+                            resident_ctas,
+                            False,
+                            True,
+                        )
+            for stream in streams:
+                wait_stream(stream)
+            for stream_idx in range(2):
+                for output in outputs[stream_idx][m]:
+                    self.assertTrue(torch.equal(output, refs[m]))
+
+        # Two stream-local graphs, replayed 1000 times per graph, including M=8.
+        graphs = {}
+        graph_outputs = {}
+        for stream_idx, stream in enumerate(streams):
+            graph_outputs[stream_idx] = {}
+            graphs[stream_idx] = {}
+            for m in (1, 8):
+                x, ids, weights = cases[m]
+                graph_out = torch.empty_like(refs[m])
+                graph_outputs[stream_idx][m] = graph_out
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.stream(stream):
+                    for _ in range(3):
+                        ext.forward_persistent(
+                            x,
+                            ids,
+                            weights,
+                            w13,
+                            sf13,
+                            g1,
+                            a1,
+                            w2,
+                            sf2,
+                            g2,
+                            a2,
+                            graph_out,
+                            workspaces[stream_idx]["ws_int"],
+                            workspaces[stream_idx]["ws_w"],
+                            workspaces[stream_idx]["ws_act"],
+                            workspaces[stream_idx]["ws_f32_out"],
+                            workspaces[stream_idx]["ws_barrier"],
+                            None,
+                            None,
+                            0.0,
+                            1,
+                            2,
+                            64,
+                            resident_ctas,
+                            False,
+                            True,
+                        )
+                    wait_stream(stream)
+                    with torch.cuda.graph(graph, stream=stream):
+                        ext.forward_persistent(
+                            x,
+                            ids,
+                            weights,
+                            w13,
+                            sf13,
+                            g1,
+                            a1,
+                            w2,
+                            sf2,
+                            g2,
+                            a2,
+                            graph_out,
+                            workspaces[stream_idx]["ws_int"],
+                            workspaces[stream_idx]["ws_w"],
+                            workspaces[stream_idx]["ws_act"],
+                            workspaces[stream_idx]["ws_f32_out"],
+                            workspaces[stream_idx]["ws_barrier"],
+                            None,
+                            None,
+                            0.0,
+                            1,
+                            2,
+                            64,
+                            resident_ctas,
+                            False,
+                            True,
+                        )
+                graphs[stream_idx][m] = graph
+
+        for _ in range(1000):
+            for m in (1, 8):
+                for stream_idx, stream in enumerate(streams):
+                    with torch.cuda.stream(stream):
+                        graphs[stream_idx][m].replay()
+            for stream in streams:
+                wait_stream(stream)
+            for stream_idx in range(2):
+                for m in (1, 8):
+                    self.assertTrue(torch.equal(graph_outputs[stream_idx][m], refs[m]))
+
+        # The launch bounds permit at most six (M1) and four (M8) CTAs/SM, so
+        # 7x the conservative minimum occupancy query is impossible for M1 too.
+
+        x, ids, weights = cases[1]
+        bad_output = torch.empty_like(refs[1])
+        with torch.cuda.stream(streams[0]):
+            with self.assertRaises(RuntimeError):
+                ext.forward_persistent(
+                    x,
+                    ids,
+                    weights,
+                    w13,
+                    sf13,
+                    g1,
+                    a1,
+                    w2,
+                    sf2,
+                    g2,
+                    a2,
+                    bad_output,
+                    workspaces[0]["ws_int"],
+                    workspaces[0]["ws_w"],
+                    workspaces[0]["ws_act"],
+                    workspaces[0]["ws_f32_out"],
+                    workspaces[0]["ws_barrier"],
+                    None,
+                    None,
+                    0.0,
+                    1,
+                    2,
+                    64,
+                    max_resident * 7,
+                    False,
+                    True,
+                )
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_gpu_routing_accuracy_and_cudagraph(self):
