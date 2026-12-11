@@ -289,6 +289,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             raise RuntimeError("FlashInfer GDN decode kernel is unavailable.")
 
         sm_major = torch.cuda.get_device_capability()[0]
+        self.use_state_pool = sm_major >= 10
         # extend() runs prefill on a gathered copy of each state: float32 on SM90
         # and SM120 (the SM120 kernel only accepts float32), the pool dtype on SM100.
         self._prefill_needs_fp32_state = sm_major < 10 or sm_major >= 12
