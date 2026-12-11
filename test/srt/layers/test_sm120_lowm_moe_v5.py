@@ -91,7 +91,7 @@ class TestSm120LowMMoeV5(unittest.TestCase):
             self.ext.forward_persistent(
                 x, ids, weights, w13, sf13, g1, a1, w2, sf2, g2, a2,
                 output, self.ws["ws_int"], self.ws["ws_w"], self.ws["ws_act"], self.ws["ws_f32_out"],
-                self.ws["ws_barrier"], None, None, 0.08, 1, 2, 64, ctas, True, True,
+                self.ws["ws_barrier"], None, None, 0.08, 1, 2, 64, ctas, False, True,
             )
             torch.cuda.synchronize()
             cosine, relative = _relative_error(output, reference)
@@ -103,7 +103,7 @@ class TestSm120LowMMoeV5(unittest.TestCase):
                 self.ext.forward_persistent(
                     x, ids, weights, w13, sf13, g1, a1, w2, sf2, g2, a2,
                     output, self.ws["ws_int"], self.ws["ws_w"], self.ws["ws_act"], self.ws["ws_f32_out"],
-                    self.ws["ws_barrier"], None, None, 0.08, 1, 2, 64, ctas, True, False,
+                    self.ws["ws_barrier"], None, None, 0.08, 1, 2, 64, ctas, False, False,
                 )
                 torch.cuda.synchronize()
                 self.assertTrue(torch.equal(output, first), f"M={m}, run={run} is non-deterministic")
