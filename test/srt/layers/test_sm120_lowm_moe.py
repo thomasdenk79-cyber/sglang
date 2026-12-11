@@ -3,6 +3,7 @@
 """Unit tests for SM120 Low-M NVFP4 W4A16 Fused MoE (routing parity, FP32 accuracy, CUDA graph)."""
 from __future__ import annotations
 
+import inspect
 import os
 import time
 import unittest
@@ -153,6 +154,13 @@ class TestSm120LowMMoe(unittest.TestCase):
         self.assertEqual(sm120_lowm_moe._H, 2560)
         self.assertEqual(sm120_lowm_moe._I, 640)
         self.assertFalse(sm120_lowm_moe.is_enabled())
+        self.assertFalse(sm120_lowm_moe._PERSISTENT_ENABLE_PDL)
+        persistent_branch = inspect.getsource(sm120_lowm_moe.maybe_run_sm120_lowm_moe).split(
+            "elif use_persistent:", 1
+        )[1]
+        persistent_branch = persistent_branch.split("    else:", 1)[0]
+        self.assertIn("_PERSISTENT_ENABLE_PDL", persistent_branch)
+        self.assertNotIn("\n            _ENABLE_PDL,\n", persistent_branch)
 
     def test_cpu_workspace_keys_are_stream_scoped(self):
         from sglang.srt.layers.moe import sm120_lowm_moe

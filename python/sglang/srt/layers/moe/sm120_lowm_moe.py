@@ -64,6 +64,8 @@ _PERSISTENT_ENABLED = os.environ.get("SGLANG_SM120_MOE_PERSISTENT", "0").lower()
 )
 _PERSISTENT_MAX_M = min(8, max(1, int(os.environ.get("SGLANG_SM120_MOE_PERSISTENT_MAX_M", "8") or "8")))
 _PERSISTENT_CTAS_OVERRIDE = max(0, int(os.environ.get("SGLANG_SM120_MOE_PERSISTENT_CTAS", "0") or "0"))
+# Cooperative persistent launches reject programmatic stream serialization.
+_PERSISTENT_ENABLE_PDL = False
 
 _V3_ENABLED = os.environ.get("SGLANG_SM120_MOE_V3", "0").lower() in ("1", "true", "yes", "on")
 _V3_MIN_M = min(_MAX_M_HARD, max(1, int(os.environ.get("SGLANG_SM120_MOE_V3_MIN_M", "16") or "16")))
@@ -704,7 +706,7 @@ def maybe_run_sm120_lowm_moe(
             prune_min_rows,
             prune_max_rows,
             resident_ctas,
-            _ENABLE_PDL,
+            _PERSISTENT_ENABLE_PDL,
             True,
         )
     else:
