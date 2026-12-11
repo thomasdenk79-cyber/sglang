@@ -28,6 +28,11 @@ def main() -> int:
         help="CUDA toolkit root containing bin/nvcc",
     )
     ap.add_argument("--arch", default="sm_120a", help="Target SM arch (default: sm_120a)")
+    ap.add_argument(
+        "--test-bindings",
+        action="store_true",
+        help="Expose test-only CUDA wrappers (never used in production)",
+    )
     args = ap.parse_args()
 
     cuda_home = Path(args.cuda_home)
@@ -54,6 +59,7 @@ def main() -> int:
         "-shared",
         "-DTORCH_EXTENSION_NAME=sm120_lowm_moe",
         "-DTORCH_API_INCLUDE_EXTENSION_H",
+        *(["-DSGLANG_SM120_LOWM_TEST_BINDINGS"] if args.test_bindings else []),
         f"-I{py_inc}",
         f"-I{cuda_inc}",
         *[f"-I{p}" for p in torch_incs],

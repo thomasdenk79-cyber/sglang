@@ -273,10 +273,23 @@ __device__ __forceinline__ float2 e4m3x2_to_f32x2(uint16_t raw) {
 
 __device__ __forceinline__ void e4m3x2_to_bf16x2_bcast(
     uint16_t raw, __nv_bfloat162& s0, __nv_bfloat162& s1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+  uint32_t pair_f16x2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(pair_f16x2) : "h"(raw));
+  float2 const pair_f = __half22float2(
+      *reinterpret_cast<__half2 const*>(&pair_f16x2));
+  __nv_bfloat162 const pair_bf = __float22bfloat162_rn(pair_f);
+  uint32_t const pair = *reinterpret_cast<uint32_t const*>(&pair_bf);
+  uint32_t const u0 = __byte_perm(pair, pair, 0x1010u);
+  uint32_t const u1 = __byte_perm(pair, pair, 0x3232u);
+  s0 = *reinterpret_cast<__nv_bfloat162 const*>(&u0);
+  s1 = *reinterpret_cast<__nv_bfloat162 const*>(&u1);
+#else
   float2 const f = e4m3x2_to_f32x2(raw);
   __nv_bfloat162 const bf = __float22bfloat162_rn(f);
   s0 = __low2bfloat162(bf);
   s1 = __high2bfloat162(bf);
+#endif
 }
 
 __device__ __forceinline__ uint32_t mul_bf16x2_u32(uint32_t a, __nv_bfloat162 s) {
@@ -3900,6 +3913,35 @@ void forward_v3(
   }
 }
 
+#if defined(SGLANG_SM120_LOWM_TEST_BINDINGS)
+__global__ void test_e4m3x2_bf16_bcast_kernel(
+    int16_t const* __restrict__ raw_in,
+    int32_t* __restrict__ bits_out,
+    int n) {
+  int const idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
+  if (idx >= n) return;
+  __nv_bfloat162 lo;
+  __nv_bfloat162 hi;
+  e4m3x2_to_bf16x2_bcast(static_cast<uint16_t>(raw_in[idx]), lo, hi);
+  bits_out[idx * 2 + 0] = static_cast<int32_t>(*reinterpret_cast<uint32_t*>(&lo));
+  bits_out[idx * 2 + 1] = static_cast<int32_t>(*reinterpret_cast<uint32_t*>(&hi));
+}
+
+[[maybe_unused]] torch::Tensor test_e4m3x2_bf16_bcast(torch::Tensor raw) {
+  TORCH_CHECK(raw.device().is_cuda(), "raw must be CUDA");
+  TORCH_CHECK(raw.scalar_type() == at::kShort, "raw must have torch.int16 dtype");
+  auto raw_c = raw.contiguous().view({-1});
+  int const n = static_cast<int>(raw_c.numel());
+  auto out = torch::empty({n, 2}, raw.options().dtype(at::kInt));
+  if (n > 0) {
+    auto stream = at::cuda::getCurrentCUDAStream(raw.device().index());
+    test_e4m3x2_bf16_bcast_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+        raw_c.data_ptr<int16_t>(), out.data_ptr<int32_t>(), n);
+  }
+  return out;
+}
+#endif  // SGLANG_SM120_LOWM_TEST_BINDINGS
+
 }  // namespace hb_fp4moe
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -3908,4 +3950,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("forward_persistent", &hb_fp4moe::forward_persistent, "SM120 b12x-style Resident 1-Launch Persistent MoE (M=1..8, bit-exact FP32)");
   m.def("forward_v3", &hb_fp4moe::forward_v3, "SM120 Native FP4xFP4 OMMA.SF.16864 Fused MoE v3 (M=16..64, dyn-gs, det FP32)");
   m.def("query_max_persistent_ctas", &hb_fp4moe::query_max_persistent_ctas, "Query max co-resident CTAs for persistent MoE kernel");
+#if defined(SGLANG_SM120_LOWM_TEST_BINDINGS)
+  m.def("test_e4m3x2_bf16_bcast", &hb_fp4moe::test_e4m3x2_bf16_bcast,
+        "Test-only exhaustive E4M3-pair to broadcast BF16 conversion");
+#endif
 }

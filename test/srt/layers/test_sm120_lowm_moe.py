@@ -3,12 +3,12 @@
 """Unit tests for SM120 Low-M NVFP4 W4A16 Fused MoE (routing parity, FP32 accuracy, CUDA graph)."""
 from __future__ import annotations
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 import torch
-
 
 E = 512
 H = 2560
@@ -297,6 +297,44 @@ class TestSm120LowMMoe(unittest.TestCase):
         load_ext.assert_not_called()
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_gpu_e4m3_conversion_exhaustive_bf16_bits(self):
+        cap = torch.cuda.get_device_capability()
+        if cap < (12, 0):
+            self.skipTest(f"SM120 required, got {cap}")
+
+        from sglang.srt.layers.moe import sm120_lowm_moe
+
+        ext = sm120_lowm_moe._load_ext()
+        if ext is None:
+            if os.environ.get("SGLANG_SM120_LOWM_REQUIRE_TEST_BINDINGS") == "1":
+                self.fail("required conversion gate extension was not built")
+            self.skipTest("sm120_lowm_moe.so not built; set SGLANG_SM120_LOWM_MOE_SO")
+        if not hasattr(ext, "test_e4m3x2_bf16_bcast"):
+            if os.environ.get("SGLANG_SM120_LOWM_REQUIRE_TEST_BINDINGS") == "1":
+                self.fail("required conversion gate extension was built without --test-bindings")
+            self.skipTest("run required gate with --test-bindings and REQUIRE_TEST_BINDINGS=1")
+
+        raw = torch.arange(65536, dtype=torch.int32, device="cuda").to(torch.int16)
+        got = ext.test_e4m3x2_bf16_bcast(raw).view(torch.int16)
+
+        byte_values = torch.arange(256, dtype=torch.uint8, device="cuda")
+        lut = byte_values.view(torch.float8_e4m3fn).to(torch.float32).to(torch.bfloat16).view(torch.int16)
+        lo = lut[raw.to(torch.long) & 0xFF]
+        hi = lut[(raw.to(torch.long) >> 8) & 0xFF]
+        want = torch.stack((lo, lo, hi, hi), dim=-1)
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+        # The E4M3 signed-zero and NaN encodings must retain the scalar-oracle policy.
+        special = torch.tensor(
+            [0x00, 0x80, 0x7F, 0xFF, 0x7F00, 0xFF80], dtype=torch.int32, device="cuda"
+        ).to(torch.int16)
+        special_got = ext.test_e4m3x2_bf16_bcast(special).view(torch.int16)
+        special_lo = lut[special.to(torch.long) & 0xFF]
+        special_hi = lut[(special.to(torch.long) >> 8) & 0xFF]
+        special_want = torch.stack((special_lo, special_lo, special_hi, special_hi), dim=-1)
+        torch.testing.assert_close(special_got, special_want, rtol=0, atol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_gpu_routing_accuracy_and_cudagraph(self):
         cap = torch.cuda.get_device_capability()
         if cap < (12, 0):
@@ -382,7 +420,7 @@ class TestSm120LowMMoe(unittest.TestCase):
         # Cover dense high-c_d (pool=20: c_d up to >32) AND sparse mixed c_d=1/2/3+ (pool=64/128: exercises
         # unified in-kernel c_d<=2 GEMV + c_d>=3 TC paths simultaneously for both W8 and W4!)
         parity_cases = [
-            (1, 20), (4, 20), (4, 40), (8, 20), (8, 64),
+            (1, 20), (4, 20), (4, 40), (5, 20), (8, 20), (8, 64), (9, 20),
             (16, 20), (16, 128), (32, 20), (32, 128), (48, 20), (64, 20),
         ]
         for m, pool in parity_cases:
@@ -475,8 +513,8 @@ class TestSm120LowMMoe(unittest.TestCase):
             self.assertLess(rel_l2, 0.006, f"M={m}: relL2={rel_l2:.5f} >= 0.006")
             self.assertGreater(cos, 0.99998, f"M={m}: cos={cos:.6f} <= 0.99998")
 
-        # 3. CUDA Graph capture + replay exact bit-parity (M=1, 4, 16, 64 with VT + OEA)
-        for m, vt_l in ((1, None), (4, 2), (16, 7), (64, 5)):
+        # 3. CUDA Graph capture + replay exact bit-parity (including the M=8 dispatch boundary)
+        for m, vt_l in ((1, None), (4, 2), (8, 4), (16, 7), (64, 5)):
             x = torch.randn((m, H), device=dev, dtype=torch.bfloat16)
             ids_t = torch.stack([torch.randperm(20, device=dev)[:TOPK] for _ in range(m)]).to(torch.int32).contiguous()
             w_t = torch.softmax(torch.randn((m, TOPK), device=dev, dtype=torch.float32), dim=-1).contiguous()
