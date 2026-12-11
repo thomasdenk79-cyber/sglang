@@ -125,6 +125,85 @@ class TestQwen4PLEVerifyPadding(CustomTestCase):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             self.assertEqual(actual.data_ptr(), conv_output.data_ptr())
 
+    def test_ple_forward_add_reuses_gated_value_storage(self):
+        # U2-37d: the terminal `gated_value + conv_output` add must reuse the
+        # gated_value buffer (gated_value is dead after the add) instead of
+        # allocating a second full activation copy.
+        # Real shapes: key_proj -> (t, hc*h) reshaped to (t, hc, h);
+        # value_proj -> (t, h); conv channels -> hc*h.
+        tokens, hc, hidden = 9, 4, 8
+        hc_hidden = hc * hidden
+        conv_output = torch.linspace(-2, 2, tokens * hc_hidden).reshape(
+            tokens, hc_hidden
+        )
+        embeddings = torch.linspace(-1, 1, tokens * hc_hidden).reshape(
+            tokens, hc_hidden
+        )
+        value_vec = torch.linspace(-1, 1, tokens * hidden).reshape(tokens, hidden)
+        captured = {}
+
+        class _Embedding:
+            enable_ple_fusion = False
+
+            def __call__(self, batch, forward_batch):
+                return embeddings
+
+        layer = SimpleNamespace(
+            layer_id=0,
+            hidden_size=hidden,
+            hc_count=hc,
+            short_conv_dilation=1,
+            conv1d=SimpleNamespace(weight=torch.ones(2, 1, 3)),
+            _rnd_side_state=None,
+            _prefetch_state=None,
+            ple_embedding=_Embedding(),
+            key_proj=lambda _e: (embeddings, None),
+            value_proj=lambda _e: (value_vec, None),
+            norm_key=None,
+            norm_query=None,
+            norm_conv=None,
+        )
+        valid_tokens = torch.ones(tokens, dtype=torch.bool)
+        batch = SimpleNamespace(
+            mode=SimpleNamespace(is_target_verify=lambda: False),
+            use_decode_fast_path=False,
+            valid_tokens=valid_tokens,
+            processed_tokens=tokens,
+            physical_tokens=tokens,
+            state_indices=torch.zeros(tokens, dtype=torch.long),
+            tokens_per_seq=valid_tokens,
+            intermediate_state_indices=None,
+        )
+        forward_batch = SimpleNamespace(
+            _original_forward_mode=None, forward_mode=None
+        )
+
+        def fake_short_conv(gated_value_normed, fb, b):
+            # Identity norm means gated_value_normed shares the gated_value
+            # storage; snapshot the expected sum before the add mutates it.
+            # The normed tensor arrives already flattened to (t, hc*h).
+            captured["gate_ptr"] = gated_value_normed.data_ptr()
+            captured["expected"] = gated_value_normed + conv_output
+            return conv_output
+
+        # `layer` is a plain namespace, so bind the norm/conv doubles on the
+        # instance (forward is called unbound, like the SiLU test above).
+        layer._apply_ple_norm = lambda norm, x: x
+        layer._short_conv = fake_short_conv
+
+        with patch.object(qwen4_exp.layernorm_sp, "runs_sp", return_value=False):
+            output = qwen4_exp.Qwen4ExpPLELayer.forward(
+                layer,
+                torch.linspace(-1, 1, tokens * hc_hidden).reshape(
+                    tokens, hc_hidden
+                ),
+                forward_batch,
+                batch,
+            )
+
+        torch.testing.assert_close(output, captured["expected"], rtol=0, atol=0)
+        self.assertEqual(output.data_ptr(), captured["gate_ptr"])
+
     def test_full_row_part_b_matches_general_verify_path(self):
         def run(part_b, padding_slot, with_cache_loc):
             with (

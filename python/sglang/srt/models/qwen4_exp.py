@@ -2191,7 +2191,11 @@ class Qwen4ExpPLELayer(nn.Module):
                 _pad_token_rows(conv_output, batch.physical_tokens),
                 group=get_parallel().tp_group,
             )
-            output = gated_value + conv_output
+            # In-place: gated_value is dead after this add (its only remaining
+            # consumer was the add itself), so reuse its storage instead of
+            # allocating a second full activation copy (80 MiB at 32K/4096).
+            torch.add(gated_value, conv_output, out=gated_value)
+            output = gated_value
             if not batch.use_decode_fast_path:
                 valid_tokens = layernorm_sp.shard_token_rows(
                     _pad_token_rows(
@@ -2202,7 +2206,11 @@ class Qwen4ExpPLELayer(nn.Module):
                 output.masked_fill_(~valid_tokens, 0)
             return output
         conv_output = self._short_conv(gated_value_normed, forward_batch, batch)
-        output = gated_value + conv_output
+        # In-place: gated_value is dead after this add (its only remaining
+        # consumer was the add itself), so reuse its storage instead of
+        # allocating a second full activation copy (80 MiB at 32K/4096).
+        torch.add(gated_value, conv_output, out=gated_value)
+        output = gated_value
         if not batch.use_decode_fast_path:
             output.masked_fill_(~batch.valid_tokens.unsqueeze(-1), 0)
         return _pad_token_rows(output, batch.physical_tokens)
