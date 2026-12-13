@@ -547,8 +547,8 @@ def finalize_layer(layer, *, runtime=None, validation=None):
         if _RUNTIME is None:
             weights = os.environ.get('SGLANG_EXPERT_TIER_WEIGHTS')
             if weights is None:
-                from sglang.srt.server_args import get_global_server_args
-                weights = get_global_server_args().model_path
+                from sglang.srt.runtime_context import get_server_args
+                weights = get_server_args().model_path
             source = SourceIndex(weights)
             base, offsets = source.bind(device=device, mode='mmap')
             _RUNTIME = Runtime(source, base, offsets, allocate_slots(512, device), k=k,
