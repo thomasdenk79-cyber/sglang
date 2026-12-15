@@ -20,7 +20,12 @@ import tempfile
 
 
 VERSION = "0.7.5.post1"
-IMAGE_ID = "13a05020f335"
+IMAGE_ID = os.environ.get("SPEEDY_DEPLOY_IMAGE_ID", "")
+if not re.fullmatch(r"[0-9a-f]{64}", IMAGE_ID):
+    raise SystemExit(
+        "SPEEDY_DEPLOY_IMAGE_ID (64 lowercase hex, verified deploy-manifest identity) "
+        "must be set; no fallback image identity is allowed"
+    )
 SM = "120f"
 VARIANTS = ("vt", "vtoea")
 
